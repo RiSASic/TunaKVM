@@ -1,0 +1,21 @@
+pluginManagement {
+    repositories {
+        System.getenv("TUNAKVM_MAVEN_CACHE")?.let { cache -> maven { url = uri("$cache/google") }; maven { url = uri("$cache/central") } }
+        google(); mavenCentral(); gradlePluginPortal()
+    }
+    resolutionStrategy { eachPlugin {
+        when (requested.id.id) {
+            "com.android.application" -> useModule("com.android.tools.build:gradle:${requested.version}")
+            "org.jetbrains.kotlin.android" -> useModule("org.jetbrains.kotlin:kotlin-gradle-plugin:${requested.version}")
+        }
+    } }
+}
+dependencyResolutionManagement {
+    repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+    repositories {
+        System.getenv("TUNAKVM_MAVEN_CACHE")?.let { cache -> maven { url = uri("$cache/google") }; maven { url = uri("$cache/central") } }
+        google(); mavenCentral()
+    }
+}
+rootProject.name = "TunaKVMNativeBridge"
+include(":app")

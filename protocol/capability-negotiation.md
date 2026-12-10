@@ -1,0 +1,11 @@
+# TunaKVM protocol 2 capability handshake
+
+After mutual TLS, the first control frame is `hello` with `version:2`, `node_id` equal to the certificate SHA-256 fingerprint, physical `topology` and `capabilities`. Control framing remains u32 little-endian byte length + UTF-8 JSON, limited to 256 KiB. ALPN is `tunakvm/2`; protocol 1 peers are rejected.
+
+Capabilities contain `platform`, unique `roles` (`host`, `display_sink`, `input_source`), `features` (virtual_display, hardware_encode, hardware_decode, touch, stylus, audio_capture, usb_ip), unique `codecs` (`hevc`, `h264`, `bgra_lossless`) and `max_displays` (0–64). `max_displays` is the current adapter implementation limit, not an OS-wide promise. Windows currently advertises at most one virtual display. Hardware registrations reported by `video codecs` do not enable hardware capability flags.
+
+Only a Host and a Display Sink with a shared codec can negotiate video. Prefer HEVC, then H264, then optional lossless BGRA. No conversion is implied by listing a codec. Android's native sink accepts H264/HEVC in production `video/1` and diagnostic `video/2`; it rejects lossless BGRA. Linux uses software FFmpeg codecs and reports hardware flags as false. Windows reports registered codec availability separately from active hardware encoding/decoding status. Automatic HEVC negotiation may fall back to H.264 after a real receiver initialization failure; that error remains visible in status.
+
+Pairing and mTLS remain distinct. The existing SPAKE2 six-digit enrollment and desktop custom-key pairing remain; Android exposes custom-key enrollment and UDP discovery through JNI. Discovery responses are untrusted hints; pairing binds certificates using SPAKE2, and normal transport still requires pinned mutual TLS. Custom keys accept six decimal digits or 8–128 UTF-8 bytes without control characters. Production pairing keeps its existing 120-second window; bounded test commands pass explicit timeouts.
+
+For existing enrolled certificates only, `connect_device` retries the legacy TLS DNS name after the new DNS name fails. Both attempts retain normal certificate validation, pinned roots, peer fingerprint checks and mutual TLS. This avoids discarding user identities during the rename; it does not permit protocol 1 sessions.

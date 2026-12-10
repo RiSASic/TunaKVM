@@ -1,0 +1,22 @@
+[package]
+name = "tunakvm-android-ffi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+[lib]
+crate-type = ["cdylib", "rlib"]
+[dependencies]
+blake3.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+quinn.workspace = true
+tunakvm-protocol = { path = "../tunakvm-protocol" }
+jni = { version = "0.21", optional = true }
+[features]
+default = []
+android-jni = ["dep:jni"]
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"

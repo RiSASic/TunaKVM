@@ -1,0 +1,43 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "TunaKVM",
+  "version": "2.0.0",
+  "identifier": "io.tunakvm.desktop",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "withGlobalTauri": false,
+    "windows": [],
+    "security": {
+      "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/icon.ico"
+    ],
+    "resources": {
+      "resources/tunakvm-daemon.exe": "tunakvm-daemon.exe",
+      "resources/tunakvm-helper.exe": "tunakvm-helper.exe",
+      "resources/tunakvm-cli.exe": "tunakvm-cli.exe",
+      "resources/opus.dll": "opus.dll",
+      "resources/OPUS_COPYING.txt": "OPUS_COPYING.txt",
+      "resources/default_node.toml": "default_node.toml"
+    },
+    "windows": {
+      "nsis": {
+        "installMode": "perMachine",
+        "languages": ["SimpChinese"],
+        "displayLanguageSelector": false
+      }
+    }
+  }
+}

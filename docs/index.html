@@ -1,0 +1,260 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TunaKVM — 一套键鼠控多机，平板电脑变副屏</title>
+  <style>
+    :root {
+      --bg: #f8fafc;
+      --card: #ffffff;
+      --text: #0f172a;
+      --muted: #475569;
+      --border: #e2e8f0;
+      --primary: #2563eb;
+      --primary-hover: #1d4ed8;
+      --accent-bg: #eff6ff;
+      --green: #10b981;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0b0f19;
+        --card: #131a29;
+        --text: #f1f5f9;
+        --muted: #94a3b8;
+        --border: #1e293b;
+        --primary: #3b82f6;
+        --primary-hover: #60a5fa;
+        --accent-bg: rgba(59, 130, 246, 0.14);
+      }
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.65;
+    }
+    .container { max-width: 1040px; margin: 0 auto; padding: 0 24px; }
+    header {
+      position: sticky; top: 0; z-index: 20;
+      backdrop-filter: blur(12px);
+      background: color-mix(in srgb, var(--bg) 85%, transparent);
+      border-bottom: 1px solid var(--border);
+    }
+    .nav {
+      display: flex; align-items: center; justify-content: space-between;
+      height: 64px;
+    }
+    .brand { display: flex; align-items: center; gap: 10px; font-weight: 800; font-size: 1.2rem; text-decoration: none; color: var(--text); }
+    .nav-actions { display: flex; align-items: center; gap: 12px; }
+    .lang-btn, .ghost-btn {
+      border: 1px solid var(--border); background: var(--card); color: var(--text);
+      padding: 6px 14px; border-radius: 999px; font-size: 0.875rem; font-weight: 600;
+      cursor: pointer; text-decoration: none; transition: all .15s;
+    }
+    .lang-btn:hover, .ghost-btn:hover { border-color: var(--primary); color: var(--primary); }
+    .hero { text-align: center; padding: 72px 0 56px; }
+    .pill {
+      display: inline-flex; align-items: center; gap: 8px;
+      background: var(--accent-bg); color: var(--primary);
+      padding: 6px 14px; border-radius: 999px; font-size: 0.85rem; font-weight: 600;
+      margin-bottom: 20px;
+    }
+    h1 { font-size: clamp(2rem, 4.5vw, 3.2rem); line-height: 1.2; letter-spacing: -0.02em; margin-bottom: 18px; }
+    .subtitle {
+      max-width: 680px; margin: 0 auto 32px; font-size: 1.1rem; color: var(--muted);
+    }
+    .cta-row { display: flex; flex-wrap: wrap; justify-content: center; gap: 14px; }
+    .btn-primary {
+      display: inline-flex; align-items: center; gap: 8px;
+      background: var(--primary); color: #fff; text-decoration: none;
+      padding: 13px 26px; border-radius: 12px; font-weight: 700; font-size: 1rem;
+      transition: background .15s;
+    }
+    .btn-primary:hover { background: var(--primary-hover); }
+    .btn-secondary {
+      display: inline-flex; align-items: center; gap: 8px;
+      background: var(--card); color: var(--text); border: 1px solid var(--border);
+      text-decoration: none; padding: 13px 24px; border-radius: 12px; font-weight: 600; font-size: 1rem;
+    }
+    .btn-secondary:hover { border-color: var(--primary); color: var(--primary); }
+    section { padding: 48px 0; }
+    .section-title { font-size: 1.7rem; text-align: center; margin-bottom: 10px; }
+    .section-desc { text-align: center; color: var(--muted); margin-bottom: 36px; }
+    .grid {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 20px;
+    }
+    .card {
+      background: var(--card); border: 1px solid var(--border);
+      border-radius: 16px; padding: 24px;
+    }
+    .card-icon { font-size: 1.8rem; margin-bottom: 12px; }
+    .card h3 { font-size: 1.12rem; margin-bottom: 8px; }
+    .card p { font-size: 0.94rem; color: var(--muted); }
+    .steps {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 18px;
+    }
+    .step-num {
+      width: 32px; height: 32px; border-radius: 10px;
+      background: var(--accent-bg); color: var(--primary);
+      display: inline-flex; align-items: center; justify-content: center;
+      font-weight: 800; margin-bottom: 12px;
+    }
+    footer {
+      border-top: 1px solid var(--border); padding: 32px 0; margin-top: 32px;
+      text-align: center; color: var(--muted); font-size: 0.9rem;
+    }
+    footer a { color: var(--primary); text-decoration: none; }
+    [data-lang="en"] { display: none; }
+    body.lang-en [data-lang="zh"] { display: none; }
+    body.lang-en [data-lang="en"] { display: initial; }
+    body.lang-en div[data-lang="en"], body.lang-en p[data-lang="en"], body.lang-en h1[data-lang="en"], body.lang-en h2[data-lang="en"], body.lang-en h3[data-lang="en"] { display: block; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="container nav">
+      <a class="brand" href="#">🐟 TunaKVM</a>
+      <div class="nav-actions">
+        <button class="lang-btn" id="langToggle" type="button">English / 中文</button>
+        <a class="ghost-btn" href="https://github.com/Ritacuk/TunaKVM" target="_blank" rel="noopener">GitHub</a>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <div class="pill">✨ v0.0.1 · MIT Open Source · Pure LAN mTLS</div>
+
+      <h1 data-lang="zh">一套键鼠控多台电脑<br />闲置电脑与平板秒变无线副屏</h1>
+      <h1 data-lang="en">One Keyboard &amp; Mouse for Every Desk PC<br />Turn Any Laptop or Tablet into a Wireless Screen</h1>
+
+      <p class="subtitle" data-lang="zh">
+        TunaKVM 是一款免费开源的局域网跨设备协同神器。鼠标滑过边缘无缝切电脑、无线扩展副屏、跨机复制粘贴超大文件、共享声音和 U 盘——全程局域网加密直连，不经任何云端服务器。
+      </p>
+      <p class="subtitle" data-lang="en">
+        TunaKVM is a free, open-source local-network KVM &amp; wireless display tool. Glide your mouse across PCs, add wireless extended screens, copy-paste huge files, share audio and USB drives—all over encrypted LAN with zero cloud servers.
+      </p>
+
+      <div class="cta-row">
+        <a class="btn-primary" href="https://github.com/Ritacuk/TunaKVM/releases/tag/v0.0.1" target="_blank" rel="noopener">
+          <span data-lang="zh">⬇️ 下载 v0.0.1 安装包 (Windows / Android)</span>
+          <span data-lang="en">⬇️ Download v0.0.1 (Windows / Android)</span>
+        </a>
+        <a class="btn-secondary" href="https://github.com/Ritacuk/TunaKVM" target="_blank" rel="noopener">
+          <span data-lang="zh">📖 查看源码与文档</span>
+          <span data-lang="en">📖 View Source on GitHub</span>
+        </a>
+      </div>
+    </section>
+
+    <section>
+      <h2 class="section-title" data-lang="zh">为什么用 TunaKVM？</h2>
+      <h2 class="section-title" data-lang="en">Why TunaKVM?</h2>
+      <p class="section-desc" data-lang="zh">把桌面多设备的繁琐操作全部变成直觉</p>
+      <p class="section-desc" data-lang="en">Everything you need for a clean, cable-free multi-device desk</p>
+
+      <div class="grid">
+        <div class="card">
+          <div class="card-icon">🖱️</div>
+          <h3 data-lang="zh">鼠标滑过边缘无缝切电脑</h3>
+          <h3 data-lang="en">Seamless Edge Switching</h3>
+          <p data-lang="zh">支持把副机摆在本机左/右/上/下任意方向，也支持仅用 Ctrl+Alt+F11 切换。随时按 Ctrl+Alt+F12 紧急收回控制权，永不卡键。</p>
+          <p data-lang="en">Place peers on any side (left, right, top, bottom) or switch via Ctrl+Alt+F11. Press Ctrl+Alt+F12 anytime for instant emergency release.</p>
+        </div>
+
+        <div class="card">
+          <div class="card-icon">🖥️</div>
+          <h3 data-lang="zh">无线扩展屏 &amp; 全屏接管</h3>
+          <h3 data-lang="en">Wireless Display &amp; Takeover</h3>
+          <p data-lang="zh">可视化显示器逐块分配矩阵，支持硬件加速 HEVC/H.264 推流；把闲置电脑或安卓平板变成副屏，或一键全屏接管另一台主机。</p>
+          <p data-lang="en">Create virtual displays and assign them per-screen to any PC or Android tablet with hardware HEVC/H.264, or take over a host fullscreen in one click.</p>
+        </div>
+
+        <div class="card">
+          <div class="card-icon">📋</div>
+          <h3 data-lang="zh">跨机复制粘贴文字、图片与大文件</h3>
+          <h3 data-lang="en">Cross-PC Clipboard &amp; Huge Files</h3>
+          <p data-lang="zh">A 电脑 Ctrl+C，B 电脑直接 Ctrl+V。大文件采用按需流式拉取，复制零等待、粘贴高速直传，不占多余内存。</p>
+          <p data-lang="en">Copy on one PC, paste on another. Text, screenshots, and multi-GB files streamed lazily on demand without eating your RAM.</p>
+        </div>
+
+        <div class="card">
+          <div class="card-icon">🔊</div>
+          <h3 data-lang="zh">一副耳机听两台电脑的声音</h3>
+          <h3 data-lang="en">Simple Cross-PC Audio</h3>
+          <p data-lang="zh">极简「发送本机声音 / 接收对方声音」双开关，支持发送时自动静音本机扬声器，每台电脑独立调节音量。</p>
+          <p data-lang="en">Two clean toggles—Send &amp; Receive—with optional local auto-mute and per-peer volume sliders so one headset covers your whole desk.</p>
+        </div>
+
+        <div class="card">
+          <div class="card-icon">🔌</div>
+          <h3 data-lang="zh">U 盘与外设“隔空借用”</h3>
+          <h3 data-lang="en">Share USB Devices Over LAN</h3>
+          <p data-lang="zh">插在一台电脑上的 U 盘、移动硬盘、手柄或开发板，可一键安全弹出并交接给另一台电脑直接使用，自动保护系统键鼠与网卡。</p>
+          <p data-lang="en">Safely hand off flash drives, external disks, controllers, or serial boards between Windows PCs while automatically protecting system devices.</p>
+        </div>
+
+        <div class="card">
+          <div class="card-icon">📱</div>
+          <h3 data-lang="zh">安卓平板 &amp; 手机双形态原生 App</h3>
+          <h3 data-lang="en">Native Android Tablet &amp; Phone App</h3>
+          <p data-lang="zh">平板支持直接触控、双指触控板与压感手写笔；手机支持大面积多指远程触控板、组合键工具栏与中/日文软键盘直传。</p>
+          <p data-lang="en">Tablets get wireless display + touch/trackpad/stylus; phones get a full multi-touch trackpad, shortcut toolbar, and direct Unicode text input.</p>
+        </div>
+      </div>
+    </section>
+
+    <section>
+      <h2 class="section-title" data-lang="zh">3 步快速开始</h2>
+      <h2 class="section-title" data-lang="en">Up and Running in 3 Steps</h2>
+      <p class="section-desc" data-lang="zh">不用改配置文件，不用折腾复杂网络</p>
+      <p class="section-desc" data-lang="en">No config files to edit, no accounts to register</p>
+
+      <div class="steps">
+        <div class="card">
+          <div class="step-num">1</div>
+          <h3 data-lang="zh">安装应用</h3>
+          <h3 data-lang="en">Install</h3>
+          <p data-lang="zh">在电脑上安装 Windows 安装包，或在平板/手机上安装通用 APK，首次打开自动生成独立安全证书。</p>
+          <p data-lang="en">Install the Windows setup wizard or Android APK. Each device generates its own private identity automatically on first launch.</p>
+        </div>
+        <div class="card">
+          <div class="step-num">2</div>
+          <h3 data-lang="zh">扫描局域网 + 输入暗号</h3>
+          <h3 data-lang="en">Scan LAN &amp; Enter Passphrase</h3>
+          <p data-lang="zh">点击扫描发现对方设备（或填 IP），两边输入同一串你随便编的自定义密钥，点「立即连接并保存」。</p>
+          <p data-lang="en">Pick the peer via LAN scan (or enter its IP), type the same custom passphrase on both devices, and hit Connect &amp; Save.</p>
+        </div>
+        <div class="card">
+          <div class="step-num">3</div>
+          <h3 data-lang="zh">永久记住，开机自动连</h3>
+          <h3 data-lang="en">Auto-Reconnect Forever</h3>
+          <p data-lang="zh">配对后永久存入常用电脑，断网或休眠唤醒 2 秒内自动重连，关闭窗口仅留零内存托盘图标。</p>
+          <p data-lang="en">Paired peers reconnect automatically on boot and recover within 2 seconds after sleep or network blips.</p>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="container">
+      <p>
+        TunaKVM v0.0.1 · Released under the <a href="https://github.com/Ritacuk/TunaKVM/blob/main/LICENSE">MIT License</a> ·
+        <a href="https://github.com/Ritacuk/TunaKVM">GitHub Repository</a>
+      </p>
+    </div>
+  </footer>
+
+  <script>
+    const btn = document.getElementById('langToggle');
+    if (navigator.language && !navigator.language.toLowerCase().startsWith('zh')) {
+      document.body.classList.add('lang-en');
+    }
+    btn.addEventListener('click', () => {
+      document.body.classList.toggle('lang-en');
+    });
+  </script>
+</body>
+</html>

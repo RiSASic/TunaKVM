@@ -1,0 +1,62 @@
+# Build outputs & caches
+target/
+.cache/
+*.pdb
+.toolchain/
+__pycache__/
+*.pyc
+.sessions/
+.identity/
+artifacts/
+
+# Archives & installer binaries (distributed via GitHub Releases)
+*.tar
+*.tar.gz
+*.zip
+releases/*.exe
+releases/*.apk
+releases/*.dmg
+releases/*.msi
+
+# Keys, certificates & local secrets (NEVER commit)
+*.keystore
+*.jks
+*.der
+*.key
+*.pem
+*.dpapi
+*.p12
+
+# Frontend & Tauri build artifacts
+apps/desktop-ui/node_modules/
+apps/desktop-ui/dist/
+apps/desktop-ui/src-tauri/target/
+apps/desktop-ui/src-tauri/resources/*.exe
+apps/desktop-ui/src-tauri/resources/*.dll
+
+# Platform build artifacts
+platforms/macos/.build/
+platforms/android/native-bridge/.gradle/
+platforms/android/native-bridge/.kotlin/
+platforms/android/native-bridge/app/build/
+platforms/android/native-bridge/app/src/main/jniLibs/
+platforms/android/native-bridge/local.properties
+
+# Local workspace notes, test-machine configs & internal evidence logs
+未命名文件夹/
+INDEX.md
+WORKLOG.md
+configs/node_*.toml
+configs/r25_*.toml
+docs/evidence/
+docs/backend_refactor_*
+docs/tunakvm2_*.txt
+docs/R0_*.md
+docs/R1_*.md
+docs/R2_R5_*.md
+docs/TunaKVM_2.0_verification.md
+# Only publish generic build/check scripts; exclude internal test-lab scripts
+scripts/*
+!scripts/check_local.sh
+!scripts/build_android_native.sh
+!scripts/build_macos_dmg.sh

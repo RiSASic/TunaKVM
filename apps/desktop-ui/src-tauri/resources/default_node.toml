@@ -1,0 +1,18 @@
+# TunaKVM default node configuration
+listen = "0.0.0.0:24872"
+identity_dir = ".identity"
+mode = "coop"
+edge = "right"
+edge_dwell_ms = 150
+edge_max_speed = 100
+trusted_peers = []
+
+[peer_edges]
+
+[clipboard]
+enabled = true
+cache_fallback = false
+
+[scenes.coop]
+rollback = true
+input = "local"

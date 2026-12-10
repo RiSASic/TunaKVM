@@ -1,0 +1,37 @@
+# Bootstrap: identity / pair-listen / pair-connect first, then enroll peer certificate.
+# The daemon refuses to open networking when trusted_peers is empty.
+listen = "0.0.0.0:24872"
+identity_dir = "../.identity"
+mode = "coop"
+# To request takeover after a trusted peer connects: mode="takeover", takeover_target="<peer_id>"
+edge = "right"
+edge_dwell_ms = 150
+edge_max_speed = 100
+trusted_peers = []
+
+# Actual two-node test configurations: node_101_r1.toml and node_102_r1.toml.
+# Certificate files contain public material; private keys remain DPAPI protected.
+
+[clipboard]
+enabled = true
+cache_fallback = false
+
+[scenes.coop]
+rollback = true
+input = "local"
+
+# Legacy scene aliases remain compatible; modes are controlled by mode.set.
+[scenes.daily-collab]
+rollback = true
+input = "local"
+[[scenes.daily-collab.audio]]
+route = "mix"
+
+[scenes.privacy-local]
+rollback = true
+input = "local"
+[[scenes.privacy-local.audio]]
+route = "local"
+
+# Add physical monitor IDs from `display list` and trusted node IDs from `status`.
+# Each scene supports [[scenes.NAME.display]], .audio, .usb; see R2_R5_design.md.
