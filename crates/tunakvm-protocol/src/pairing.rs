@@ -6,9 +6,12 @@ use hmac::{Hmac, Mac};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{pki_types::*, DigitallySignedStruct, DistinguishedName, SignatureScheme};
-use sha2::Sha256;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use spake2::{Ed25519Group, Identity, Password, Spake2};
 use std::{net::SocketAddr, sync::Arc, time::Duration};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
 #[derive(Debug)]
 struct PairingVerifier;
 
@@ -246,6 +249,201 @@ pub async fn connect(addr: SocketAddr, cert: &[u8], key: &[u8], code: &str) -> R
     tokio::time::sleep(Duration::from_millis(150)).await;
     e.close(0u32.into(), b"pairing complete");
     result?
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct TcpHelloPacket {
+    nonce_hex: String,
+    computer_name: String,
+    listen_port: u16,
+    cert_hex: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct TcpProofPacket {
+    mac_hex: String,
+}
+
+async fn tcp_write_packet<T: Serialize>(stream: &mut TcpStream, val: &T) -> Result<()> {
+    let data = serde_json::to_vec(val)?;
+    if data.len() > 64 * 1024 {
+        bail!("pairing packet too large");
+    }
+    stream.write_all(&(data.len() as u32).to_le_bytes()).await?;
+    stream.write_all(&data).await?;
+    stream.flush().await?;
+    Ok(())
+}
+
+async fn tcp_read_packet<T: for<'de> Deserialize<'de>>(stream: &mut TcpStream) -> Result<T> {
+    let mut len_buf = [0u8; 4];
+    stream.read_exact(&mut len_buf).await?;
+    let len = u32::from_le_bytes(len_buf) as usize;
+    if len == 0 || len > 64 * 1024 {
+        bail!("invalid pairing frame length: {len}");
+    }
+    let mut buf = vec![0u8; len];
+    stream.read_exact(&mut buf).await?;
+    Ok(serde_json::from_slice(&buf)?)
+}
+
+fn tcp_pair_transcript(
+    init_nonce: &str,
+    resp_nonce: &str,
+    init_cert: &[u8],
+    resp_cert: &[u8],
+    role: u8,
+) -> Vec<u8> {
+    let mut msg = Vec::with_capacity(64 + init_cert.len() + resp_cert.len());
+    msg.extend_from_slice(b"tunakvm-custom-key-pair-v1|");
+    msg.extend_from_slice(init_nonce.as_bytes());
+    msg.push(b'|');
+    msg.extend_from_slice(resp_nonce.as_bytes());
+    msg.push(b'|');
+    msg.extend_from_slice(init_cert);
+    msg.extend_from_slice(resp_cert);
+    msg.push(role);
+    msg
+}
+
+async fn tcp_pair_handshake(
+    mut stream: TcpStream,
+    own_cert: &[u8],
+    own_name: &str,
+    secret_key: &str,
+    initiator: bool,
+) -> Result<(Vec<u8>, String, u16)> {
+    use ring::rand::{SecureRandom, SystemRandom};
+    let mut nonce_bytes = [0u8; 16];
+    SystemRandom::new()
+        .fill(&mut nonce_bytes)
+        .map_err(|_| anyhow::anyhow!("nonce generation failed"))?;
+    let own_nonce = hex::encode(nonce_bytes);
+    let own_hello = TcpHelloPacket {
+        nonce_hex: own_nonce.clone(),
+        computer_name: own_name.to_string(),
+        listen_port: 24872,
+        cert_hex: hex::encode(own_cert),
+    };
+    let peer_hello: TcpHelloPacket = if initiator {
+        tcp_write_packet(&mut stream, &own_hello).await?;
+        tcp_read_packet(&mut stream).await?
+    } else {
+        let h = tcp_read_packet(&mut stream).await?;
+        tcp_write_packet(&mut stream, &own_hello).await?;
+        h
+    };
+    let peer_cert = hex::decode(&peer_hello.cert_hex).context("invalid peer cert_hex")?;
+    if peer_cert.len() < 32 {
+        bail!("peer certificate too short");
+    }
+    let key = Sha256::digest(secret_key.trim().as_bytes());
+    let (init_nonce, resp_nonce, init_cert, resp_cert) = if initiator {
+        (
+            own_nonce.as_str(),
+            peer_hello.nonce_hex.as_str(),
+            own_cert,
+            peer_cert.as_slice(),
+        )
+    } else {
+        (
+            peer_hello.nonce_hex.as_str(),
+            own_nonce.as_str(),
+            peer_cert.as_slice(),
+            own_cert,
+        )
+    };
+    let own_role = if initiator { 0u8 } else { 1u8 };
+    let peer_role = if initiator { 1u8 } else { 0u8 };
+    let mut mac_own = Hmac::<Sha256>::new_from_slice(&key)?;
+    mac_own.update(&tcp_pair_transcript(
+        init_nonce, resp_nonce, init_cert, resp_cert, own_role,
+    ));
+    let own_mac_hex = hex::encode(mac_own.finalize().into_bytes());
+
+    let mut mac_exp = Hmac::<Sha256>::new_from_slice(&key)?;
+    mac_exp.update(&tcp_pair_transcript(
+        init_nonce, resp_nonce, init_cert, resp_cert, peer_role,
+    ));
+    let expected_hex = hex::encode(mac_exp.finalize().into_bytes());
+
+    let peer_proof: TcpProofPacket = if initiator {
+        tcp_write_packet(&mut stream, &TcpProofPacket { mac_hex: own_mac_hex }).await?;
+        tcp_read_packet(&mut stream).await?
+    } else {
+        let p = tcp_read_packet(&mut stream).await?;
+        tcp_write_packet(&mut stream, &TcpProofPacket { mac_hex: own_mac_hex }).await?;
+        p
+    };
+
+    let mut diff = peer_proof.mac_hex.len() ^ expected_hex.len();
+    for (a, b) in peer_proof.mac_hex.bytes().zip(expected_hex.bytes()) {
+        diff |= (a ^ b) as usize;
+    }
+    if diff != 0 {
+        bail!("pairing code or channel binding mismatch: 连接密钥不匹配");
+    }
+    Ok((peer_cert, peer_hello.computer_name, peer_hello.listen_port))
+}
+
+/// Wire-compatible with Desktop UI `tunakvm-custom-key-pair-v1` (TCP 24873).
+/// Concurrently dials `addr` and listens on TCP 24873 so either side can initiate first.
+pub async fn pair_custom_key_tcp(
+    addr: SocketAddr,
+    own_cert: &[u8],
+    own_name: &str,
+    secret_key: &str,
+) -> Result<(Vec<u8>, String, u16)> {
+    let secret_a = secret_key.to_string();
+    let cert_a = own_cert.to_vec();
+    let name_a = own_name.to_string();
+    let dial_fut = async move {
+        loop {
+            if let Ok(Ok(stream)) =
+                tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(addr)).await
+            {
+                match tokio::time::timeout(
+                    Duration::from_secs(8),
+                    tcp_pair_handshake(stream, &cert_a, &name_a, &secret_a, true),
+                )
+                .await
+                {
+                    Ok(Ok(res)) => return Ok::<_, anyhow::Error>(res),
+                    Ok(Err(e)) if e.to_string().contains("mismatch") => return Err(e),
+                    _ => {}
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(800)).await;
+        }
+    };
+
+    let secret_b = secret_key.to_string();
+    let cert_b = own_cert.to_vec();
+    let name_b = own_name.to_string();
+    let listen_fut = async move {
+        let Ok(listener) = TcpListener::bind(("0.0.0.0", addr.port())).await else {
+            return std::future::pending::<Result<(Vec<u8>, String, u16)>>().await;
+        };
+        loop {
+            if let Ok((stream, _)) = listener.accept().await {
+                match tokio::time::timeout(
+                    Duration::from_secs(8),
+                    tcp_pair_handshake(stream, &cert_b, &name_b, &secret_b, false),
+                )
+                .await
+                {
+                    Ok(Ok(res)) => return Ok(res),
+                    Ok(Err(e)) if e.to_string().contains("mismatch") => return Err(e),
+                    _ => {}
+                }
+            }
+        }
+    };
+
+    tokio::select! {
+        r = dial_fut => r,
+        r = listen_fut => r,
+    }
 }
 #[cfg(test)]
 mod tests {

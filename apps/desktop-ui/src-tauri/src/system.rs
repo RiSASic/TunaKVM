@@ -267,21 +267,37 @@ pub fn set_autostart(enabled: bool, minimized: bool) -> Result<AutostartStatus> 
     }
 }
 
+fn strip_win_extended_prefix(p: &str) -> String {
+    p.strip_prefix(r"\\?\").unwrap_or(p).to_string()
+}
+
 pub fn check_firewall_status(daemon_exe: &str) -> FirewallStatus {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        let normalized = daemon_exe.replace('\'', "''");
+        let clean = strip_win_extended_prefix(daemon_exe);
+        let normalized = clean.replace('\'', "''");
         let ps = format!(
-            "$matched = @(); \
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+             $target = '{normalized}'; \
+             try {{ $target = [System.IO.Path]::GetFullPath([Environment]::ExpandEnvironmentVariables($target)) }} catch {{}}; \
+             $matched = @(); \
+             $hasUdp24872 = $false; $hasTcp24873 = $false; $hasUdp24874 = $false; \
              $rules = Get-NetFirewallRule -DisplayName 'TunaKVM*' -Action Allow -Enabled True -ErrorAction SilentlyContinue; \
              if ($rules) {{ \
                foreach ($r in $rules) {{ \
+                 if ($r.DisplayName -eq 'TunaKVM QUIC UDP 24872') {{ $hasUdp24872 = $true }} \
+                 if ($r.DisplayName -eq 'TunaKVM Pairing TCP 24873') {{ $hasTcp24873 = $true }} \
+                 if ($r.DisplayName -eq 'TunaKVM Discovery UDP 24874') {{ $hasUdp24874 = $true }} \
                  $af = $r | Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue; \
-                 if ($af -and $af.Program -eq '{normalized}') {{ $matched += $r.DisplayName }} \
+                 if ($af -and $af.Program -and $af.Program -ne 'Any') {{ \
+                   $p = $af.Program; \
+                   try {{ $p = [System.IO.Path]::GetFullPath([Environment]::ExpandEnvironmentVariables($p)) }} catch {{}}; \
+                   if ($p.Equals($target, [System.StringComparison]::OrdinalIgnoreCase)) {{ $matched += $r.DisplayName }} \
+                 }} \
                }} \
              }}; \
-             if ($matched.Count -gt 0) {{ $matched[0] }} else {{ '' }}"
+             if ($matched.Count -gt 0) {{ $matched[0] }} elseif ($hasUdp24872 -and $hasTcp24873 -and $hasUdp24874) {{ 'TunaKVM Port Rules (24872-24874)' }} else {{ '' }}"
         );
         let out = Command::new("powershell")
             .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
@@ -340,28 +356,35 @@ pub fn ensure_firewall_rules_silent(daemon_exe: &str, ui_exe: &str) -> Result<Fi
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        let d_esc = daemon_exe.replace('\'', "''");
-        let u_esc = ui_exe.replace('\'', "''");
+        let d_clean = strip_win_extended_prefix(daemon_exe);
+        let u_clean = strip_win_extended_prefix(ui_exe);
+        let d_esc = d_clean.replace('\'', "''");
+        let u_esc = u_clean.replace('\'', "''");
 
-        // 若规则已完全匹配当前路径则跳过重建，避免多余开销
+        // 若规则已完全匹配当前路径且包含 24873 UDP 规则则跳过重建
         let ps = format!(
             "$ErrorActionPreference = 'SilentlyContinue'; \
+             [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
              $dPath = '{d_esc}'; \
              $uPath = '{u_esc}'; \
-             $hasDaemonIn = $false; $hasUiIn = $false; \
+             try {{ if ($dPath) {{ $dPath = [System.IO.Path]::GetFullPath($dPath) }} }} catch {{}}; \
+             try {{ if ($uPath) {{ $uPath = [System.IO.Path]::GetFullPath($uPath) }} }} catch {{}}; \
+             $hasDaemonIn = $false; $hasUiIn = $false; $hasPairUdp = $false; \
              $existing = Get-NetFirewallRule -DisplayName 'TunaKVM*' -ErrorAction SilentlyContinue; \
              foreach ($r in $existing) {{ \
+               if ($r.DisplayName -eq 'TunaKVM Pairing UDP 24873' -and $r.Enabled -eq 'True') {{ $hasPairUdp = $true }} \
                $af = $r | Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue; \
-               if ($r.DisplayName -eq 'TunaKVM Daemon Inbound' -and $r.Enabled -eq 'True' -and $af.Program -eq $dPath) {{ $hasDaemonIn = $true }} \
-               if ($r.DisplayName -eq 'TunaKVM UI Inbound' -and $r.Enabled -eq 'True' -and $af.Program -eq $uPath) {{ $hasUiIn = $true }} \
+               $p = if ($af -and $af.Program -and $af.Program -ne 'Any') {{ try {{ [System.IO.Path]::GetFullPath([Environment]::ExpandEnvironmentVariables($af.Program)) }} catch {{ $af.Program }} }} else {{ '' }}; \
+               if ($r.DisplayName -eq 'TunaKVM Daemon Inbound' -and $r.Enabled -eq 'True' -and $p.Equals($dPath, [System.StringComparison]::OrdinalIgnoreCase)) {{ $hasDaemonIn = $true }} \
+               if ($r.DisplayName -eq 'TunaKVM UI Inbound' -and $r.Enabled -eq 'True' -and $p.Equals($uPath, [System.StringComparison]::OrdinalIgnoreCase)) {{ $hasUiIn = $true }} \
              }}; \
-             if (-not ($hasDaemonIn -and $hasUiIn)) {{ \
+             if (-not ($hasDaemonIn -and $hasUiIn -and $hasPairUdp)) {{ \
                if ($existing) {{ $existing | Remove-NetFirewallRule -ErrorAction SilentlyContinue }}; \
-               if (Test-Path $dPath) {{ \
+               if ($dPath -and (Test-Path $dPath)) {{ \
                  New-NetFirewallRule -DisplayName 'TunaKVM Daemon Inbound' -Direction Inbound -Action Allow -Program $dPath -Profile Private,Public -Protocol Any | Out-Null; \
                  New-NetFirewallRule -DisplayName 'TunaKVM Daemon Outbound' -Direction Outbound -Action Allow -Program $dPath -Profile Private,Public -Protocol Any | Out-Null; \
                }}; \
-               if (Test-Path $uPath) {{ \
+               if ($uPath -and (Test-Path $uPath)) {{ \
                  New-NetFirewallRule -DisplayName 'TunaKVM UI Inbound' -Direction Inbound -Action Allow -Program $uPath -Profile Private,Public -Protocol Any | Out-Null; \
                  New-NetFirewallRule -DisplayName 'TunaKVM UI Outbound' -Direction Outbound -Action Allow -Program $uPath -Profile Private,Public -Protocol Any | Out-Null; \
                }}; \
@@ -536,10 +559,14 @@ pub fn check_github_update() -> Result<UpdateInfo> {
     let output = {
         use std::os::windows::process::CommandExt;
         let ps = format!(
-            "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; \
-             (Invoke-WebRequest -UseBasicParsing -TimeoutSec 10 \
-               -Headers @{{'User-Agent'='TunaKVM-Updater/{CURRENT_APP_VERSION}';'Accept'='application/vnd.github+json'}} \
-               -Uri '{GITHUB_LATEST_RELEASE_API}').Content"
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+             $OutputEncoding = [System.Text.Encoding]::UTF8; \
+             [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; \
+             $wc = New-Object System.Net.WebClient; \
+             $wc.Headers.Add('User-Agent', 'TunaKVM-Updater/{CURRENT_APP_VERSION}'); \
+             $wc.Headers.Add('Accept', 'application/vnd.github+json'); \
+             $bytes = $wc.DownloadData('{GITHUB_LATEST_RELEASE_API}'); \
+             [Console]::OpenStandardOutput().Write($bytes, 0, $bytes.Length)"
         );
         Command::new("powershell")
             .args(["-NoProfile", "-NonInteractive", "-Command", &ps])

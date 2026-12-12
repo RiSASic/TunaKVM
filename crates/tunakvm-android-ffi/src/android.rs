@@ -417,13 +417,53 @@ pub extern "system" fn Java_org_tunakvm_bridge_NativeBridge_pairWithKey(
         let secret = p["key"]
             .as_str()
             .ok_or_else(|| anyhow::anyhow!("spake2_failed: key missing"))?;
-        let peer = runtime().block_on(async {
-            tokio::time::timeout(
-                std::time::Duration::from_secs(60),
-                tunakvm_protocol::pairing::connect(address, &cert, &key, secret),
-            )
+        let own_name = p["alias"].as_str().unwrap_or("Android").to_string();
+        // Dual-stack pairing: concurrently speak Desktop UI protocol (TCP 24873 tunakvm-custom-key-pair-v1)
+        // AND CLI protocol (UDP 24873 QUIC SPAKE2), so Android pairs seamlessly with Windows/macOS UI and CLI.
+        let (peer, remote_name, remote_port) = runtime().block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(60), async {
+                let tcp_fut = tunakvm_protocol::pairing::pair_custom_key_tcp(
+                    address, &cert, &own_name, secret,
+                );
+                let udp_fut = async {
+                    let p_cert = tunakvm_protocol::pairing::connect(address, &cert, &key, secret).await?;
+                    Ok::<(Vec<u8>, String, u16), anyhow::Error>((p_cert, String::new(), 24872))
+                };
+                tokio::pin!(tcp_fut);
+                tokio::pin!(udp_fut);
+                let mut udp_done_err: Option<anyhow::Error> = None;
+                let mut tcp_done_err: Option<anyhow::Error> = None;
+                loop {
+                    tokio::select! {
+                        r = &mut tcp_fut, if tcp_done_err.is_none() => {
+                            match r {
+                                Ok(v) => return Ok(v),
+                                Err(e) if e.to_string().contains("mismatch") => return Err(e),
+                                Err(e) => {
+                                    tcp_done_err = Some(e);
+                                    if udp_done_err.is_some() {
+                                        return Err(tcp_done_err.unwrap());
+                                    }
+                                }
+                            }
+                        }
+                        r = &mut udp_fut, if udp_done_err.is_none() => {
+                            match r {
+                                Ok(v) => return Ok(v),
+                                Err(e) if e.to_string().contains("mismatch") => return Err(e),
+                                Err(e) => {
+                                    udp_done_err = Some(e);
+                                    if tcp_done_err.is_some() {
+                                        return Err(udp_done_err.unwrap());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            })
             .await
-            .map_err(|_| anyhow::anyhow!("port_closed: 配对超时（60秒未完成握手，请确认对方已点击等待连接且端口 24873/UDP 已放行）"))?
+            .map_err(|_| anyhow::anyhow!("port_closed: 配对超时（60秒未完成握手，请确认对方已点击「立即连接并保存」且输入相同密钥）"))?
         })?;
         let fp = tunakvm_protocol::transport::fingerprint(&peer);
         // Save per-peer certificate into peers_dir/<fingerprint>.der so multiple hosts can be enrolled safely.
@@ -452,6 +492,8 @@ pub extern "system" fn Java_org_tunakvm_bridge_NativeBridge_pairWithKey(
             "certificate_path": output.to_string_lossy(),
             "certificate": output.to_string_lossy(),
             "certificate_hex": cert_hex,
+            "peer_name": remote_name,
+            "port": remote_port,
         })
         .to_string())
     })();

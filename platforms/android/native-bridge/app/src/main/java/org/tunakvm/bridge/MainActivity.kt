@@ -222,7 +222,7 @@ class MainActivity : Activity() {
         // 配对连接卡片
         val pairCard = makeCard("添加常用主机（自动填充或手动 IP + 密钥配对）")
         val addrRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        ipInput = makeInput("对方电脑局域网 IP（如 10.50.10.101）", InputType.TYPE_CLASS_TEXT)
+        ipInput = makeInput("对方电脑局域网 IP（如 10.50.10.101）", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
         portInput = makeInput("端口 24872", InputType.TYPE_CLASS_NUMBER).apply {
             setText("24872")
         }
@@ -420,7 +420,12 @@ class MainActivity : Activity() {
     }
 
     private fun runPairing() {
-        val rawIp = ipInput.text.toString().trim()
+        val rawIp = ipInput.text.toString()
+            .trim()
+            .replace('。', '.')
+            .replace('．', '.')
+            .replace('：', ':')
+            .replace(" ", "")
         val rawPort = portInput.text.toString().trim().toIntOrNull() ?: 24872
         val secret = keyInput.text.toString().trim()
         val alias = aliasInput.text.toString().trim()
@@ -452,9 +457,10 @@ class MainActivity : Activity() {
                 if (!certFile.isFile || certFile.length() == 0L) {
                     throw IllegalStateException("[tls_cert_failed] 对端证书文件未成功写入: $certPath")
                 }
+                val peerName = reply.optString("peer_name")
                 val host = SavedHost(
                     fingerprint = fp,
-                    alias = alias.ifBlank { hostIp },
+                    alias = alias.ifBlank { peerName.ifBlank { hostIp } },
                     address = quicAddr,
                     certPath = certFile.absolutePath
                 )
