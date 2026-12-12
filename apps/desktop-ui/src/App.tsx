@@ -1,5 +1,6 @@
-import React, { useEffect } from 'react';
-import { AlertTriangle, Loader2, RotateCw } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import { AlertTriangle, Download, Loader2, RotateCw, X } from 'lucide-react';
+import { client } from '@/lib/client';
 import { Sidebar } from '@/components/Sidebar';
 import { TopBar } from '@/components/TopBar';
 import { PairModal } from '@/components/PairModal';
@@ -21,6 +22,32 @@ export const App: React.FC = () => {
   const bootstrap = useTunaKvmStore((s) => s.bootstrap);
   const pollFast = useTunaKvmStore((s) => s.pollFast);
   const restartDaemon = useTunaKvmStore((s) => s.restartDaemon);
+  const [updateBanner, setUpdateBanner] = useState<{
+    tag: string;
+    url: string;
+  } | null>(null);
+
+  // 启动 5 秒后首次检查 GitHub Release，之后每 6 小时定时自动刷新更新状态
+  useEffect(() => {
+    let cancelled = false;
+    const runCheck = async () => {
+      try {
+        const info = await client.checkGithubUpdate();
+        if (!cancelled && info.has_update) {
+          setUpdateBanner({ tag: info.tag_name || `v${info.latest_version}`, url: info.download_url || info.release_url });
+        }
+      } catch {
+        // 离线或限流时静默忽略，不打扰用户
+      }
+    };
+    const initialTimer = setTimeout(() => void runCheck(), 5000);
+    const periodicTimer = setInterval(() => void runCheck(), 6 * 60 * 60 * 1000);
+    return () => {
+      cancelled = true;
+      clearTimeout(initialTimer);
+      clearInterval(periodicTimer);
+    };
+  }, []);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -81,6 +108,32 @@ export const App: React.FC = () => {
       <Sidebar />
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden bg-[#FFFFFF] dark:bg-[#1E2025]">
         <TopBar />
+        {updateBanner && (
+          <div className="flex shrink-0 items-center justify-between gap-3 border-b border-blue-200 bg-blue-50 px-5 py-2 text-xs text-blue-800 dark:border-blue-500/30 dark:bg-blue-950/40 dark:text-blue-200">
+            <div className="flex min-w-0 items-center gap-2">
+              <Download className="h-3.5 w-3.5 shrink-0 text-[#2563EB]" />
+              <span className="truncate font-medium">
+                发现 TunaKVM 新版本 {updateBanner.tag}（来源：GitHub Releases）
+              </span>
+            </div>
+            <div className="flex shrink-0 items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void client.openExternalUrl(updateBanner.url)}
+                className="rounded-md bg-[#2563EB] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-blue-700"
+              >
+                前往下载
+              </button>
+              <button
+                type="button"
+                onClick={() => setUpdateBanner(null)}
+                className="rounded-md p-1 text-blue-600 hover:bg-blue-100 dark:text-blue-300 dark:hover:bg-blue-900/40"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
         {!initializing && !status?.listening && (
           <div className="flex shrink-0 items-center justify-between gap-3 border-b border-red-200 bg-red-50 px-5 py-2.5 text-xs text-red-800 dark:border-red-500/30 dark:bg-red-950/50 dark:text-red-200">
             <div className="flex min-w-0 items-center gap-2">

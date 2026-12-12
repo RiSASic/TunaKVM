@@ -19,3 +19,4 @@ quinn.workspace = true
 tunakvm-protocol = { path = "../tunakvm-protocol" }
 
 blake3.workspace = true
+hex.workspace = true

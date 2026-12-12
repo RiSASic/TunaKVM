@@ -23,3 +23,5 @@ pub mod media;
 
 #[cfg(feature = "network")]
 pub mod discovery;
+#[cfg(feature = "network")]
+pub mod group;

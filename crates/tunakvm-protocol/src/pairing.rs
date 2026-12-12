@@ -184,11 +184,12 @@ async fn exchange(
         .map_err(|_| anyhow::anyhow!("pairing code or channel binding mismatch"))?;
     // Reliable acknowledgement before tearing down enrollment transport.
     write_frame(&mut w, &true).await?;
+    let _ = w.finish();
     let ack: bool = read_frame(&mut r).await?;
     if !ack {
         bail!("pair acknowledgement rejected");
     }
-    let _ = w.finish();
+    let _ = tokio::time::timeout(Duration::from_millis(250), w.stopped()).await;
     Ok(peer)
 }
 pub async fn listen(addr: SocketAddr, cert: &[u8], key: &[u8], code: &str) -> Result<Vec<u8>> {
@@ -207,11 +208,18 @@ pub async fn listen(addr: SocketAddr, cert: &[u8], key: &[u8], code: &str) -> Re
         }
     })
     .await;
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
     e.close(0u32.into(), b"pairing complete");
     outcome?
 }
 pub async fn connect(addr: SocketAddr, cert: &[u8], key: &[u8], code: &str) -> Result<Vec<u8>> {
+    if !((code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit()))
+        || ((8..=128).contains(&code.len()) && !code.chars().any(char::is_control)))
+    {
+        bail!(
+            "pairing secret requires six digits or 8..128 UTF-8 bytes without control characters"
+        );
+    }
     let e = endpoint_pair("0.0.0.0:0".parse()?, cert, key)?;
     let result = tokio::time::timeout(Duration::from_secs(120), async {
         loop {
@@ -220,14 +228,22 @@ pub async fn connect(addr: SocketAddr, cert: &[u8], key: &[u8], code: &str) -> R
                 exchange(&c, cert, code, true).await
             })
             .await;
-            if let Ok(Ok(peer)) = attempt {
-                return Ok::<Vec<u8>, anyhow::Error>(peer);
+            match attempt {
+                Ok(Ok(peer)) => return Ok::<Vec<u8>, anyhow::Error>(peer),
+                Ok(Err(err))
+                    if err
+                        .to_string()
+                        .contains("pairing code or channel binding mismatch") =>
+                {
+                    return Err(err);
+                }
+                _ => {}
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
     })
     .await;
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
     e.close(0u32.into(), b"pairing complete");
     result?
 }

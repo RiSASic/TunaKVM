@@ -1,15 +1,16 @@
-//! Certificate-pinned QUIC sink with bounded queues and explicit reconnects.
+//! Certificate-pinned QUIC sink with bounded queues, staged error diagnostics, and explicit reconnects.
 use anyhow::{bail, ensure, Context, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{path::PathBuf, sync::Arc, time::Duration};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, watch, Notify};
 use tunakvm_protocol::{
     capability::{Capabilities, Codec, Features, Role},
     input::InputFrame,
     media::VideoUnit,
     transport::*,
 };
+
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClientConfig {
@@ -21,25 +22,86 @@ pub struct ClientConfig {
     pub height: u32,
     pub auto_exit_secs: u64,
 }
+
 pub type MediaCallback = Arc<dyn Fn(VideoUnit, Vec<u8>, u64) -> Result<()> + Send + Sync>;
 pub type StateCallback = Arc<dyn Fn(Value) + Send + Sync>;
+
 pub enum Command {
     Focus(bool),
     Audio { send: bool, receive: bool },
     Pcm(Vec<u8>),
     Clipboard { mime: String, bytes: Vec<u8> },
 }
+
 pub type DataCallback = Arc<dyn Fn(&str, Vec<u8>) -> Result<()> + Send + Sync>;
+
 pub struct Client {
     pub control: mpsc::Sender<Command>,
     pub input: mpsc::Sender<InputFrame>,
     pub input_gate: Arc<std::sync::atomic::AtomicBool>,
+    pub reconnect_notify: Arc<Notify>,
     stop: watch::Sender<bool>,
 }
+
+/// Classifies a connection or pairing error into a deterministic stage code and human-readable detail.
+pub fn classify_error(err: &anyhow::Error) -> (&'static str, String) {
+    let msg = format!("{err:#}");
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("invalid socket address") || lower.contains("invalid_address") {
+        ("invalid_address", format!("地址无效: {msg}"))
+    } else if lower.contains("network is unreachable")
+        || lower.contains("no route to host")
+        || lower.contains("host unreachable")
+        || lower.contains("os error 101")
+        || lower.contains("os error 113")
+    {
+        ("host_unreachable", format!("主机或网络不可达: {msg}"))
+    } else if lower.contains("connection refused")
+        || lower.contains("timed out")
+        || lower.contains("deadline has elapsed")
+        || lower.contains("port_closed")
+    {
+        ("port_closed", format!("端口未监听或连接超时: {msg}"))
+    } else if lower.contains("spake2")
+        || lower.contains("pairing code or channel binding mismatch")
+        || lower.contains("pairing secret requires")
+    {
+        ("spake2_failed", format!("SPAKE2 密钥配对失败: {msg}"))
+    } else if lower.contains("pinned peer mismatch")
+        || lower.contains("certificate")
+        || lower.contains("unknown issuer")
+        || lower.contains("badcertificate")
+        || lower.contains("cert")
+    {
+        ("tls_cert_failed", format!("TLS 证书验证失败: {msg}"))
+    } else if lower.contains("protocol_incompatible")
+        || lower.contains("version")
+        || lower.contains("invalid host hello")
+    {
+        ("protocol_incompatible", format!("协议版本不兼容: {msg}"))
+    } else if lower.contains("application closed")
+        || lower.contains("connection closed")
+        || lower.contains("reset")
+        || lower.contains("peer_rejected")
+    {
+        ("peer_rejected", format!("对端拒绝或关闭连接: {msg}"))
+    } else if lower.contains("handshake") || lower.contains("crypto") || lower.contains("quic") {
+        ("quic_handshake_failed", format!("QUIC 握手失败: {msg}"))
+    } else {
+        ("session_failed", format!("会话创建或运行失败: {msg}"))
+    }
+}
+
 impl Client {
     pub fn stop(&self) {
         let _ = self.stop.send(true);
+        self.reconnect_notify.notify_waiters();
     }
+
+    pub fn trigger_reconnect(&self) {
+        self.reconnect_notify.notify_waiters();
+    }
+
     pub fn start(
         runtime: &tokio::runtime::Runtime,
         c: ClientConfig,
@@ -59,14 +121,19 @@ impl Client {
             !c.codecs.is_empty() && !c.codecs.contains(&Codec::BgraLossless),
             "MediaCodec codecs required"
         );
-        let cert = std::fs::read(c.identity_dir.join("device.der"))?;
-        let key = std::fs::read(c.identity_dir.join("private.der"))?;
-        let trusted = std::fs::read(&c.peer_certificate)?;
+        let cert = std::fs::read(c.identity_dir.join("device.der"))
+            .context("tls_cert_failed: missing local device.der")?;
+        let key = std::fs::read(c.identity_dir.join("private.der"))
+            .context("tls_cert_failed: missing local private.der")?;
+        let trusted = std::fs::read(&c.peer_certificate)
+            .context("tls_cert_failed: missing pinned peer certificate")?;
         let (input, mut rx) = mpsc::channel(256);
         let (control, mut commands) = mpsc::channel(32);
         let (stop, mut stopped) = watch::channel(false);
         let input_gate = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let reconnect_notify = Arc::new(Notify::new());
         let gate = input_gate.clone();
+        let notify = reconnect_notify.clone();
         runtime.spawn(async move {
             let deadline = if c.auto_exit_secs > 0 {
                 Some(tokio::time::Instant::now() + Duration::from_secs(c.auto_exit_secs))
@@ -80,20 +147,35 @@ impl Client {
                 }
             };
             loop {
+                state(json!({"state":"connecting","address":c.address.to_string()}));
                 let result = tokio::select! {
                     _ = stopped.changed() => break,
                     _ = wait_deadline(deadline) => break,
                     r = session(&c,&cert,&key,&trusted,&mut rx,&mut commands,media.clone(),state.clone(),data.clone(),gate.clone()) => r,
                 };
-                state(json!({"state":"disconnected","error":result.err().map(|e|format!("{e:#}"))}));
-                // Never replay queued gestures/keys after reconnection.
+                // Always release input state on disconnect so no keys remain stuck.
+                gate.store(false, std::sync::atomic::Ordering::Release);
                 while rx.try_recv().is_ok() {}
+                let (stage, error_detail) = match result {
+                    Ok(()) => ("disconnected", None),
+                    Err(e) => {
+                        let (st, msg) = classify_error(&e);
+                        (st, Some(msg))
+                    }
+                };
+                state(json!({
+                    "state": "disconnected",
+                    "stage": stage,
+                    "error": error_detail,
+                }));
                 tokio::select! {
                     _ = stopped.changed() => break,
                     _ = wait_deadline(deadline) => break,
-                    _ = tokio::time::sleep(Duration::from_millis(1200)) => {}
+                    _ = notify.notified() => {},
+                    _ = tokio::time::sleep(Duration::from_millis(1500)) => {}
                 }
             }
+            gate.store(false, std::sync::atomic::Ordering::Release);
             state(json!({"state":"stopped"}));
         });
         Ok(Self {
@@ -101,9 +183,11 @@ impl Client {
             control,
             stop,
             input_gate,
+            reconnect_notify,
         })
     }
 }
+
 async fn session(
     c: &ClientConfig,
     cert: &[u8],
@@ -116,16 +200,19 @@ async fn session(
     data: DataCallback,
     input_gate: Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<()> {
-    let endpoint = endpoint("0.0.0.0:0".parse()?, cert, key, &[trusted.to_vec()])?;
-    let connection =
-        tokio::time::timeout(Duration::from_secs(5), connect_device(&endpoint, c.address))
-            .await??;
+    let endpoint = endpoint("0.0.0.0:0".parse()?, cert, key, &[trusted.to_vec()])
+        .context("tls_cert_failed: failed to build mTLS QUIC endpoint")?;
+    let connection = tokio::time::timeout(Duration::from_secs(5), connect_device(&endpoint, c.address))
+        .await
+        .map_err(|_| anyhow::anyhow!("port_closed: QUIC connect to {} timed out", c.address))?
+        .with_context(|| format!("quic_handshake_failed: connect to {}", c.address))?;
     ensure!(
         peer_fingerprint(&connection)? == fingerprint(trusted),
-        "pinned peer mismatch"
+        "tls_cert_failed: pinned peer mismatch"
     );
-    let (mut writer, mut reader) =
-        tokio::time::timeout(Duration::from_secs(1), connection.open_bi()).await??;
+    let (mut writer, mut reader) = tokio::time::timeout(Duration::from_secs(2), connection.open_bi())
+        .await
+        .map_err(|_| anyhow::anyhow!("session_failed: open control stream timed out"))??;
     writer.set_priority(i32::MAX)?;
     let caps = Capabilities {
         platform: "android".into(),
@@ -135,18 +222,47 @@ async fn session(
         max_displays: 1,
     };
     caps.validate()?;
-    write_frame(&mut writer,&json!({"type":"hello","version":2,"node_id":fingerprint(cert),"topology":[{"name":"Android Surface","rect":[0,0,c.width,c.height],"physical":[c.width,c.height],"dpi":[160,160],"primary":true,"refresh_hz":60}],"capabilities":caps})).await?;
-    let hello: Value =
-        tokio::time::timeout(Duration::from_secs(1), read_frame(&mut reader)).await??;
+    write_frame(
+        &mut writer,
+        &json!({
+            "type": "hello",
+            "version": 2,
+            "node_id": fingerprint(cert),
+            "topology": [{
+                "name": "Android Surface",
+                "rect": [0, 0, c.width, c.height],
+                "physical": [c.width, c.height],
+                "dpi": [160, 160],
+                "primary": true,
+                "refresh_hz": 60
+            }],
+            "capabilities": caps
+        }),
+    )
+    .await
+    .context("session_failed: failed to send hello")?;
+    let hello: Value = tokio::time::timeout(Duration::from_secs(2), read_frame(&mut reader))
+        .await
+        .map_err(|_| anyhow::anyhow!("session_failed: host hello timed out"))??;
     ensure!(
-        hello["type"] == "hello"
-            && hello["version"] == 2
-            && hello["node_id"] == fingerprint(trusted),
-        "invalid host hello"
+        hello["type"] == "hello",
+        "protocol_incompatible: unexpected initial message"
     );
-    let host: Capabilities = serde_json::from_value(hello["capabilities"].clone())?;
+    ensure!(
+        hello["version"] == 2,
+        "protocol_incompatible: expected protocol version 2, got {}",
+        hello["version"]
+    );
+    ensure!(
+        hello["node_id"] == fingerprint(trusted),
+        "tls_cert_failed: host hello node_id mismatch"
+    );
+    let host: Capabilities = serde_json::from_value(hello["capabilities"].clone())
+        .context("protocol_incompatible: invalid host capabilities")?;
     host.validate()?;
-    state(json!({"state":"connected","host":host}));
+    input_gate.store(true, std::sync::atomic::Ordering::Release);
+    state(json!({"state":"connected","host":host,"peer_node_id":fingerprint(trusted)}));
+
     let video_connection = connection.clone();
     let video_state = state.clone();
     let video = async move {
@@ -204,8 +320,6 @@ async fn session(
                         stream.read_exact(&mut bytes).await?;
                         (unit, bytes)
                     };
-                    // Decoder/JNI work must not block the task polling the high-priority
-                    // control heartbeat. At most one media callback is outstanding.
                     let callback = media.clone();
                     tokio::task::spawn_blocking(move || callback(unit, bytes, stream_session))
                         .await??;
@@ -226,6 +340,7 @@ async fn session(
         #[allow(unreachable_code)]
         Ok::<(), anyhow::Error>(())
     };
+
     let sources = Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::<
         String,
         Vec<u8>,
@@ -250,6 +365,7 @@ async fn session(
         #[allow(unreachable_code)]
         Ok::<(), anyhow::Error>(())
     };
+
     let audio_send = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let audio_receive = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let receive_enabled = audio_receive.clone();
@@ -276,6 +392,7 @@ async fn session(
         #[allow(unreachable_code)]
         Ok::<(), anyhow::Error>(())
     };
+
     let control = async {
         let mut tick = tokio::time::interval(Duration::from_millis(500));
         let mut last = tokio::time::Instant::now();
@@ -316,7 +433,6 @@ async fn session(
                         Some("force_release_all_keys")=>{input_gate.store(false,std::sync::atomic::Ordering::Release);while rx.try_recv().is_ok(){}state(json!({"event":"input.released"}));},
                         Some("exit_takeover")=>{if v["session"].as_u64()==Some(video_session){input_gate.store(false,std::sync::atomic::Ordering::Release);while rx.try_recv().is_ok(){}state(json!({"event":"video.stopped","session":v["session"]}));}},
                         Some("module_request")=>{
-                            // Only compressed-stream sessions are accepted by this sink.
                             let requested=match v["params"]["spec"]["codec"].as_str(){Some("h264")=>Some(Codec::H264),Some("hevc")=>Some(Codec::Hevc),_=>None};
                             let supported=v["method"]=="video.enter"&&v["params"]["owner"]==fingerprint(trusted)&&requested.is_some_and(|codec|c.codecs.contains(&codec)&&host.codecs.contains(&codec));
                             if supported{video_session=v["params"]["session"].as_u64().context("video session missing")?;state(json!({"event":"video.spec","session":video_session,"spec":v["params"]["spec"]}));input_gate.store(true,std::sync::atomic::Ordering::Release);while rx.try_recv().is_ok(){}epoch+=1;write_frame(&mut writer,&json!({"type":"focus","epoch":epoch,"active":true})).await?;}

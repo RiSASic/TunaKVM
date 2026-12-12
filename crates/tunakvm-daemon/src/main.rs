@@ -132,6 +132,7 @@ async fn run(
         test_rpc,
         stop,
     );
+    app.attach_endpoint_identity(endpoint.clone(), cert, key);
     if !app.config.peer_edges.is_empty() {
         native.set_edges(app.config.peer_edges.values().cloned().collect())?;
     }

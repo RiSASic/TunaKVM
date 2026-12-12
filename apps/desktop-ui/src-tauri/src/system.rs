@@ -366,6 +366,7 @@ pub fn ensure_firewall_rules_silent(daemon_exe: &str, ui_exe: &str) -> Result<Fi
                  New-NetFirewallRule -DisplayName 'TunaKVM UI Outbound' -Direction Outbound -Action Allow -Program $uPath -Profile Private,Public -Protocol Any | Out-Null; \
                }}; \
                New-NetFirewallRule -DisplayName 'TunaKVM QUIC UDP 24872' -Direction Inbound -Action Allow -Protocol UDP -LocalPort 24872 -Profile Private,Public | Out-Null; \
+               New-NetFirewallRule -DisplayName 'TunaKVM Pairing UDP 24873' -Direction Inbound -Action Allow -Protocol UDP -LocalPort 24873 -Profile Private,Public | Out-Null; \
                New-NetFirewallRule -DisplayName 'TunaKVM Pairing TCP 24873' -Direction Inbound -Action Allow -Protocol TCP -LocalPort 24873 -Profile Private,Public | Out-Null; \
                New-NetFirewallRule -DisplayName 'TunaKVM Discovery UDP 24874' -Direction Inbound -Action Allow -Protocol UDP -LocalPort 24874 -Profile Private,Public | Out-Null; \
              }}"
@@ -479,4 +480,158 @@ fn locate_cli(daemon_exe: &str) -> PathBuf {
     #[cfg(not(windows))]
     let name = "tunakvm-cli";
     base.join(name)
+}
+
+pub const CURRENT_APP_VERSION: &str = "0.0.2";
+const GITHUB_LATEST_RELEASE_API: &str =
+    "https://api.github.com/repos/RiSASic/TunaKVM/releases/latest";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateInfo {
+    pub current_version: String,
+    pub latest_version: String,
+    pub tag_name: String,
+    pub has_update: bool,
+    pub release_name: String,
+    pub notes: String,
+    pub release_url: String,
+    pub download_url: String,
+    pub published_at: String,
+}
+
+fn parse_semver(v: &str) -> (u64, u64, u64) {
+    let clean = v.trim().trim_start_matches(['v', 'V']);
+    let core = clean.split('-').next().unwrap_or(clean);
+    let mut parts = core.split('.').map(|s| s.parse::<u64>().unwrap_or(0));
+    (
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+    )
+}
+
+fn pick_platform_asset_url(assets: &[serde_json::Value], fallback: &str) -> String {
+    let preferred_suffixes: &[&str] = if cfg!(target_os = "windows") {
+        &[".exe", ".msi"]
+    } else if cfg!(target_os = "macos") {
+        &[".dmg", "macOS-AppleSilicon.tar.gz"]
+    } else {
+        &[".deb", "Linux-x86_64.tar.gz"]
+    };
+    for suffix in preferred_suffixes {
+        for asset in assets {
+            let name = asset["name"].as_str().unwrap_or_default();
+            let url = asset["browser_download_url"].as_str().unwrap_or_default();
+            if name.ends_with(suffix) && !url.is_empty() {
+                return url.to_string();
+            }
+        }
+    }
+    fallback.to_string()
+}
+
+/// Checks GitHub Releases API for the latest TunaKVM release using OS-native HTTPS tooling.
+pub fn check_github_update() -> Result<UpdateInfo> {
+    #[cfg(windows)]
+    let output = {
+        use std::os::windows::process::CommandExt;
+        let ps = format!(
+            "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; \
+             (Invoke-WebRequest -UseBasicParsing -TimeoutSec 10 \
+               -Headers @{{'User-Agent'='TunaKVM-Updater/{CURRENT_APP_VERSION}';'Accept'='application/vnd.github+json'}} \
+               -Uri '{GITHUB_LATEST_RELEASE_API}').Content"
+        );
+        Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .context("failed to query GitHub releases via PowerShell")?
+    };
+
+    #[cfg(not(windows))]
+    let output = Command::new("curl")
+        .args([
+            "-fsSL",
+            "--max-time",
+            "10",
+            "-H",
+            &format!("User-Agent: TunaKVM-Updater/{CURRENT_APP_VERSION}"),
+            "-H",
+            "Accept: application/vnd.github+json",
+            GITHUB_LATEST_RELEASE_API,
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .context("failed to query GitHub releases via curl")?;
+
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr);
+        bail!("GitHub 更新检查失败: {}", err.trim());
+    }
+
+    let body: serde_json::Value =
+        serde_json::from_slice(&output.stdout).context("invalid GitHub release JSON")?;
+    let tag_name = body["tag_name"].as_str().unwrap_or_default().to_string();
+    let latest_version = tag_name.trim_start_matches(['v', 'V']).to_string();
+    let release_url = body["html_url"]
+        .as_str()
+        .unwrap_or("https://github.com/RiSASic/TunaKVM/releases")
+        .to_string();
+    let assets = body["assets"].as_array().cloned().unwrap_or_default();
+    let download_url = pick_platform_asset_url(&assets, &release_url);
+    let release_name = body["name"].as_str().unwrap_or(&tag_name).to_string();
+    let notes = body["body"]
+        .as_str()
+        .unwrap_or_default()
+        .chars()
+        .take(600)
+        .collect::<String>();
+    let published_at = body["published_at"].as_str().unwrap_or_default().to_string();
+    let has_update = !latest_version.is_empty()
+        && parse_semver(&latest_version) > parse_semver(CURRENT_APP_VERSION);
+
+    Ok(UpdateInfo {
+        current_version: CURRENT_APP_VERSION.to_string(),
+        latest_version,
+        tag_name,
+        has_update,
+        release_name,
+        notes,
+        release_url,
+        download_url,
+        published_at,
+    })
+}
+
+pub fn open_external_url(url: &str) -> Result<()> {
+    if !url.starts_with("https://github.com/") {
+        bail!("只允许打开 GitHub 官方发布链接");
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .context("无法打开浏览器")?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg(url)
+            .spawn()
+            .context("无法打开浏览器")?;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Command::new("xdg-open")
+            .arg(url)
+            .spawn()
+            .context("无法打开浏览器")?;
+    }
+    Ok(())
 }

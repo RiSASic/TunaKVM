@@ -54,6 +54,7 @@ mod tests {
 }
 
 pub mod config;
+pub mod group_store;
 pub mod ipc;
 pub mod runtime;
 

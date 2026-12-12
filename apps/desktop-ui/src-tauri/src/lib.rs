@@ -10,7 +10,7 @@ use pairing::KeyPairOutcome;
 use serde_json::Value;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use system::{AutostartStatus, FirewallStatus, LocalHostInfo, PairingResult};
+use system::{AutostartStatus, FirewallStatus, LocalHostInfo, PairingResult, UpdateInfo};
 use tauri::{AppHandle, Manager, RunEvent, State};
 use tray::{TraySnapshot, TrayState};
 
@@ -22,6 +22,19 @@ fn get_local_host_info() -> LocalHostInfo {
 #[tauri::command]
 fn open_macos_privacy_settings(pane: String) -> Result<(), String> {
     system::open_macos_privacy_settings(&pane).map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+async fn check_github_update() -> Result<UpdateInfo, String> {
+    tokio::task::spawn_blocking(system::check_github_update)
+        .await
+        .map_err(|e| format!("更新检查任务异常: {e}"))?
+        .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    system::open_external_url(&url).map_err(|e| format!("{e:#}"))
 }
 
 #[tauri::command]
@@ -317,6 +330,8 @@ pub fn run() {
             probe_daemon,
             get_local_host_info,
             open_macos_privacy_settings,
+            check_github_update,
+            open_external_url,
             ensure_daemon_running,
             get_daemon_state,
             start_daemon,

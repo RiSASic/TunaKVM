@@ -1,0 +1,10 @@
+{
+  "bundle": {
+    "targets": ["deb", "appimage"],
+    "resources": {
+      "resources/tunakvm-daemon": "tunakvm-daemon",
+      "resources/tunakvm-cli": "tunakvm-cli",
+      "resources/default_node.toml": "default_node.toml"
+    }
+  }
+}

@@ -1,8 +1,33 @@
 use jni::{
-    objects::{JClass, JString},
+    objects::{JClass, JObject, JString, JValue},
     sys::{jboolean, jlong},
     JNIEnv,
 };
+use super::client::{classify_error, Client, ClientConfig};
+use std::{
+    collections::BTreeMap,
+    net::{Ipv4Addr, SocketAddr},
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, OnceLock,
+    },
+};
+
+static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+static CLIENTS: OnceLock<Mutex<BTreeMap<u64, Client>>> = OnceLock::new();
+static NEXT: AtomicU64 = AtomicU64::new(1);
+
+fn runtime() -> &'static tokio::runtime::Runtime {
+    RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("Android client runtime")
+    })
+}
+
 #[no_mangle]
 pub extern "system" fn Java_org_tunakvm_bridge_NativeBridge_releaseFrame(
     _env: JNIEnv,
@@ -11,6 +36,7 @@ pub extern "system" fn Java_org_tunakvm_bridge_NativeBridge_releaseFrame(
 ) -> jboolean {
     super::release_frame(id as u64) as jboolean
 }
+
 #[no_mangle]
 pub extern "system" fn Java_org_tunakvm_bridge_NativeBridge_validateInput(
     mut env: JNIEnv,
@@ -30,27 +56,6 @@ pub extern "system" fn Java_org_tunakvm_bridge_NativeBridge_validateInput(
     }
 }
 
-use super::client::{Client, ClientConfig};
-use jni::objects::{JObject, JValue};
-use std::{
-    collections::BTreeMap,
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc, Mutex, OnceLock,
-    },
-};
-static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
-static CLIENTS: OnceLock<Mutex<BTreeMap<u64, Client>>> = OnceLock::new();
-static NEXT: AtomicU64 = AtomicU64::new(1);
-fn runtime() -> &'static tokio::runtime::Runtime {
-    RUNTIME.get_or_init(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .expect("Android client runtime")
-    })
-}
 #[no_mangle]
 pub extern "system" fn Java_org_tunakvm_bridge_NativeBridge_connect(
     mut env: JNIEnv,
@@ -146,11 +151,28 @@ pub extern "system" fn Java_org_tunakvm_bridge_NativeBridge_connect(
     match result {
         Ok(id) => id as jlong,
         Err(e) => {
-            let _ = env.throw_new("java/lang/IllegalStateException", format!("{e:#}"));
+            let (_, msg) = classify_error(&e);
+            let _ = env.throw_new("java/lang/IllegalStateException", msg);
             0
         }
     }
 }
+
+#[no_mangle]
+pub extern "system" fn Java_org_tunakvm_bridge_NativeBridge_reconnectNow(
+    _env: JNIEnv,
+    _class: JClass,
+    id: jlong,
+) -> jboolean {
+    let clients = CLIENTS.get_or_init(Default::default).lock().unwrap();
+    if let Some(client) = clients.get(&(id as u64)) {
+        client.trigger_reconnect();
+        1
+    } else {
+        0
+    }
+}
+
 #[no_mangle]
 pub extern "system" fn Java_org_tunakvm_bridge_NativeBridge_sendInput(
     mut env: JNIEnv,
@@ -179,6 +201,7 @@ pub extern "system" fn Java_org_tunakvm_bridge_NativeBridge_sendInput(
         1
     }
 }
+
 #[no_mangle]
 pub extern "system" fn Java_org_tunakvm_bridge_NativeBridge_disconnect(
     _env: JNIEnv,
@@ -194,6 +217,9 @@ pub extern "system" fn Java_org_tunakvm_bridge_NativeBridge_disconnect(
         client.stop();
     }
 }
+
+/// Idempotently creates the local device identity (device.der + private.der).
+/// Preserves existing identity if already present; refuses to silently overwrite a partial state.
 #[no_mangle]
 pub extern "system" fn Java_org_tunakvm_bridge_NativeBridge_createIdentity(
     mut env: JNIEnv,
@@ -204,13 +230,26 @@ pub extern "system" fn Java_org_tunakvm_bridge_NativeBridge_createIdentity(
         let text: String = env.get_string(&path)?.into();
         let path = std::path::Path::new(&text);
         std::fs::create_dir_all(path)?;
+        let cert_path = path.join("device.der");
+        let key_path = path.join("private.der");
+        if cert_path.is_file() && key_path.is_file() {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            cert_path.exists() == key_path.exists(),
+            "partial device identity detected; refusing to overwrite"
+        );
         let (cert, key) = tunakvm_protocol::transport::generate_identity()?;
         use std::io::Write;
-        for (name, bytes) in [("private.der", key), ("device.der", cert)] {
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(path.join(name))?;
+        for (file_path, bytes) in [(key_path, key), (cert_path, cert)] {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut file = opts.open(&file_path)?;
             file.write_all(&bytes)?;
             file.sync_all()?;
         }
@@ -223,6 +262,30 @@ pub extern "system" fn Java_org_tunakvm_bridge_NativeBridge_createIdentity(
         1
     }
 }
+
+#[no_mangle]
+pub extern "system" fn Java_org_tunakvm_bridge_NativeBridge_getIdentityFingerprint(
+    mut env: JNIEnv,
+    _class: JClass,
+    path: JString,
+) -> jni::sys::jstring {
+    let result = (|| -> anyhow::Result<String> {
+        let text: String = env.get_string(&path)?.into();
+        let cert = std::fs::read(std::path::Path::new(&text).join("device.der"))?;
+        Ok(tunakvm_protocol::transport::fingerprint(&cert))
+    })();
+    match result {
+        Ok(v) => env
+            .new_string(v)
+            .map(|s| s.into_raw())
+            .unwrap_or(std::ptr::null_mut()),
+        Err(e) => {
+            let _ = env.throw_new("java/lang/IllegalStateException", format!("{e:#}"));
+            std::ptr::null_mut()
+        }
+    }
+}
+
 fn boolean_result(env: &mut JNIEnv, result: anyhow::Result<()>) -> jboolean {
     match result {
         Ok(()) => 1,
@@ -232,6 +295,7 @@ fn boolean_result(env: &mut JNIEnv, result: anyhow::Result<()>) -> jboolean {
         }
     }
 }
+
 fn command(id: jlong, command: super::client::Command) -> anyhow::Result<()> {
     let clients = CLIENTS.get_or_init(Default::default).lock().unwrap();
     clients
@@ -241,6 +305,7 @@ fn command(id: jlong, command: super::client::Command) -> anyhow::Result<()> {
         .try_send(command)?;
     Ok(())
 }
+
 #[no_mangle]
 pub extern "system" fn Java_org_tunakvm_bridge_NativeBridge_discover(
     mut env: JNIEnv,
@@ -267,6 +332,64 @@ pub extern "system" fn Java_org_tunakvm_bridge_NativeBridge_discover(
         }
     }
 }
+
+#[no_mangle]
+pub extern "system" fn Java_org_tunakvm_bridge_NativeBridge_discoverDetailed(
+    mut env: JNIEnv,
+    _class: JClass,
+    request_json: JString,
+) -> jni::sys::jstring {
+    let result = (|| -> anyhow::Result<String> {
+        let raw: String = env.get_string(&request_json)?.into();
+        let req: serde_json::Value = serde_json::from_str(&raw)?;
+        let timeout_ms = req["timeout_ms"].as_u64().unwrap_or(1500).clamp(50, 5000);
+        let mut extra_ifaces = Vec::new();
+        if let Some(arr) = req["interfaces"].as_array() {
+            for item in arr {
+                let name = item["name"].as_str().unwrap_or("wifi").to_string();
+                let local_ip = item["local_ip"].as_str().and_then(|s| s.parse::<Ipv4Addr>().ok());
+                let broadcast = item["broadcast"].as_str().and_then(|s| s.parse::<Ipv4Addr>().ok());
+                if let (Some(local_ip), Some(broadcast)) = (local_ip, broadcast) {
+                    extra_ifaces.push(tunakvm_protocol::discovery::InterfaceTarget {
+                        name,
+                        local_ip,
+                        broadcast,
+                    });
+                }
+            }
+        }
+        let mut known = Vec::new();
+        if let Some(arr) = req["known_addresses"].as_array() {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    if let Ok(sa) = s.parse::<SocketAddr>() {
+                        known.push(sa);
+                    } else if let Ok(ip) = s.parse::<std::net::IpAddr>() {
+                        known.push(SocketAddr::new(ip, tunakvm_protocol::discovery::PORT));
+                    }
+                }
+            }
+        }
+        let report = runtime().block_on(tunakvm_protocol::discovery::discover_with_report(
+            extra_ifaces,
+            known,
+            None,
+            timeout_ms,
+        ))?;
+        Ok(serde_json::to_string(&report)?)
+    })();
+    match result {
+        Ok(v) => env
+            .new_string(v)
+            .map(|s| s.into_raw())
+            .unwrap_or(std::ptr::null_mut()),
+        Err(e) => {
+            let _ = env.throw_new("java/lang/IllegalStateException", format!("{e:#}"));
+            std::ptr::null_mut()
+        }
+    }
+}
+
 #[no_mangle]
 pub extern "system" fn Java_org_tunakvm_bridge_NativeBridge_pairWithKey(
     mut env: JNIEnv,
@@ -281,32 +404,56 @@ pub extern "system" fn Java_org_tunakvm_bridge_NativeBridge_pairWithKey(
                 .as_str()
                 .ok_or_else(|| anyhow::anyhow!("identity_dir missing"))?,
         );
-        let cert = std::fs::read(dir.join("device.der"))?;
-        let key = std::fs::read(dir.join("private.der"))?;
-        let address = p["address"]
+        let cert = std::fs::read(dir.join("device.der"))
+            .map_err(|e| anyhow::anyhow!("tls_cert_failed: cannot read local device.der: {e}"))?;
+        let key = std::fs::read(dir.join("private.der"))
+            .map_err(|e| anyhow::anyhow!("tls_cert_failed: cannot read local private.der: {e}"))?;
+        let raw_addr = p["address"]
             .as_str()
-            .ok_or_else(|| anyhow::anyhow!("address missing"))?
-            .parse()?;
+            .ok_or_else(|| anyhow::anyhow!("invalid_address: address missing"))?;
+        let address: SocketAddr = raw_addr
+            .parse()
+            .map_err(|e| anyhow::anyhow!("invalid_address: {raw_addr} ({e})"))?;
         let secret = p["key"]
             .as_str()
-            .ok_or_else(|| anyhow::anyhow!("key missing"))?;
-        let output = dir.join("trusted-host.der");
-        anyhow::ensure!(!output.exists(), "refusing to overwrite enrolled host");
+            .ok_or_else(|| anyhow::anyhow!("spake2_failed: key missing"))?;
         let peer = runtime().block_on(async {
             tokio::time::timeout(
                 std::time::Duration::from_secs(60),
                 tunakvm_protocol::pairing::connect(address, &cert, &key, secret),
             )
-            .await?
+            .await
+            .map_err(|_| anyhow::anyhow!("port_closed: 配对超时（60秒未完成握手，请确认对方已点击等待连接且端口 24873/UDP 已放行）"))?
         })?;
+        let fp = tunakvm_protocol::transport::fingerprint(&peer);
+        // Save per-peer certificate into peers_dir/<fingerprint>.der so multiple hosts can be enrolled safely.
+        let output: PathBuf = if let Some(explicit) = p["peer_cert_out"].as_str() {
+            PathBuf::from(explicit)
+        } else if let Some(peers_dir) = p["peers_dir"].as_str() {
+            PathBuf::from(peers_dir).join(format!("{fp}.der"))
+        } else {
+            let parent = dir.parent().unwrap_or(dir);
+            parent.join("peers").join(format!("{fp}.der"))
+        };
+        if let Some(parent) = output.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
         use std::io::Write;
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&output)?;
-        f.write_all(&peer)?;
-        f.sync_all()?;
-        Ok(serde_json::json!({"fingerprint":tunakvm_protocol::transport::fingerprint(&peer),"certificate":output}).to_string())
+        let tmp = output.with_extension("der.tmp");
+        {
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(&peer)?;
+            f.sync_all()?;
+        }
+        std::fs::rename(&tmp, &output)?;
+        let cert_hex: String = peer.iter().map(|b| format!("{b:02x}")).collect();
+        Ok(serde_json::json!({
+            "fingerprint": fp,
+            "certificate_path": output.to_string_lossy(),
+            "certificate": output.to_string_lossy(),
+            "certificate_hex": cert_hex,
+        })
+        .to_string())
     })();
     match result {
         Ok(v) => env
@@ -314,11 +461,13 @@ pub extern "system" fn Java_org_tunakvm_bridge_NativeBridge_pairWithKey(
             .map(|s| s.into_raw())
             .unwrap_or(std::ptr::null_mut()),
         Err(e) => {
-            let _ = env.throw_new("java/lang/IllegalStateException", format!("{e:#}"));
+            let (stage, msg) = classify_error(&e);
+            let _ = env.throw_new("java/lang/IllegalStateException", format!("[{stage}] {msg}"));
             std::ptr::null_mut()
         }
     }
 }
+
 #[no_mangle]
 pub extern "system" fn Java_org_tunakvm_bridge_NativeBridge_setAudio(
     mut env: JNIEnv,
@@ -336,6 +485,7 @@ pub extern "system" fn Java_org_tunakvm_bridge_NativeBridge_setAudio(
     );
     boolean_result(&mut env, result)
 }
+
 #[no_mangle]
 pub extern "system" fn Java_org_tunakvm_bridge_NativeBridge_sendAudioPcm(
     mut env: JNIEnv,
@@ -353,6 +503,7 @@ pub extern "system" fn Java_org_tunakvm_bridge_NativeBridge_sendAudioPcm(
     })();
     boolean_result(&mut env, result)
 }
+
 #[no_mangle]
 pub extern "system" fn Java_org_tunakvm_bridge_NativeBridge_sendClipboard(
     mut env: JNIEnv,

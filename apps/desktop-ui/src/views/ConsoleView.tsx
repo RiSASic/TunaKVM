@@ -26,6 +26,7 @@ import {
 } from 'lucide-react';
 import { Badge, Card, Switch } from '@/components/ui';
 import { DisplayMatrixPanel } from '@/components/DisplayMatrixPanel';
+import { DeviceGroupPanel } from '@/components/DeviceGroupPanel';
 import { useTunaKvmStore } from '@/store/useTunaKvmStore';
 import { connectionQualityLabel, friendlyDeviceName } from '@/lib/i18n';
 import type { MonitorInfo, StitchSide } from '@/types/rpc';
@@ -960,6 +961,7 @@ export const ConsoleView: React.FC = () => {
       )}
 
       {/* 启用单机全屏接管模式确认弹窗 */}
+      <DeviceGroupPanel />
       {takeoverModalOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4">
           <Card className="w-full max-w-md p-5 shadow-xl">

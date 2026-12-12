@@ -67,6 +67,7 @@ async fn run(config: tunakvm_core::config::Config, seconds: Option<u64>, test: b
         test,
         stop,
     );
+    app.attach_endpoint_identity(endpoint.clone(), cert, key);
     #[cfg(target_os = "linux")]
     let _ = app
         .video

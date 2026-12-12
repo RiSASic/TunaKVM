@@ -69,10 +69,12 @@ Grab the ready-to-use installers from the [**Releases Page**](https://github.com
 
 | Platform | Download | Status |
 | :--- | :--- | :--- |
-| **Windows 10 / 11 (x64)** | `TunaKVM-Setup-Windows-x64.exe` | ✅ Standard NSIS installer, ready out of the box |
-| **Android 11+ (Phone / Tablet)** | `TunaKVM-Android-Universal.apk` | ✅ Signed universal APK (`arm64-v8a` + `x86_64`) |
-| **Linux (X11)** | Build from source (`cargo build --release`) | ✅ Daemon & CLI working |
-| **macOS 14+ (Apple Silicon)** | Build via `bash scripts/build_macos_dmg.sh` | 🧪 Source & DMG packaging script ready |
+| **Windows 10 / 11 (x64)** | `TunaKVM-Setup-Windows-x64.exe` | ✅ Stable: standard NSIS installer, ready out of the box |
+| **Android 11+ (Phone / Tablet)** | `TunaKVM-Android-Universal.apk` | ✅ Fixed brand launcher icon, multi-path LAN discovery, and SPAKE2/QUIC pairing (`arm64-v8a` + `x86_64`, verified on Honor Pad 9 Pro) |
+| **Linux x86_64 (X11)** | `TunaKVM-Linux-x86_64.deb` / `TunaKVM-Linux-x86_64.tar.gz` | ✅ X11 daemon, CLI, and web UI assets packaged; Wayland not implemented yet; Tauri shell requires GTK/WebKit2GTK dev headers |
+| **macOS 14+ (Apple Silicon)** | `TunaKVM-macOS-AppleSilicon.dmg` / `TunaKVM-macOS-AppleSilicon.tar.gz` | ✅ Built on Apple Silicon Mac (Rust + Swift `displayd`/`bridge` + Tauri `.app` + DMG); Screen Recording / Accessibility / Input Monitoring require explicit user TCC approval |
+
+> 📚 Engineering Docs: [Device Group Protocol](./docs/DEVICE_GROUP_PROTOCOL.md) · [Cross-Platform Build & Firewall Guide](./docs/PLATFORM_BUILD_GUIDE.md)
 
 ---
 

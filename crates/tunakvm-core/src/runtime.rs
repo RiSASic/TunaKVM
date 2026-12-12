@@ -110,6 +110,12 @@ struct State {
     last_heartbeat_release_ms: Option<u128>,
     last_disconnect_error: String,
 }
+struct EndpointCtx {
+    endpoint: quinn::Endpoint,
+    cert: Vec<u8>,
+    key: Vec<u8>,
+}
+
 pub struct App {
     pub video: crate::modules::video::VideoState,
     pub scene: crate::modules::scene::SceneState,
@@ -127,6 +133,9 @@ pub struct App {
     >,
     pub audio: crate::modules::audio::AudioState,
     pub clipboard: crate::modules::clipboard::ClipboardState,
+    pub group: Mutex<crate::group_store::GroupManager>,
+    endpoint_ctx: Mutex<Option<EndpointCtx>>,
+    active_dialers: Mutex<std::collections::HashSet<String>>,
     pub node_id: String,
     pub platform: Arc<dyn Desktop>,
     pub config: Config,
@@ -148,6 +157,7 @@ impl App {
         test_rpc: bool,
         shutdown: watch::Sender<bool>,
     ) -> Arc<Self> {
+        let group_mgr = crate::group_store::GroupManager::load(&c.identity_dir);
         Arc::new(Self {
             key_mapping: Default::default(),
             clipboard: Default::default(),
@@ -156,6 +166,9 @@ impl App {
             scene: Default::default(),
             video: Default::default(),
             pending: Default::default(),
+            group: Mutex::new(group_mgr),
+            endpoint_ctx: Mutex::new(None),
+            active_dialers: Mutex::new(std::collections::HashSet::new()),
             node_id: id,
             platform: p,
             peer_edges: Mutex::new(c.peer_edges.clone()),
@@ -188,6 +201,198 @@ impl App {
             .peers
             .get(peer)
             .is_some_and(|p| p.connection.close_reason().is_none())
+    }
+
+    pub fn attach_endpoint_identity(
+        self: &Arc<Self>,
+        endpoint: quinn::Endpoint,
+        cert: Vec<u8>,
+        key: Vec<u8>,
+    ) {
+        *self.endpoint_ctx.lock().unwrap() = Some(EndpointCtx {
+            endpoint,
+            cert,
+            key,
+        });
+        let _ = self.refresh_group_peers();
+    }
+
+    pub fn is_trusted_peer(&self, peer_fp: &str) -> bool {
+        if self
+            .config
+            .trusted_peers
+            .iter()
+            .any(|p| p.fingerprint == peer_fp)
+        {
+            return true;
+        }
+        let g = self.group.lock().unwrap();
+        if let Some(roster) = g.roster() {
+            if roster.revoked_device_ids.iter().any(|r| r == peer_fp) {
+                return false;
+            }
+            return roster
+                .members
+                .iter()
+                .any(|m| m.device_id == peer_fp && !m.revoked);
+        }
+        false
+    }
+
+    /// Hot-reloads the running QUIC endpoint's trusted certificate set (static trusted_peers +
+    /// active device group members), disconnects revoked members, and spawns dialers for new
+    /// group peers without restarting the daemon.
+    pub fn refresh_group_peers(self: &Arc<Self>) -> Result<()> {
+        let mut all_certs: Vec<Vec<u8>> = Vec::new();
+        for p in &self.config.trusted_peers {
+            if let Ok(bytes) = std::fs::read(&p.certificate) {
+                all_certs.push(bytes);
+            }
+        }
+        let (group_certs, group_peers, revoked_ids) = {
+            let g = self.group.lock().unwrap();
+            let _ = g.materialize_peer_certs();
+            let revoked = g
+                .roster()
+                .map(|r| r.revoked_device_ids.clone())
+                .unwrap_or_default();
+            (
+                g.trusted_cert_bytes(&self.node_id),
+                g.peer_entries(&self.node_id),
+                revoked,
+            )
+        };
+        all_certs.extend(group_certs);
+
+        // Close any active connections belonging to revoked group members.
+        if !revoked_ids.is_empty() {
+            let mut st = self.state.lock().unwrap();
+            for rev in &revoked_ids {
+                if let Some(ps) = st.peers.remove(rev) {
+                    ps.connection.close(3u32.into(), b"group membership revoked");
+                }
+            }
+        }
+
+        let endpoint_opt = {
+            let mut ctx_guard = self.endpoint_ctx.lock().unwrap();
+            if let Some(ctx) = ctx_guard.as_mut() {
+                tunakvm_protocol::transport::reload_trusted(
+                    &mut ctx.endpoint,
+                    &ctx.cert,
+                    &ctx.key,
+                    &all_certs,
+                )?;
+                Some(ctx.endpoint.clone())
+            } else {
+                None
+            }
+        };
+
+        if let Some(endpoint) = endpoint_opt {
+            for peer in group_peers.into_iter().filter(|p| p.connect) {
+                self.spawn_peer_dialer(endpoint.clone(), peer);
+            }
+        }
+        self.trigger_reconnect("group_roster_updated");
+        Ok(())
+    }
+
+    fn spawn_peer_dialer(self: &Arc<Self>, endpoint: quinn::Endpoint, peer: crate::config::Peer) {
+        {
+            let mut dialers = self.active_dialers.lock().unwrap();
+            if !dialers.insert(peer.fingerprint.clone()) {
+                return;
+            }
+        }
+        let a = self.clone();
+        tokio::spawn(async move {
+            const INITIATOR_INTERVAL: Duration = Duration::from_millis(1500);
+            const RESPONDER_GRACE: Duration = Duration::from_secs(6);
+            const RESPONDER_PROBE_INITIAL: Duration = Duration::from_secs(3);
+            const RESPONDER_PROBE_MAX: Duration = Duration::from_secs(6);
+
+            let is_initiator = is_dial_initiator(&a.node_id, &peer.fingerprint);
+            let mut offline_since: Option<Instant> = None;
+            let mut responder_backoff = RESPONDER_PROBE_INITIAL;
+            let mut stop = a.shutdown.subscribe();
+
+            loop {
+                if a.stopping.load(Ordering::Relaxed) || *stop.borrow() {
+                    break;
+                }
+                if !a.is_trusted_peer(&peer.fingerprint) {
+                    break;
+                }
+                if a.is_peer_connected(&peer.fingerprint) {
+                    offline_since = None;
+                    responder_backoff = RESPONDER_PROBE_INITIAL;
+                    tokio::select! {
+                        _ = stop.changed() => break,
+                        _ = a.reconnect_notify.notified() => {}
+                        _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                    }
+                    continue;
+                }
+                let now = Instant::now();
+                let since = *offline_since.get_or_insert(now);
+                let should_dial = is_initiator || since.elapsed() >= RESPONDER_GRACE;
+                if should_dial {
+                    if let Ok(Ok(conn)) = tokio::time::timeout(
+                        Duration::from_secs(3),
+                        connect_device(&endpoint, peer.address),
+                    )
+                    .await
+                    {
+                        let a2 = a.clone();
+                        tokio::spawn(async move {
+                            if let Err(e) = a2.connection(conn, true).await {
+                                tracing::debug!(event = "group_dial_session_ended", error = %e);
+                            }
+                        });
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                        continue;
+                    }
+                }
+                let delay = if is_initiator {
+                    INITIATOR_INTERVAL
+                } else {
+                    let d = responder_backoff;
+                    responder_backoff = (responder_backoff + Duration::from_secs(1)).min(RESPONDER_PROBE_MAX);
+                    d
+                };
+                tokio::select! {
+                    _ = stop.changed() => break,
+                    _ = a.reconnect_notify.notified() => {
+                        responder_backoff = RESPONDER_PROBE_INITIAL;
+                    }
+                    _ = tokio::time::sleep(delay) => {}
+                }
+            }
+            a.active_dialers.lock().unwrap().remove(&peer.fingerprint);
+        });
+    }
+
+    pub fn broadcast_group_roster(self: &Arc<Self>, roster: &tunakvm_protocol::group::GroupRoster) {
+        let Ok(payload) = serde_json::to_value(roster) else {
+            return;
+        };
+        let senders: Vec<(String, mpsc::Sender<Control>)> = {
+            let st = self.state.lock().unwrap();
+            st.peers
+                .iter()
+                .filter(|(_, p)| p.connection.close_reason().is_none())
+                .map(|(k, p)| (k.clone(), p.sender.clone()))
+                .collect()
+        };
+        for (_, tx) in senders {
+            let id = self.session_counter.fetch_add(1, Ordering::Relaxed);
+            let _ = tx.try_send(Control::ModuleRequest {
+                id,
+                method: "group.roster.sync".into(),
+                params: json!({ "roster": payload }),
+            });
+        }
     }
     /// Immediately reset reconnect backoff timers (e.g. on OS wake or network interface change).
     pub fn trigger_reconnect(&self, reason: &str) {
@@ -725,12 +930,7 @@ impl App {
         outbound: bool,
     ) -> Result<()> {
         let peer = peer_fingerprint(&connection)?;
-        if !self
-            .config
-            .trusted_peers
-            .iter()
-            .any(|p| p.fingerprint == peer)
-        {
+        if !self.is_trusted_peer(&peer) {
             connection.close(2u32.into(), b"untrusted certificate");
             bail!("untrusted certificate");
         }
@@ -1031,6 +1231,7 @@ impl App {
                             | "usb.status"
                             | "usb.import"
                             | "usb.release-import"
+                            | "group.roster.sync"
                     );
                     let result = if !permitted {
                         Err(anyhow::anyhow!("remote module method forbidden"))
@@ -1040,6 +1241,8 @@ impl App {
                         Err(anyhow::anyhow!("USB exporter identity mismatch"))
                     } else if method == "video.enter" {
                         a.video_enter(&peer, params).await
+                    } else if method == "group.roster.sync" {
+                        a.rpc("group.import_roster", params).await
                     } else {
                         a.rpc(&method, params).await
                     };
@@ -1283,16 +1486,249 @@ impl App {
                     *self.key_mapping.lock().unwrap() = mapping;
                     Ok(json!({"mode":mapping}))
                 }
-                "discovery.list" => Ok(json!(
-                    tunakvm_protocol::discovery::discover(
-                        params["target"]
-                            .as_str()
-                            .unwrap_or("255.255.255.255:24874")
-                            .parse()?,
-                        params["timeout_ms"].as_u64().unwrap_or(1000)
+                "discovery.list" => {
+                    let known: Vec<std::net::SocketAddr> = self
+                        .config
+                        .trusted_peers
+                        .iter()
+                        .map(|p| p.address)
+                        .collect();
+                    let target = params["target"].as_str().unwrap_or("255.255.255.255:24874");
+                    let timeout_ms = params["timeout_ms"].as_u64().unwrap_or(1200);
+                    let parsed: std::net::SocketAddr = target.parse()?;
+                    if parsed.ip() == std::net::IpAddr::V4(std::net::Ipv4Addr::BROADCAST) {
+                        let report = tunakvm_protocol::discovery::discover_with_report(
+                            Vec::new(),
+                            known,
+                            Some(parsed.port()),
+                            timeout_ms,
+                        )
+                        .await?;
+                        Ok(json!(report.devices))
+                    } else {
+                        Ok(json!(
+                            tunakvm_protocol::discovery::discover(parsed, timeout_ms).await?
+                        ))
+                    }
+                }
+                "discovery.diagnose" => {
+                    let known: Vec<std::net::SocketAddr> = self
+                        .config
+                        .trusted_peers
+                        .iter()
+                        .map(|p| p.address)
+                        .collect();
+                    let timeout_ms = params["timeout_ms"].as_u64().unwrap_or(1200);
+                    let report = tunakvm_protocol::discovery::discover_with_report(
+                        Vec::new(),
+                        known,
+                        None,
+                        timeout_ms,
                     )
-                    .await?
-                )),
+                    .await?;
+                    Ok(json!(report))
+                }
+                "group.status" => {
+                    let connected_ids: std::collections::HashSet<String> = {
+                        let st = self.state.lock().unwrap();
+                        st.peers
+                            .iter()
+                            .filter(|(_, p)| p.connection.close_reason().is_none())
+                            .map(|(k, _)| k.clone())
+                            .collect()
+                    };
+                    let g = self.group.lock().unwrap();
+                    let is_admin = g.has_admin_key();
+                    if let Some(roster) = g.roster() {
+                        let members: Vec<Value> = roster
+                            .members
+                            .iter()
+                            .map(|m| {
+                                json!({
+                                    "device_id": m.device_id,
+                                    "alias": m.alias,
+                                    "platform": m.platform,
+                                    "role": m.role,
+                                    "permissions": m.permissions,
+                                    "endpoints": m.endpoints,
+                                    "online": m.device_id == self.node_id || connected_ids.contains(&m.device_id),
+                                    "is_self": m.device_id == self.node_id,
+                                })
+                            })
+                            .collect();
+                        Ok(json!({
+                            "active": true,
+                            "is_admin": is_admin,
+                            "group_id": roster.group_id,
+                            "group_name": roster.group_name,
+                            "roster_version": roster.roster_version,
+                            "admin_device_id": roster.admin_device_id,
+                            "members": members,
+                            "revoked_device_ids": roster.revoked_device_ids,
+                            "roster": roster,
+                        }))
+                    } else {
+                        Ok(json!({
+                            "active": false,
+                            "is_admin": false,
+                            "members": [],
+                            "revoked_device_ids": [],
+                        }))
+                    }
+                }
+                "group.create" => {
+                    let group_name = params["group_name"]
+                        .as_str()
+                        .context("group_name required")?
+                        .to_string();
+                    let alias = params["alias"].as_str().unwrap_or("").to_string();
+                    let cert = std::fs::read(self.config.identity_dir.join("device.der"))
+                        .context("read local device.der")?;
+                    let endpoints = params["endpoints"]
+                        .as_array()
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|v| v.as_str().map(str::to_string))
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_else(|| {
+                            tunakvm_protocol::discovery::enumerate_lan_interfaces()
+                                .into_iter()
+                                .map(|i| format!("{}:{}", i.local_ip, self.config.listen.port()))
+                                .collect()
+                        });
+                    let roster = {
+                        let mut g = self.group.lock().unwrap();
+                        g.create_group(self.platform.as_ref(), group_name, alias, &cert, endpoints)?
+                    };
+                    self.refresh_group_peers()?;
+                    Ok(json!({ "roster": roster }))
+                }
+                "group.invite" => {
+                    let alias = params["alias"].as_str().unwrap_or("Member").to_string();
+                    let platform = params["platform"].as_str().unwrap_or("unknown").to_string();
+                    let cert_der = if let Some(hex_str) = params["certificate_hex"].as_str() {
+                        hex::decode(hex_str).context("invalid certificate_hex")?
+                    } else if let Some(path_str) = params["certificate_path"].as_str() {
+                        std::fs::read(path_str).context("read peer certificate_path")?
+                    } else if let Some(dev_id) = params["device_id"].as_str() {
+                        let peer = self
+                            .config
+                            .trusted_peers
+                            .iter()
+                            .find(|p| p.fingerprint == dev_id)
+                            .context("device_id not found in paired trusted_peers; complete SPAKE2 pairing first")?;
+                        std::fs::read(&peer.certificate).context("read paired peer certificate")?
+                    } else {
+                        bail!("certificate_hex, certificate_path, or paired device_id required");
+                    };
+                    let endpoints: Vec<String> = params["endpoints"]
+                        .as_array()
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|v| v.as_str().map(str::to_string))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let role: tunakvm_protocol::group::GroupRole = params
+                        .get("role")
+                        .and_then(|v| serde_json::from_value(v.clone()).ok())
+                        .unwrap_or(tunakvm_protocol::group::GroupRole::Member);
+                    let permissions: tunakvm_protocol::group::DevicePermissions = params
+                        .get("permissions")
+                        .and_then(|v| serde_json::from_value(v.clone()).ok())
+                        .unwrap_or_else(|| match role {
+                            tunakvm_protocol::group::GroupRole::Admin => {
+                                tunakvm_protocol::group::DevicePermissions::admin_default()
+                            }
+                            tunakvm_protocol::group::GroupRole::Member => {
+                                tunakvm_protocol::group::DevicePermissions::member_default()
+                            }
+                            tunakvm_protocol::group::GroupRole::Restricted => {
+                                tunakvm_protocol::group::DevicePermissions::restricted_default()
+                            }
+                        });
+                    let roster = {
+                        let mut g = self.group.lock().unwrap();
+                        g.enroll_member(
+                            self.platform.as_ref(),
+                            &self.node_id,
+                            alias,
+                            platform,
+                            &cert_der,
+                            endpoints,
+                            role,
+                            permissions,
+                        )?
+                    };
+                    self.refresh_group_peers()?;
+                    self.broadcast_group_roster(&roster);
+                    Ok(json!({ "roster": roster }))
+                }
+                "group.import_roster" => {
+                    let roster_val = params
+                        .get("roster")
+                        .cloned()
+                        .unwrap_or_else(|| params.clone());
+                    let incoming: tunakvm_protocol::group::GroupRoster =
+                        serde_json::from_value(roster_val)?;
+                    let accepted = {
+                        let mut g = self.group.lock().unwrap();
+                        g.import_roster(incoming)?
+                    };
+                    self.refresh_group_peers()?;
+                    Ok(json!({ "roster": accepted }))
+                }
+                "group.remove_member" => {
+                    let device_id = params["device_id"]
+                        .as_str()
+                        .context("device_id required")?;
+                    let roster = {
+                        let mut g = self.group.lock().unwrap();
+                        g.remove_member(self.platform.as_ref(), device_id)?
+                    };
+                    self.refresh_group_peers()?;
+                    self.broadcast_group_roster(&roster);
+                    Ok(json!({ "roster": roster }))
+                }
+                "group.set_permissions" => {
+                    let device_id = params["device_id"]
+                        .as_str()
+                        .context("device_id required")?;
+                    let role: tunakvm_protocol::group::GroupRole =
+                        serde_json::from_value(params["role"].clone())?;
+                    let permissions: tunakvm_protocol::group::DevicePermissions =
+                        serde_json::from_value(params["permissions"].clone())?;
+                    let roster = {
+                        let mut g = self.group.lock().unwrap();
+                        g.update_permissions(
+                            self.platform.as_ref(),
+                            &self.node_id,
+                            device_id,
+                            role,
+                            permissions,
+                        )?
+                    };
+                    self.broadcast_group_roster(&roster);
+                    Ok(json!({ "roster": roster }))
+                }
+                "group.sync" => {
+                    let roster_opt = self.group.lock().unwrap().roster().cloned();
+                    if let Some(roster) = roster_opt {
+                        self.broadcast_group_roster(&roster);
+                        Ok(json!({ "synced": true, "roster_version": roster.roster_version }))
+                    } else {
+                        Ok(json!({ "synced": false }))
+                    }
+                }
+                "group.leave" => {
+                    {
+                        let mut g = self.group.lock().unwrap();
+                        g.leave_group()?;
+                    }
+                    self.refresh_group_peers()?;
+                    Ok(json!({ "left": true }))
+                }
                 "clipboard.status" => Ok(
                     json!({"offer":self.clipboard.remote.lock().unwrap().as_ref().map(|x|&x.1),"source":self.clipboard.source.lock().unwrap().as_ref().map(|s|&s.offer),"metadata_enqueue_rtt_ms":*self.clipboard.ack_ms.lock().unwrap(),"transfer":self.clipboard.progress.status()}),
                 ),

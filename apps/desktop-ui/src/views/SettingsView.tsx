@@ -13,6 +13,7 @@ import {
 import { Badge, Card, SegmentedControl, Switch } from '@/components/ui';
 import { useTunaKvmStore } from '@/store/useTunaKvmStore';
 import { client } from '@/lib/client';
+import { UpdateCheckCard } from '@/components/UpdateCheckCard';
 import { shortFp } from '@/lib/i18n';
 import type { KeyboardMappingMode, ThemeMode } from '@/types/rpc';
 
@@ -277,6 +278,9 @@ export const SettingsView: React.FC = () => {
           </div>
         </Card>
       )}
+
+      {/* 版本与 GitHub 自动更新 */}
+      <UpdateCheckCard />
 
       {/* Windows 防火墙检查 */}
       {firewall?.supported && (

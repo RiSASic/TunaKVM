@@ -21,6 +21,7 @@ class RemoteTouchpadActivity : Activity(), NativeBridge.Callback {
     private lateinit var statusText: TextView
     private lateinit var textInput: EditText
     private var client = 0L
+    private var networkCallback: android.net.ConnectivityManager.NetworkCallback? = null
     private var hostAlias = ""
     private var hostAddress = ""
     private var hostCert = ""
@@ -239,6 +240,9 @@ class RemoteTouchpadActivity : Activity(), NativeBridge.Callback {
             .put("auto_exit_secs", 0)
         runCatching {
             client = NativeBridge.connect(cfg.toString(), this)
+            networkCallback = NetworkDiscoveryHelper.registerNetworkCallback(this) {
+                if (client != 0L) NativeBridge.reconnectNow(client)
+            }
         }.onFailure { err ->
             statusText.text = "连接失败: ${err.message}"
         }
@@ -260,6 +264,9 @@ class RemoteTouchpadActivity : Activity(), NativeBridge.Callback {
     }
 
     private fun disconnectAndFinish() {
+        NetworkDiscoveryHelper.unregisterNetworkCallback(this, networkCallback)
+        networkCallback = null
+        latchedMods.clear()
         if (client != 0L) {
             runCatching { sendFrame(JSONObject().put("type", "INPUT_RELEASE_ALL")) }
             NativeBridge.disconnect(client)
@@ -270,6 +277,9 @@ class RemoteTouchpadActivity : Activity(), NativeBridge.Callback {
     }
 
     override fun onDestroy() {
+        NetworkDiscoveryHelper.unregisterNetworkCallback(this, networkCallback)
+        networkCallback = null
+        latchedMods.clear()
         if (client != 0L) {
             runCatching { sendFrame(JSONObject().put("type", "INPUT_RELEASE_ALL")) }
             NativeBridge.disconnect(client)
@@ -285,8 +295,13 @@ class RemoteTouchpadActivity : Activity(), NativeBridge.Callback {
         val state = runCatching { JSONObject(json) }.getOrNull() ?: return
         Handler(Looper.getMainLooper()).post {
             when (state.optString("state")) {
+                "connecting" -> statusText.text = "正在连接 $hostAlias…"
                 "connected" -> statusText.text = "已连接 $hostAlias（遥控触控板就绪）"
-                "disconnected" -> statusText.text = "连接中断，正在自动重连 $hostAlias…"
+                "disconnected" -> {
+                    latchedMods.clear()
+                    val err = state.optString("error")
+                    statusText.text = if (err.isNotBlank()) "断开重连中 · $err" else "连接中断，正在自动重连 $hostAlias…"
+                }
                 "stopped" -> statusText.text = "已断开"
             }
         }

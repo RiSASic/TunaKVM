@@ -100,7 +100,7 @@ impl Clipboard {
                             }
                         }
                     }
-                    let roots = v["files"]
+                    let roots: Vec<PathBuf> = v["files"]
                         .as_array()
                         .map(|a| {
                             a.iter()

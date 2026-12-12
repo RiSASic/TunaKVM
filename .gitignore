@@ -17,6 +17,7 @@ releases/*.exe
 releases/*.apk
 releases/*.dmg
 releases/*.msi
+releases/*.deb
 
 # Keys, certificates & local secrets (NEVER commit)
 *.keystore
@@ -59,4 +60,5 @@ docs/TunaKVM_2.0_verification.md
 scripts/*
 !scripts/check_local.sh
 !scripts/build_android_native.sh
+!scripts/build_linux_pkg.sh
 !scripts/build_macos_dmg.sh

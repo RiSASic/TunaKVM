@@ -31,6 +31,41 @@ class TunaKvmClient {
     await invoke<void>('open_macos_privacy_settings', { pane });
   }
 
+  public async checkGithubUpdate(): Promise<{
+    current_version: string;
+    latest_version: string;
+    tag_name: string;
+    has_update: boolean;
+    release_name: string;
+    notes: string;
+    release_url: string;
+    download_url: string;
+    published_at: string;
+  }> {
+    if (!isTauriRuntime()) {
+      return {
+        current_version: '0.0.2',
+        latest_version: '0.0.2',
+        tag_name: 'v0.0.2',
+        has_update: false,
+        release_name: 'TunaKVM v0.0.2',
+        notes: '',
+        release_url: 'https://github.com/RiSASic/TunaKVM/releases',
+        download_url: 'https://github.com/RiSASic/TunaKVM/releases',
+        published_at: '',
+      };
+    }
+    return invoke('check_github_update');
+  }
+
+  public async openExternalUrl(url: string): Promise<void> {
+    if (!isTauriRuntime()) {
+      window.open(url, '_blank', 'noopener,noreferrer');
+      return;
+    }
+    await invoke<void>('open_external_url', { url });
+  }
+
   public async ensureDaemonRunning(): Promise<boolean> {
     if (!isTauriRuntime()) return false;
     try {

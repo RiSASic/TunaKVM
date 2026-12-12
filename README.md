@@ -69,10 +69,12 @@
 
 | 平台 | 下载文件 | 当前状态 |
 | :--- | :--- | :--- |
-| **Windows 10 / 11 (x64)** | `TunaKVM-Setup-Windows-x64.exe` | ✅ 完整中文安装向导，开箱即用 |
-| **Android 11+ (手机 / 平板)** | `TunaKVM-Android-Universal.apk` | ✅ 签名通用包（内置 `arm64-v8a` + `x86_64`） |
-| **Linux (X11)** | 从源码编译 (`cargo build --release`) | ✅ 守护进程与 CLI 可用 |
-| **macOS 14+ (Apple Silicon)** | 从源码运行 `bash scripts/build_macos_dmg.sh` | 🧪 源码与打包脚本已就绪，欢迎自编译体验 |
+| **Windows 10 / 11 (x64)** | `TunaKVM-Setup-Windows-x64.exe` | ✅ 稳定版：完整中文安装向导，开箱即用 |
+| **Android 11+ (手机 / 平板)** | `TunaKVM-Android-Universal.apk` | ✅ 已修复品牌图标、多路径局域网发现与 SPAKE2/QUIC 连接（内置 `arm64-v8a` + `x86_64`，荣耀平板 9 Pro 实机验证） |
+| **Linux x86_64 (X11)** | `TunaKVM-Linux-x86_64.deb` / `TunaKVM-Linux-x86_64.tar.gz` | ✅ 守护进程（X11）、CLI 与前端资源已构建打包；Wayland 尚未实现；Tauri 桌面壳需本机安装 GTK/WebKit2GTK 头文件后按指南构建 |
+| **macOS 14+ (Apple Silicon)** | `TunaKVM-macOS-AppleSilicon.dmg` / `TunaKVM-macOS-AppleSilicon.tar.gz` | ✅ 已在 Apple Silicon Mac 实机完成 Rust + Swift (`displayd`/`bridge`) + Tauri `.app` 与 DMG 构建；屏幕录制/辅助功能/输入监控需用户主动授予 TCC 权限 |
+
+> 📚 工程文档：[设备组协议与数据结构](./docs/DEVICE_GROUP_PROTOCOL.md) · [跨平台构建与防火墙指南](./docs/PLATFORM_BUILD_GUIDE.md)
 
 ---
 

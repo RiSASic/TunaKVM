@@ -32,6 +32,7 @@ class DisplaySessionActivity : Activity(), SurfaceHolder.Callback, NativeBridge.
     private lateinit var audioBtn: Button
 
     private var client = 0L
+    private var networkCallback: android.net.ConnectivityManager.NetworkCallback? = null
     private var decoder: MediaCodec? = null
     private var decoderMime: String? = null
     private var streamWidth = 1920
@@ -178,6 +179,9 @@ class DisplaySessionActivity : Activity(), SurfaceHolder.Callback, NativeBridge.
         runCatching {
             client = NativeBridge.connect(cfg.toString(), this)
             NativeBridge.setAudio(client, false, audioReceive)
+            networkCallback = NetworkDiscoveryHelper.registerNetworkCallback(this) {
+                if (client != 0L) NativeBridge.reconnectNow(client)
+            }
         }.onFailure { err ->
             statusLabel.text = "连接启动失败: ${err.message}"
         }
@@ -192,6 +196,8 @@ class DisplaySessionActivity : Activity(), SurfaceHolder.Callback, NativeBridge.
 
     private fun reclaim() {
         videoAllowed = false
+        NetworkDiscoveryHelper.unregisterNetworkCallback(this, networkCallback)
+        networkCallback = null
         if (client != 0L) {
             runCatching { send(JSONObject().put("type", "INPUT_RELEASE_ALL")) }
             NativeBridge.disconnect(client)
@@ -255,8 +261,12 @@ class DisplaySessionActivity : Activity(), SurfaceHolder.Callback, NativeBridge.
         val state = runCatching { JSONObject(json) }.getOrNull() ?: return
         Handler(Looper.getMainLooper()).post {
             when (state.optString("state")) {
+                "connecting" -> statusLabel.text = "正在连接 $hostAlias (${state.optString("address")})…"
                 "connected" -> statusLabel.text = "已连接 $hostAlias（等待主机推流或直接交互）"
-                "disconnected" -> statusLabel.text = "连接中断，正在自动重连 $hostAlias…"
+                "disconnected" -> {
+                    val err = state.optString("error")
+                    statusLabel.text = if (err.isNotBlank()) "断开重连中 · $err" else "连接中断，正在自动重连 $hostAlias…"
+                }
                 "stopped" -> statusLabel.text = "连接已停止"
             }
         }

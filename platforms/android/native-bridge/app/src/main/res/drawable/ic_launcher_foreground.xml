@@ -1,0 +1,39 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- 主屏幕外框（左后） -->
+    <path
+        android:fillColor="#38BDF8"
+        android:fillAlpha="0.32"
+        android:strokeColor="#BAE6FD"
+        android:strokeWidth="2.8"
+        android:strokeLineJoin="round"
+        android:pathData="M26,33 L62,33 C64.2,33 66,34.8 66,37 L66,61 C66,63.2 64.2,65 62,65 L26,65 C23.8,65 22,63.2 22,61 L22,37 C22,34.8 23.8,33 26,33 Z"/>
+    <!-- 副屏幕/平板外框（右前） -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:fillAlpha="0.18"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="3.2"
+        android:strokeLineJoin="round"
+        android:pathData="M46,43 L82,43 C84.2,43 86,44.8 86,47 L86,71 C86,73.2 84.2,75 82,75 L46,75 C43.8,75 42,73.2 42,71 L42,47 C42,44.8 43.8,43 46,43 Z"/>
+    <!-- 金枪鱼尾翼/跨屏流光徽标（TunaKVM 品牌核心符号） -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M34,54 C42,46 53,46 61,54 C53,62 42,62 34,54 Z"/>
+    <path
+        android:fillColor="#38BDF8"
+        android:pathData="M60,54 L73,46 L69,54 L73,62 Z"/>
+    <!-- 中心互联节点 -->
+    <path
+        android:fillColor="#1D4ED8"
+        android:pathData="M44,54 A3,3 0 1,0 50,54 A3,3 0 1,0 44,54 Z"/>
+    <!-- 底部底座线 -->
+    <path
+        android:strokeColor="#BAE6FD"
+        android:strokeWidth="3"
+        android:strokeLineCap="round"
+        android:pathData="M54,81 L74,81"/>
+</vector>

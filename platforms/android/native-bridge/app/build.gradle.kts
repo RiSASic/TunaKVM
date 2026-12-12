@@ -11,18 +11,22 @@ android {
         applicationId = "org.tunakvm.bridge"
         minSdk = 26
         targetSdk = 35
-        versionCode = 200
-        versionName = "2.0.0"
+        versionCode = 202
+        versionName = "0.0.2"
     }
 
     signingConfigs {
         create("release") {
-            val ks = file("tunakvm-release.keystore")
-            if (ks.exists()) {
-                storeFile = ks
-                storePassword = System.getenv("TUNAKVM_KS_PASS") ?: "tunakvm2026"
-                keyAlias = "tunakvm"
-                keyPassword = System.getenv("TUNAKVM_KS_PASS") ?: "tunakvm2026"
+            val ksPath = System.getenv("TUNAKVM_KEYSTORE_PATH")
+            val ksPass = System.getenv("TUNAKVM_KEYSTORE_PASSWORD") ?: System.getenv("TUNAKVM_KS_PASS")
+            val keyAliasEnv = System.getenv("TUNAKVM_KEY_ALIAS") ?: "tunakvm"
+            val keyPassEnv = System.getenv("TUNAKVM_KEY_PASSWORD") ?: ksPass
+            val ksFile = if (!ksPath.isNullOrBlank()) file(ksPath) else file("tunakvm-release.keystore")
+            if (ksFile.exists() && !ksPass.isNullOrBlank()) {
+                storeFile = ksFile
+                storePassword = ksPass
+                keyAlias = keyAliasEnv
+                keyPassword = keyPassEnv
             }
         }
     }
@@ -30,7 +34,12 @@ android {
     buildTypes {
         release {
             isMinifyEnabled = false
-            signingConfig = signingConfigs.getByName("release")
+            val releaseSign = signingConfigs.getByName("release")
+            if (releaseSign.storeFile != null && !releaseSign.storePassword.isNullOrBlank()) {
+                signingConfig = releaseSign
+            } else {
+                signingConfig = signingConfigs.getByName("debug")
+            }
         }
     }
 

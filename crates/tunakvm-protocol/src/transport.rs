@@ -86,6 +86,72 @@ pub fn endpoint(
     endpoint.set_default_client_config(client);
     Ok(endpoint)
 }
+
+/// Hot-reloads the trusted peer certificate set on a running QUIC endpoint without restarting the daemon.
+pub fn reload_trusted(
+    endpoint: &mut quinn::Endpoint,
+    cert: &[u8],
+    key: &[u8],
+    trusted: &[Vec<u8>],
+) -> Result<()> {
+    let mut roots = rustls::RootCertStore::empty();
+    if trusted.is_empty() {
+        let (ephemeral_cert, _) = generate_identity()?;
+        roots
+            .add(CertificateDer::from(ephemeral_cert))
+            .context("ephemeral standby certificate")?;
+    } else {
+        for c in trusted {
+            roots
+                .add(CertificateDer::from(c.clone()))
+                .context("trusted certificate")?;
+        }
+    }
+    let provider = Arc::new(provider());
+    let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+        Arc::new(roots.clone()),
+        provider.clone(),
+    )
+    .build()?;
+    let keys = || PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.to_vec()));
+    let chain = || vec![CertificateDer::from(cert.to_vec())];
+    let mut server = rustls::ServerConfig::builder_with_provider(provider.clone())
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(chain(), keys())?;
+    server.alpn_protocols = vec![ALPN.to_vec()];
+    server.max_early_data_size = 0;
+    let mut transport = quinn::TransportConfig::default();
+    transport.max_idle_timeout(Some(Duration::from_secs(10).try_into()?));
+    transport.keep_alive_interval(Some(Duration::from_secs(2)));
+    transport.datagram_receive_buffer_size(Some(64 * 1024));
+    transport.datagram_send_buffer_size(64 * 1024);
+    transport.max_concurrent_bidi_streams(16u32.into());
+    transport.max_concurrent_uni_streams(16u32.into());
+    let mut ack = quinn::AckFrequencyConfig::default();
+    ack.ack_eliciting_threshold(0u32.into())
+        .max_ack_delay(Some(Duration::from_millis(1)));
+    transport.ack_frequency_config(Some(ack));
+    let transport = Arc::new(transport);
+    let mut server_cfg = quinn::ServerConfig::with_crypto(Arc::new(
+        quinn::crypto::rustls::QuicServerConfig::try_from(server)?,
+    ));
+    server_cfg.transport_config(transport.clone());
+    endpoint.set_server_config(Some(server_cfg));
+
+    let mut client = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .with_root_certificates(roots)
+        .with_client_auth_cert(chain(), keys())?;
+    client.alpn_protocols = vec![ALPN.to_vec()];
+    client.enable_early_data = false;
+    let mut client_cfg = quinn::ClientConfig::new(Arc::new(
+        quinn::crypto::rustls::QuicClientConfig::try_from(client)?,
+    ));
+    client_cfg.transport_config(transport);
+    endpoint.set_default_client_config(client_cfg);
+    Ok(())
+}
 pub fn peer_fingerprint(connection: &quinn::Connection) -> Result<String> {
     let identity = connection
         .peer_identity()
