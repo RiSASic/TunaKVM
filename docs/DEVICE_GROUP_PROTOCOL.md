@@ -47,3 +47,8 @@ TunaKVM 设备组用于解决多台设备（Windows / Linux / macOS / Android）
   - `group.sync`：向所有在线组成员广播最新签名目录
   - `group.leave`：退出当前设备组
 - 远端 QUIC 控制信道：`Control::ModuleRequest` 支持 `group.roster.sync`，接收端强制校验管理员 Ed25519 签名与单调 `roster_version` 后才接受更新。
+
+
+## 0.0.3-dev 本地补充
+
+[设备组与签名目录](v0.0.3/LOCAL.md)

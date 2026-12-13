@@ -114,7 +114,55 @@ pub struct GroupRoster {
     pub members: Vec<GroupMember>,
     #[serde(default)]
     pub revoked_device_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub admin_rotations: Vec<AdminRotation>,
     pub roster_signature_hex: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminRotation {
+    pub version: u64,
+    pub public_key_hex: String,
+    pub previous_admin_signature_hex: String,
+}
+
+impl AdminRotation {
+    fn message(&self, group: &str) -> Result<Vec<u8>> {
+        Ok(serde_json::to_vec(&(
+            "tunakvm-admin-rotation/v1",
+            group,
+            self.version,
+            &self.public_key_hex,
+        ))?)
+    }
+}
+
+pub fn admin_public_key(key: &[u8]) -> Result<String> {
+    let pair = Ed25519KeyPair::from_pkcs8(key)
+        .map_err(|_| anyhow::anyhow!("invalid admin signing key"))?;
+    Ok(hex::encode(pair.public_key().as_ref()))
+}
+
+pub fn authorize_rotation(
+    old_key: &[u8],
+    roster: &mut GroupRoster,
+    new_public: &[u8],
+) -> Result<()> {
+    let pair = Ed25519KeyPair::from_pkcs8(old_key)
+        .map_err(|_| anyhow::anyhow!("invalid admin signing key"))?;
+    ensure!(
+        hex::encode(pair.public_key().as_ref()) == roster.admin_signing_pubkey_hex,
+        "wrong admin key"
+    );
+    let mut proof = AdminRotation {
+        version: roster.roster_version,
+        public_key_hex: hex::encode(new_public),
+        previous_admin_signature_hex: String::new(),
+    };
+    proof.previous_admin_signature_hex =
+        hex::encode(pair.sign(&proof.message(&roster.group_id)?).as_ref());
+    roster.admin_rotations.push(proof);
+    Ok(())
 }
 
 pub fn now_unix() -> u64 {
@@ -158,7 +206,7 @@ fn membership_signing_bytes(cred: &MembershipCredential) -> Result<Vec<u8>> {
 }
 
 fn roster_signing_bytes(roster: &GroupRoster) -> Result<Vec<u8>> {
-    let canonical = serde_json::json!({
+    let mut canonical = serde_json::json!({
         "domain": "tunakvm-group-roster/v1",
         "group_id": roster.group_id,
         "group_name": roster.group_name,
@@ -168,6 +216,10 @@ fn roster_signing_bytes(roster: &GroupRoster) -> Result<Vec<u8>> {
         "members": roster.members,
         "revoked_device_ids": roster.revoked_device_ids,
     });
+    // Keep the exact v1 signing payload until the first rotation.
+    if !roster.admin_rotations.is_empty() {
+        canonical["admin_rotations"] = serde_json::to_value(&roster.admin_rotations)?;
+    }
     Ok(serde_json::to_vec(&canonical)?)
 }
 
@@ -241,8 +293,8 @@ pub fn verify_roster(roster: &GroupRoster) -> Result<()> {
     ensure!(!roster.group_id.is_empty(), "empty group_id");
     ensure!(!roster.group_name.is_empty(), "empty group_name");
     ensure!(roster.roster_version >= 1, "invalid roster_version");
-    let pubkey =
-        hex::decode(&roster.admin_signing_pubkey_hex).context("invalid admin_signing_pubkey_hex")?;
+    let pubkey = hex::decode(&roster.admin_signing_pubkey_hex)
+        .context("invalid admin_signing_pubkey_hex")?;
     let sig = hex::decode(&roster.roster_signature_hex).context("invalid roster_signature_hex")?;
     let msg = roster_signing_bytes(roster)?;
     UnparsedPublicKey::new(&ED25519, &pubkey)
@@ -267,7 +319,7 @@ pub fn verify_roster(roster: &GroupRoster) -> Result<()> {
 }
 
 /// Validates and merges a newer signed roster into local state.
-/// Rejects rosters with a different group_id, different admin signing key, or older version.
+/// Rejects rosters with a different group_id, unauthorized admin key changes, or older version.
 pub fn accept_updated_roster(
     current: Option<&GroupRoster>,
     incoming: GroupRoster,
@@ -275,8 +327,28 @@ pub fn accept_updated_roster(
     verify_roster(&incoming)?;
     if let Some(cur) = current {
         ensure!(cur.group_id == incoming.group_id, "group_id mismatch");
+        let updates = incoming
+            .admin_rotations
+            .strip_prefix(cur.admin_rotations.as_slice())
+            .context("admin rotation history mismatch")?;
+        let mut key = &cur.admin_signing_pubkey_hex;
+        let mut version = cur.roster_version;
+        for proof in updates {
+            ensure!(
+                proof.version > version && proof.version <= incoming.roster_version,
+                "invalid rotation version"
+            );
+            UnparsedPublicKey::new(&ED25519, hex::decode(key)?)
+                .verify(
+                    &proof.message(&cur.group_id)?,
+                    &hex::decode(&proof.previous_admin_signature_hex)?,
+                )
+                .map_err(|_| anyhow::anyhow!("invalid admin rotation signature"))?;
+            key = &proof.public_key_hex;
+            version = proof.version;
+        }
         ensure!(
-            cur.admin_signing_pubkey_hex == incoming.admin_signing_pubkey_hex,
+            key == &incoming.admin_signing_pubkey_hex,
             "admin signing key mismatch"
         );
         if incoming.roster_version < cur.roster_version {
@@ -373,9 +445,24 @@ mod tests {
                 },
             ],
             revoked_device_ids: vec![],
+            admin_rotations: vec![],
             roster_signature_hex: String::new(),
         };
         sign_roster(&admin_pkcs8, &mut roster)?;
+        // A valid signature by a replacement key cannot authorize itself.
+        let (new_key, public) = generate_admin_signing_key()?;
+        let mut forged = roster.clone();
+        forged.members.clear();
+        forged.roster_version += 1;
+        authorize_rotation(&admin_pkcs8, &mut forged, &public)?;
+        forged.admin_rotations[0].previous_admin_signature_hex = "00".repeat(64);
+        sign_roster(&new_key, &mut forged)?;
+        verify_roster(&forged)?;
+        assert!(accept_updated_roster(Some(&roster), forged.clone()).is_err());
+        forged.admin_rotations.clear();
+        sign_roster(&new_key, &mut forged)?;
+        assert!(accept_updated_roster(Some(&roster), forged).is_err());
+
         verify_roster(&roster)?;
 
         // Tampering with group name must invalidate signature

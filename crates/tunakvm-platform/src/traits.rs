@@ -106,12 +106,22 @@ pub trait Desktop: Send + Sync {
     fn inject_in_display(&self, packet: &Packet, _bounds: [i32; 4]) -> Result<()> {
         self.inject(packet)
     }
+    fn inject_mapped(
+        &self,
+        frame: &tunakvm_protocol::input::InputFrame,
+        _bounds: Option<[i32; 4]>,
+    ) -> Result<()> {
+        self.inject_unified(frame)
+    }
     fn inject_unified(&self, _frame: &tunakvm_protocol::input::InputFrame) -> Result<()> {
         anyhow::bail!("unified input unsupported by this platform adapter")
     }
     fn release(&self) -> Result<()>;
     fn emergency(&self) -> Result<()>;
     fn test_emergency_hotkey(&self) -> Result<()>;
+    fn system_permissions(&self) -> Option<serde_json::Value> {
+        None
+    }
     fn status(&self) -> DesktopStatus;
     fn memory_bytes(&self) -> Result<u64>;
     fn protect_secret(&self, bytes: &[u8]) -> Result<Vec<u8>>;

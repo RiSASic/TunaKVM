@@ -8,7 +8,6 @@ import type {
   KeyPairOutcome,
   LocalHostInfo,
   LogEntry,
-  PairingResult,
   StitchSide,
 } from '@/types/rpc';
 
@@ -43,17 +42,7 @@ class TunaKvmClient {
     published_at: string;
   }> {
     if (!isTauriRuntime()) {
-      return {
-        current_version: '0.0.2',
-        latest_version: '0.0.2',
-        tag_name: 'v0.0.2',
-        has_update: false,
-        release_name: 'TunaKVM v0.0.2',
-        notes: '',
-        release_url: 'https://github.com/RiSASic/TunaKVM/releases',
-        download_url: 'https://github.com/RiSASic/TunaKVM/releases',
-        published_at: '',
-      };
+      throw new Error('浏览器预览无法检查桌面更新');
     }
     return invoke('check_github_update');
   }
@@ -228,22 +217,7 @@ class TunaKvmClient {
     });
   }
 
-  public async startPairing(
-    mode: 'listen' | 'connect',
-    address: string,
-    code?: string,
-    alias?: string
-  ): Promise<PairingResult> {
-    if (!isTauriRuntime()) {
-      throw new Error('请在 Windows 桌面端中使用 6 位配对码功能');
-    }
-    return invoke<PairingResult>('start_pairing', {
-      mode,
-      address,
-      code,
-      alias: alias?.trim() ? alias.trim() : null,
-    });
-  }
+  private lastTrayKey = '';
 
   public async syncTrayState(snapshot: {
     online: boolean;
@@ -256,9 +230,13 @@ class TunaKvmClient {
     mute_local_on_send: boolean;
   }): Promise<void> {
     if (!isTauriRuntime()) return;
+    const key = JSON.stringify(snapshot);
+    if (key === this.lastTrayKey) return;
+    this.lastTrayKey = key;
     try {
       await invoke<void>('sync_tray_state', { snapshot });
     } catch {
+      this.lastTrayKey = '';
       // 托盘同步失败不阻塞主界面
     }
   }
@@ -273,9 +251,19 @@ class TunaKvmClient {
     return invoke<boolean>('window_toggle_maximize').catch(() => false);
   }
 
+  public async windowHideToTray(): Promise<void> {
+    if (!isTauriRuntime()) return;
+    await invoke<void>('window_hide_to_tray').catch(() => {});
+  }
+
   public async windowClose(): Promise<void> {
     if (!isTauriRuntime()) return;
     await invoke<void>('window_close').catch(() => {});
+  }
+
+  public async windowQuit(stopDaemon = true): Promise<void> {
+    if (!isTauriRuntime()) return;
+    await invoke<void>('window_quit', { stopDaemon }).catch(() => {});
   }
 }
 

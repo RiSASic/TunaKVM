@@ -62,3 +62,8 @@ scripts/*
 !scripts/build_android_native.sh
 !scripts/build_linux_pkg.sh
 !scripts/build_macos_dmg.sh
+
+# Locally staged POSIX binaries and generated Tauri schema
+/apps/desktop-ui/src-tauri/resources/tunakvm-daemon
+/apps/desktop-ui/src-tauri/resources/tunakvm-cli
+/apps/desktop-ui/src-tauri/gen/schemas/linux-schema.json

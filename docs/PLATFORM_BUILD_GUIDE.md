@@ -68,3 +68,8 @@ bash scripts/build_macos_dmg.sh
 - 无需关闭 SIP，无需长期以 root 运行。
 - 首次使用时需由用户在「系统设置 -> 隐私与安全性」中主动授权：**屏幕录制**、**辅助功能**、**输入监控**。
 - 如开启了 macOS 应用层防火墙，允许 `TunaKVM.app` / `tunakvm-daemon` 接收局域网 UDP 24872~24874 入站连接即可。
+
+
+## 0.0.3-dev 本地补充
+
+[Android 构建、Mac 用户代理与 Linux 安装测试](v0.0.3/LOCAL.md)

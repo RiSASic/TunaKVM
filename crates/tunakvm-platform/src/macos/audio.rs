@@ -1,6 +1,7 @@
 use super::*;
 use crate::services::*;
 pub struct Audio {
+    status: Arc<StatusCache>,
     system: Arc<System>,
     settings: Mutex<AudioSettings>,
     media: Mutex<std::collections::BTreeMap<String, UnixStream>>,
@@ -40,6 +41,7 @@ impl Audio {
             }
         });
         Ok(Arc::new(Self {
+            status: StatusCache::poll(&system, "audio.status", json!({})),
             system,
             settings: Mutex::new(Default::default()),
             media: Mutex::new(Default::default()),
@@ -99,7 +101,7 @@ impl AudioService for Audio {
         Ok(())
     }
     fn status(&self) -> Result<Value> {
-        self.system.rpc("audio.status", json!({}))
+        Ok(self.status.get().unwrap_or(Value::Null))
     }
     fn stop(&self) -> Result<()> {
         self.system.rpc("audio.stop", json!({}))?;

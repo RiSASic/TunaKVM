@@ -80,12 +80,22 @@ pub fn edge_point(r: [i32; 4], edge: &str, fraction: f64, enter: bool) -> (i32, 
     let f = fraction.clamp(0., 1.);
     let x = r[0] + ((r[2] - r[0] - 1) as f64 * f) as i32;
     let y = r[1] + ((r[3] - r[1] - 1) as f64 * f) as i32;
-    match edge {
-        "left" => (r[0] + 3, y),
-        "right" => (r[2] - 4, y),
-        "top" => (x, r[1] + 3),
-        _ => (x, r[3] - 4),
+    inset(
+        r,
+        match edge {
+            "left" => (r[0], y),
+            "right" => (r[2] - 1, y),
+            "top" => (x, r[1]),
+            _ => (x, r[3] - 1),
+        },
+    )
+}
+pub fn inset(r: [i32; 4], (x, y): (i32, i32)) -> (i32, i32) {
+    fn axis(v: i32, lo: i32, hi: i32) -> i32 {
+        let pad = ((hi - lo - 1) / 2).min(8);
+        v.clamp(lo + pad, hi - 1 - pad)
     }
+    (axis(x, r[0], r[2]), axis(y, r[1], r[3]))
 }
 #[cfg(test)]
 mod tests {
@@ -107,20 +117,20 @@ mod tests {
         ];
         assert_eq!(
             desktop_edge_point(&screens, "right", 0.5).unwrap(),
-            (3996, 1279)
+            (3991, 1279)
         );
         assert_eq!(
             desktop_edge_point(&screens, "bottom", 0.).unwrap(),
-            (2560, 2556)
+            (2568, 2551)
         );
     }
     #[test]
     fn maps_all_four_edges_including_negative_coordinates() {
         let r = [-1920, -1080, 0, 0];
-        assert_eq!(edge_point(r, "left", 0.5, true), (-4, -541));
-        assert_eq!(edge_point(r, "right", 0.5, true), (-1917, -541));
-        assert_eq!(edge_point(r, "top", 0., true), (-1920, -4));
-        assert_eq!(edge_point(r, "bottom", 1., true), (-1, -1077));
+        assert_eq!(edge_point(r, "left", 0.5, true), (-9, -541));
+        assert_eq!(edge_point(r, "right", 0.5, true), (-1912, -541));
+        assert_eq!(edge_point(r, "top", 0., true), (-1912, -9));
+        assert_eq!(edge_point(r, "bottom", 1., true), (-9, -1072));
     }
 }
 

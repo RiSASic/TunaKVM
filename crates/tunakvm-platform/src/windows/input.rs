@@ -32,7 +32,7 @@ use windows::{
 };
 const MARKER: usize = 0x4c4b564d;
 static SHARED: OnceLock<Arc<Native>> = OnceLock::new();
-thread_local! { static IME_DISABLED:Cell<bool>=const{Cell::new(false)}; static GUARD:RefCell<Option<Hooks>>=const{RefCell::new(None)}; static EDGE:RefCell<Option<(String,Instant)>>=const{RefCell::new(None)}; }
+thread_local! { static IME_DISABLED:Cell<bool>=const{Cell::new(false)}; static GUARD:RefCell<Option<Hooks>>=const{RefCell::new(None)}; static EDGE:RefCell<Option<(String,Instant)>>=const{RefCell::new(None)}; static LAST_HOOK_PT:Cell<Option<(i32,i32)>>=const{Cell::new(None)}; }
 enum NativeAction {
     Focus(bool),
     Inject(Packet),
@@ -318,7 +318,7 @@ impl Native {
             0,
             0,
             0,
-            None,
+            Some(HWND_MESSAGE),
             None,
             Some(instance.into()),
             None,
@@ -372,7 +372,10 @@ impl Native {
             {
                 hooks.scene_hotkeys.push(id);
             } else {
-                eprintln!("warning: scene hotkey {} already registered; skipping", key.name);
+                eprintln!(
+                    "warning: scene hotkey {} already registered; skipping",
+                    key.name
+                );
             }
         }
         WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION)
@@ -420,23 +423,20 @@ impl Native {
         Ok(())
     }
     fn escape(&self) {
-        self.latched.store(true, Ordering::SeqCst);
+        // Recoverable emergency release: immediately drop forwarding, unclip cursor,
+        // stop takeover video, and notify core runtime to release remote/local leases,
+        // WITHOUT killing the desktop message loop or permanently latching the daemon.
         self.forwarding.store(false, Ordering::SeqCst);
-        // Never wait for the injection mutex inside a low-level hook. SendInput
-        // may itself be waiting for this hook to return. Unclip/unhook first;
-        // the desktop thread releases the retained bitmap immediately on exit.
         unsafe {
             if let Err(e) = ClipCursor(None) {
                 eprintln!("emergency cursor release: {e}");
             }
         }
+        EDGE.with(|edge| *edge.borrow_mut() = None);
+        LAST_HOOK_PT.with(|pt| pt.set(None));
         super::video::emergency_stop();
         let _ = self.events.try_send(DesktopEvent::Emergency);
         *self.captured.lock().unwrap() = KeyBitmap::default();
-        GUARD.with(|g| g.borrow_mut().take());
-        unsafe {
-            PostQuitMessage(0);
-        }
     }
 }
 impl Desktop for Native {
@@ -494,6 +494,9 @@ impl Desktop for Native {
         if unsafe { GetCurrentThreadId() } != self.thread_id.load(Ordering::SeqCst) {
             return self.invoke(NativeAction::Focus(active));
         }
+        // Dwell belongs to one focus lease. Never carry a pending crossing
+        // through ClipCursor capture or release on this hook thread.
+        EDGE.with(|edge| *edge.borrow_mut() = None);
         if active && self.latched.load(Ordering::SeqCst) {
             bail!("emergency latch active; restart daemon to re-enable capture");
         }
@@ -543,6 +546,21 @@ impl Desktop for Native {
             }
         }
         Ok(())
+    }
+    fn inject_mapped(
+        &self,
+        frame: &tunakvm_protocol::input::InputFrame,
+        bounds: Option<[i32; 4]>,
+    ) -> Result<()> {
+        if matches!(frame, tunakvm_protocol::input::InputFrame::InputPen { .. }) {
+            frame.validate()?;
+            let mut pen = PEN.lock().unwrap();
+            anyhow::ensure!(!self.latched.load(Ordering::SeqCst), "emergency latch");
+            pen.send(frame, bounds)?;
+            self.count.fetch_add(1, Ordering::Relaxed);
+            return Ok(());
+        }
+        self.inject_unified(frame)
     }
     fn inject_unified(&self, frame: &tunakvm_protocol::input::InputFrame) -> Result<()> {
         use tunakvm_protocol::input::InputFrame;
@@ -610,23 +628,47 @@ impl Desktop for Native {
                         })?;
                     }
                 }
-                if wheel.iter().any(|v| *v != 0.) {
-                    self.inject(&Packet::Wheel {
-                        vertical: wheel[1].round() as i32,
-                        horizontal: wheel[0].round() as i32,
-                    })?;
+                // Unified wheel values are fractions of a detent. Win32 accepts
+                // sub-detent deltas but requires separate packets for each axis.
+                let [x, y] = wheel.map(|v| (v * 120.0).round() as i32);
+                for (vertical, horizontal) in [(y, 0), (0, x)] {
+                    if vertical != 0 || horizontal != 0 {
+                        self.inject(&Packet::Wheel { vertical, horizontal })?;
+                    }
                 }
                 Ok(())
             }
-            InputFrame::InputKey { usage, down, .. } => {
+            InputFrame::InputKey { usage, down, modifiers, .. } => {
                 let vk = crate::input_codes::hid_vk(*usage)
                     .context("HID usage not mapped by Windows adapter")?;
-                self.inject(&Packet::Key {
+                let key = Packet::Key {
                     vk,
                     scan: 0,
                     extended: crate::input_codes::extended(vk, *usage),
                     down: *down,
-                })
+                };
+                let mut keys = Vec::with_capacity(5);
+                for (mask, modifier) in [(0x11, 0xA2), (0x22, 0xA0), (0x44, 0xA4), (0x88, 0x5B)] {
+                    if *modifiers & mask != 0 && modifier != vk {
+                        keys.push(Packet::Key {
+                            vk: modifier,
+                            scan: 0,
+                            extended: modifier == 0x5B,
+                            down: *down,
+                        });
+                    }
+                }
+                keys.push(key);
+                if !down {
+                    keys.reverse();
+                }
+                for packet in keys {
+                    if let Err(error) = self.inject(&packet) {
+                        let _ = self.release();
+                        return Err(error);
+                    }
+                }
+                Ok(())
             }
             InputFrame::InputReleaseAll => self.release(),
             _ => anyhow::bail!("touch/pen injection unavailable; capability is false"),
@@ -698,6 +740,7 @@ impl Desktop for Native {
         if unsafe { GetCurrentThreadId() } != self.thread_id.load(Ordering::SeqCst) {
             return self.invoke(NativeAction::Release);
         }
+        PEN.lock().unwrap().reset();
         self.forwarding.store(false, Ordering::SeqCst);
         let mut held = self.held.lock().unwrap();
         let mut errors = Vec::new();
@@ -778,7 +821,6 @@ impl Desktop for Native {
         }
     }
     fn emergency(&self) -> Result<()> {
-        self.latched.store(true, Ordering::SeqCst);
         self.forwarding.store(false, Ordering::SeqCst);
         let id = self.thread_id.load(Ordering::SeqCst);
         if id != 0 {
@@ -953,7 +995,9 @@ unsafe extern "system" fn key_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     if code >= 0 {
         if let Some(n) = SHARED.get() {
             let k = &*(l.0 as *const KBDLLHOOKSTRUCT);
-            if k.dwExtraInfo != MARKER && k.flags.0 & LLKHF_INJECTED.0 == 0 {
+            // Only ignore events injected by TunaKVM itself (tagged with MARKER),
+            // so legitimate external/accessibility/remote-desktop input still works.
+            if k.dwExtraInfo != MARKER {
                 let down = w.0 as u32 == WM_KEYDOWN || w.0 as u32 == WM_SYSKEYDOWN;
                 {
                     let mut keys = n.captured.lock().unwrap();
@@ -996,12 +1040,28 @@ unsafe extern "system" fn mouse_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT
     if code >= 0 {
         if let Some(n) = SHARED.get() {
             let m = &*(l.0 as *const MSLLHOOKSTRUCT);
-            if !n.forwarding.load(Ordering::SeqCst) && w.0 as u32 == WM_MOUSEMOVE {
+            let remote = n.forwarding.load(Ordering::SeqCst);
+            if !remote && w.0 as u32 == WM_MOUSEMOVE {
+                LAST_HOOK_PT.with(|pt| pt.set(Some((m.pt.x, m.pt.y))));
                 edge_check(n, m.pt);
             }
-            if m.dwExtraInfo != MARKER && m.flags & 1 == 0 {
-                let remote = n.forwarding.load(Ordering::SeqCst);
+            if m.dwExtraInfo != MARKER {
                 if remote {
+                    if w.0 as u32 == WM_MOUSEMOVE && (m.flags & 1 != 0) {
+                        // Software/remote-desktop mouse move does not generate WM_INPUT Raw Input;
+                        // derive relative delta from successive hook points as fallback.
+                        LAST_HOOK_PT.with(|pt| {
+                            if let Some((lx, ly)) = pt.get() {
+                                let dx = (m.pt.x - lx) as i64;
+                                let dy = (m.pt.y - ly) as i64;
+                                if dx != 0 || dy != 0 {
+                                    n.dx.fetch_add(dx, Ordering::Relaxed);
+                                    n.dy.fetch_add(dy, Ordering::Relaxed);
+                                }
+                            }
+                            pt.set(Some((m.pt.x, m.pt.y)));
+                        });
+                    }
                     let p = match w.0 as u32 {
                         WM_LBUTTONDOWN => Some(Packet::Button {
                             button: 0,
@@ -1065,10 +1125,10 @@ unsafe fn edge_check(n: &Native, p: POINT) {
         .unwrap()
         .iter()
         .find(|edge| match edge.as_str() {
-            "left" => p.x <= left,
-            "right" => p.x >= right - 1,
-            "top" => p.y <= top,
-            "bottom" => p.y >= bottom - 1,
+            "left" => p.x <= left + 2,
+            "right" => p.x >= right - 3,
+            "top" => p.y <= top + 2,
+            "bottom" => p.y >= bottom - 3,
             _ => false,
         })
         .cloned();
@@ -1149,8 +1209,6 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                         if n.forwarding.load(Ordering::SeqCst) {
                             n.dx.fetch_add(m.lLastX as i64, Ordering::Relaxed);
                             n.dy.fetch_add(m.lLastY as i64, Ordering::Relaxed);
-                        } else if m.lLastX.abs() > n.max_edge_speed {
-                            EDGE.with(|e| *e.borrow_mut() = None);
                         }
                     }
                 }
@@ -1381,4 +1439,115 @@ fn disable_thread_ime() -> Result<()> {
         }
         Ok(())
     })
+}
+
+// Only one pen is active. Destroying the synthetic device also ends any
+// outstanding contact on focus loss or emergency release.
+struct PenDevice {
+    handle: usize,
+    contact: bool,
+}
+static PEN: Mutex<PenDevice> = Mutex::new(PenDevice {
+    handle: 0,
+    contact: false,
+});
+impl PenDevice {
+    fn reset(&mut self) {
+        use windows::Win32::UI::Controls::*;
+        if self.handle != 0 {
+            unsafe {
+                DestroySyntheticPointerDevice(HSYNTHETICPOINTERDEVICE(self.handle as _));
+            }
+            self.handle = 0;
+        }
+        self.contact = false;
+    }
+    fn send(
+        &mut self,
+        frame: &tunakvm_protocol::input::InputFrame,
+        bounds: Option<[i32; 4]>,
+    ) -> Result<()> {
+        use windows::Win32::UI::{Controls::*, Input::Pointer::*};
+        let tunakvm_protocol::input::InputFrame::InputPen {
+            x,
+            y,
+            pressure,
+            tilt_x,
+            tilt_y,
+            hover,
+            tip_down,
+            rotation,
+            buttons,
+            eraser,
+            ..
+        } = *frame
+        else {
+            bail!("expected pen")
+        };
+        let [l, t, r, b] = bounds.unwrap_or_else(|| unsafe {
+            [
+                0,
+                0,
+                GetSystemMetrics(SM_CXSCREEN),
+                GetSystemMetrics(SM_CYSCREEN),
+            ]
+        });
+        anyhow::ensure!(r > l && b > t, "invalid pen bounds");
+        let down = tip_down.unwrap_or(!hover && pressure > 0.);
+        if !down && !hover && !self.contact {
+            self.reset();
+            return Ok(());
+        }
+        if self.handle == 0 {
+            self.handle = unsafe { CreateSyntheticPointerDevice(PT_PEN, 1, POINTER_FEEDBACK_NONE)? }
+                .0 as usize;
+        }
+        let mut pen = POINTER_PEN_INFO::default();
+        let pi = &mut pen.pointerInfo;
+        pi.pointerType = PT_PEN;
+        pi.pointerId = 1;
+        pi.ptPixelLocation = POINT {
+            x: l + ((r - l - 1) as f64 * x).round() as i32,
+            y: t + ((b - t - 1) as f64 * y).round() as i32,
+        };
+        pi.pointerFlags = match (self.contact, down) {
+            (true, false) => POINTER_FLAG_UP,
+            (false, false) => POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE,
+            (prev, true) => {
+                (if prev {
+                    POINTER_FLAG_UPDATE
+                } else {
+                    POINTER_FLAG_DOWN
+                }) | POINTER_FLAG_INRANGE
+                    | POINTER_FLAG_INCONTACT
+            }
+        };
+        pen.penMask = PEN_MASK_PRESSURE | PEN_MASK_TILT_X | PEN_MASK_TILT_Y;
+        pen.pressure = if down {
+            (pressure * 1024.).round() as u32
+        } else {
+            0
+        };
+        if let Some(angle) = rotation {
+            pen.penMask |= PEN_MASK_ROTATION;
+            pen.rotation = angle.round().rem_euclid(360.) as u32;
+        }
+        pen.tiltX = tilt_x.round() as i32;
+        pen.tiltY = tilt_y.round() as i32;
+        if eraser {
+            pen.penFlags |= PEN_FLAG_ERASER | PEN_FLAG_INVERTED;
+        }
+        if buttons & 32 != 0 {
+            pen.penFlags |= PEN_FLAG_BARREL;
+        }
+        let info = POINTER_TYPE_INFO {
+            r#type: PT_PEN,
+            Anonymous: POINTER_TYPE_INFO_0 { penInfo: pen },
+        };
+        unsafe {
+            InjectSyntheticPointerInput(HSYNTHETICPOINTERDEVICE(self.handle as _), &[info])?;
+        }
+        self.contact = down;
+        Ok(())
+    }
 }

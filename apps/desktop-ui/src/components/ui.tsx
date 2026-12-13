@@ -7,7 +7,7 @@ export const Card: React.FC<{
   children: React.ReactNode;
 }> = ({ className = '', children }) => (
   <div
-    className={`rounded-xl border border-[#E5E7EB] bg-[#FFFFFF] dark:border-[#2D313A] dark:bg-[#23262D] ${className}`}
+    className={`rounded-xl border border-[#E6E8EE] bg-[#FFFFFF] shadow-[0_1px_2px_rgba(15,23,42,0.03)] dark:border-[#2C303A] dark:bg-[#20232A] dark:shadow-none ${className}`}
   >
     {children}
   </div>

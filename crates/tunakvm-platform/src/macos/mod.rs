@@ -126,7 +126,51 @@ impl System {
         Ok(id.parse()?)
     }
 }
+// Never hold the snapshot lock during a bridge call. Each service has at most
+// one outstanding poll, and dropping the service retires its worker.
+#[derive(Default)]
+struct StatusCache {
+    sample: Mutex<Option<(std::time::Instant, Value)>>,
+    revision: AtomicU64,
+}
+impl StatusCache {
+    fn poll(system: &System, method: &'static str, params: Value) -> Arc<Self> {
+        let cache = Arc::new(Self::default());
+        let weak = Arc::downgrade(&cache);
+        let path = system.socket.clone();
+        std::thread::spawn(move || {
+            while let Some(cache) = weak.upgrade() {
+                let revision = cache.revision.load(Ordering::Acquire);
+                let start = std::time::Instant::now();
+                let value = call(&path, method, params.clone());
+                {
+                    let mut sample = cache.sample.lock().unwrap();
+                    if revision == cache.revision.load(Ordering::Acquire) {
+                        *sample = value.ok().map(|v| (start, v));
+                    }
+                }
+                drop(cache);
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        });
+        cache
+    }
+
+    fn invalidate(&self) {
+        let mut sample = self.sample.lock().unwrap();
+        self.revision.fetch_add(1, Ordering::Release);
+        *sample = None;
+    }
+
+    fn get(&self) -> Option<Value> {
+        let sample = self.sample.try_lock().ok()?;
+        let (time, value) = sample.as_ref()?;
+        (time.elapsed() < Duration::from_secs(2)).then(|| value.clone())
+    }
+}
+
 pub struct Native {
+    status: Arc<StatusCache>,
     pub system: Arc<System>,
     stopped: Arc<AtomicBool>,
 }
@@ -141,40 +185,45 @@ impl Native {
             .unwrap_or_else(|| {
                 std::env::temp_dir().join(format!("tk-native-{}.sock", std::process::id()))
             });
+        let owner_lifetime = seconds.is_none();
         let seconds = seconds.unwrap_or(86400);
         if !socket.exists() {
-            let app = std::env::var_os("TUNAKVM_MAC_APP")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| {
-                    PathBuf::from(std::env::var_os("HOME").unwrap())
-                        .join("Applications/TunaKVMBridge.app")
-                });
-            ensure!(
-                std::process::Command::new("/usr/bin/open")
-                    .args(["-n", "-a"])
-                    .arg(app)
-                    .args([
-                        "--args",
-                        "--serve",
-                        "--socket",
-                        socket.to_str().unwrap(),
-                        "--auto-exit-secs",
-                        &seconds.to_string(),
-                        "--owner-pid",
-                        &std::process::id().to_string()
-                    ])
-                    .status()?
-                    .success(),
-                "LaunchServices failed"
-            );
+            let mut launcher = if let Some(app) = std::env::var_os("TUNAKVM_MAC_APP") {
+                let mut open = std::process::Command::new("/usr/bin/open");
+                open.args(["-n", "-a"]).arg(app).arg("--args");
+                open
+            } else {
+                std::process::Command::new(
+                    std::env::current_exe()?.with_file_name("tunakvm-macos-bridge"),
+                )
+            };
+            if owner_lifetime {
+                launcher.arg("--follow-owner");
+            }
+            let mut child = launcher
+                .arg("--serve")
+                .arg("--socket")
+                .arg(&socket)
+                .arg("--auto-exit-secs")
+                .arg(seconds.to_string())
+                .arg("--owner-pid")
+                .arg(std::process::id().to_string())
+                .spawn()?;
             let until = std::time::Instant::now() + Duration::from_secs(8);
             while !socket.exists() {
-                ensure!(
-                    std::time::Instant::now() < until,
-                    "native app startup timeout; install current TunaKVMBridge.app"
-                );
+                if let Some(status) = child.try_wait()? {
+                    ensure!(status.success(), "macOS bridge exited: {status}");
+                }
+                if std::time::Instant::now() >= until {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    anyhow::bail!("macOS bridge socket timeout");
+                }
                 std::thread::sleep(Duration::from_millis(50));
             }
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
         }
         let displayd = std::env::var_os("TUNAKVM_MAC_DISPLAYD")
             .map(PathBuf::from)
@@ -191,13 +240,14 @@ impl Native {
             next: AtomicU64::new(1),
         });
         let permissions = system.rpc("permissions", json!({}))?;
-        ensure!(
-            permissions["accessibility"] == true && permissions["input_monitoring"] == true,
-            "macOS TCC missing: {permissions}"
-        );
+        if permissions["accessibility"] != true || permissions["input_monitoring"] != true {
+            eprintln!("macOS input disabled by TCC: {permissions}");
+        }
         let mut events = system.connect("events.subscribe", json!({}))?;
         let _ = events.set_read_timeout(Some(Duration::from_millis(250)));
         let stopped = Arc::new(AtomicBool::new(false));
+        let status = StatusCache::poll(&system, "status", json!({}));
+        let events_status = status.clone();
         let done = stopped.clone();
         std::thread::spawn(move || {
             while !done.load(Ordering::Acquire) {
@@ -208,7 +258,10 @@ impl Native {
                                 Some("input") => serde_json::from_value(v["packet"].clone())
                                     .ok()
                                     .map(DesktopEvent::Input),
-                                Some("emergency") => Some(DesktopEvent::Emergency),
+                                Some("emergency") => {
+                                    events_status.invalidate();
+                                    Some(DesktopEvent::Emergency)
+                                }
                                 Some("edge") => Some(DesktopEvent::Edge {
                                     side: v["side"].as_str().unwrap_or("").into(),
                                     fraction: v["fraction"].as_f64().unwrap_or(0.5),
@@ -236,7 +289,7 @@ impl Native {
                 }
             }
         });
-        Ok(Arc::new(Self { system, stopped }))
+        Ok(Arc::new(Self { system, stopped, status }))
     }
     pub fn stop(&self) {
         self.stopped.store(true, Ordering::Release);
@@ -276,6 +329,7 @@ impl Desktop for Native {
         Ok(())
     }
     fn emergency(&self) -> Result<()> {
+        self.status.invalidate();
         self.system.rpc("emergency", json!({}))?;
         Ok(())
     }
@@ -283,22 +337,20 @@ impl Desktop for Native {
         self.system.rpc("hotkey", json!({}))?;
         Ok(())
     }
+    fn system_permissions(&self) -> Option<Value> {
+        self.system.rpc("permissions", json!({})).ok()
+    }
     fn status(&self) -> DesktopStatus {
-        match self
-            .system
-            .rpc("status", json!({}))
-            .and_then(|v| Ok(serde_json::from_value(v)?))
-        {
-            Ok(v) => v,
-            Err(_) => DesktopStatus {
+        self.status.get()
+            .and_then(|value| serde_json::from_value(value).ok())
+            .unwrap_or(DesktopStatus {
                 captured_keys: 0,
                 injected_keys: 0,
                 injected_buttons: 0,
                 injected_events: 0,
                 uipi_blocked: true,
                 emergency_latched: true,
-            },
-        }
+            })
     }
     fn memory_bytes(&self) -> Result<u64> {
         let out = std::process::Command::new("/bin/ps")
@@ -314,6 +366,7 @@ impl Desktop for Native {
     }
 }
 pub struct Video {
+    status: Arc<StatusCache>,
     system: Arc<System>,
     id: u64,
     media: Mutex<Option<UnixStream>>,
@@ -323,6 +376,7 @@ impl Video {
     pub fn new(system: Arc<System>) -> Arc<Self> {
         let id = system.next.fetch_add(1, Ordering::Relaxed);
         Arc::new(Self {
+            status: StatusCache::poll(&system, "video.status", json!({"id":id})),
             system,
             id,
             media: Mutex::new(None),
@@ -447,9 +501,7 @@ impl VideoService for Video {
         Ok(())
     }
     fn status(&self) -> Value {
-        self.system
-            .rpc("video.status", json!({"id":self.id}))
-            .unwrap_or_else(|e| json!({"running":false,"last_error":e.to_string()}))
+        self.status.get().unwrap_or_else(|| json!({"running":false,"last_error":"video status unavailable"}))
     }
 }
 impl Drop for Video {

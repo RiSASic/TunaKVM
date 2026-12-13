@@ -1,4 +1,4 @@
-//! Real Windows Named Pipe JSON-RPC 2.0 client matching `crates/tunakvm-core/src/ipc.rs`
+//! Windows named pipe and POSIX Unix socket JSON-RPC 2.0 client matching `crates/tunakvm-core/src/ipc.rs`
 //! and `crates/tunakvm-protocol/src/transport.rs`.
 //!
 //! Frame format: `u32 little-endian` byte length + UTF-8 JSON (max 256 KiB).
@@ -8,15 +8,16 @@ use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[cfg(windows)]
 pub const DAEMON_PIPE: &str = r"\\.\pipe\tunakvm-daemon";
 pub const MAX_FRAME: usize = 256 * 1024;
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
-#[cfg(windows)]
 pub async fn call_rpc(method: &str, params: Value) -> Result<Value> {
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    #[cfg(windows)]
     use tokio::net::windows::named_pipe::ClientOptions;
 
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
@@ -33,7 +34,9 @@ pub async fn call_rpc(method: &str, params: Value) -> Result<Value> {
     }
 
     // Retry briefly on ERROR_PIPE_BUSY (231), matching crates/tunakvm-platform/src/windows/ipc.rs
+    #[cfg(windows)]
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    #[cfg(windows)]
     let mut pipe = loop {
         match ClientOptions::new().open(DAEMON_PIPE) {
             Ok(p) => break p,
@@ -46,6 +49,9 @@ pub async fn call_rpc(method: &str, params: Value) -> Result<Value> {
             }
         }
     };
+
+    #[cfg(unix)]
+    let mut pipe = tokio::time::timeout(Duration::from_secs(2), connect_unix()).await??;
 
     tokio::time::timeout(Duration::from_secs(30), async {
         pipe.write_u32_le(payload.len() as u32).await?;
@@ -60,6 +66,10 @@ pub async fn call_rpc(method: &str, params: Value) -> Result<Value> {
         pipe.read_exact(&mut buf).await?;
 
         let reply: Value = serde_json::from_slice(&buf)?;
+        anyhow::ensure!(
+            reply["jsonrpc"] == "2.0" && reply["id"] == id,
+            "unexpected IPC response"
+        );
         if let Some(err) = reply.get("error") {
             let code = err["code"].as_i64().unwrap_or(-32000);
             let message = err["message"]
@@ -73,13 +83,45 @@ pub async fn call_rpc(method: &str, params: Value) -> Result<Value> {
     .context("JSON-RPC request timed out after 30s")?
 }
 
-#[cfg(not(windows))]
-pub async fn call_rpc(method: &str, _params: Value) -> Result<Value> {
-    let _ = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    let _ = json!({ "pipe": DAEMON_PIPE, "max_frame": MAX_FRAME });
-    bail!(
-        "Named Pipe IPC ({DAEMON_PIPE}) is only available on Windows; method `{method}` requires Windows or Mock mode"
-    )
+#[cfg(unix)]
+async fn connect_unix() -> Result<tokio::net::UnixStream> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    use std::path::PathBuf;
+    extern "C" {
+        fn getuid() -> u32;
+    }
+    let uid = unsafe { getuid() };
+    let path = std::env::var_os("TUNAKVM_SOCKET")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            #[cfg(target_os = "macos")]
+            {
+                if let Some(home) = std::env::var_os("HOME") {
+                    return PathBuf::from(home)
+                        .join("Library/Application Support/TunaKVM/run/daemon.sock");
+                }
+            }
+            std::env::var_os("XDG_RUNTIME_DIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| std::env::temp_dir().join(format!("tunakvm-{uid}")))
+                .join("tunakvm-daemon.sock")
+        });
+    let parent = path
+        .parent()
+        .context("missing IPC directory")?
+        .symlink_metadata()?;
+    let socket = path.symlink_metadata()?;
+    anyhow::ensure!(
+        parent.is_dir() && parent.uid() == uid && parent.mode() & 0o022 == 0,
+        "untrusted IPC directory"
+    );
+    anyhow::ensure!(
+        socket.file_type().is_socket() && socket.uid() == uid && socket.mode() & 0o077 == 0,
+        "untrusted IPC socket"
+    );
+    let stream = tokio::net::UnixStream::connect(path).await?;
+    anyhow::ensure!(stream.peer_cred()?.uid() == uid, "unexpected daemon user");
+    Ok(stream)
 }
 
 pub async fn probe_daemon() -> bool {

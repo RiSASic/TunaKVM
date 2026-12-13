@@ -166,6 +166,24 @@ async fn run(
     let _ = app.audio.factory.set(std::sync::Arc::new(
         tunakvm_platform::windows::opus::Opus::open,
     ));
+    if let Err(err) = app.restore_audio_preferences() {
+        tracing::warn!(event="audio_restore_failed", error=%err);
+        let restore = app.clone();
+        tokio::spawn(async move {
+            for seconds in [2, 5, 10, 20] {
+                tokio::time::sleep(std::time::Duration::from_secs(seconds)).await;
+                let app = restore.clone();
+                match tokio::task::spawn_blocking(move || app.restore_audio_preferences()).await {
+                    Ok(Ok(())) => break,
+                    Ok(Err(e)) => tracing::warn!(event="audio_restore_retry", error=%e),
+                    Err(e) => {
+                        tracing::error!(event="audio_restore_worker_failed", error=%e);
+                        break;
+                    }
+                }
+            }
+        });
+    }
     let mic_listener = PipeListener::named(r"\\.\pipe\tunakvm-microphone")?;
     let mic_task = tokio::spawn(tunakvm_core::modules::audio::microphone_bridge(
         mic_listener,
@@ -458,7 +476,7 @@ fn spawn_windows_wake_and_net_monitors(app: std::sync::Arc<tunakvm_core::runtime
                     0,
                     0,
                     0,
-                    0,
+                    -3isize, // HWND_MESSAGE: message-only window, never appears at (0,0)
                     0,
                     hinst,
                     std::ptr::null_mut(),

@@ -27,8 +27,10 @@ import {
 import { Badge, Card, Switch } from '@/components/ui';
 import { DisplayMatrixPanel } from '@/components/DisplayMatrixPanel';
 import { DeviceGroupPanel } from '@/components/DeviceGroupPanel';
+import { GroupServerPanel } from '@/components/GroupServerPanel';
 import { useTunaKvmStore } from '@/store/useTunaKvmStore';
 import { connectionQualityLabel, friendlyDeviceName } from '@/lib/i18n';
+import { platformShortcut } from '@/lib/platform';
 import type { MonitorInfo, StitchSide } from '@/types/rpc';
 
 const EDGE_BUTTONS: Array<{ side: StitchSide; label: string; icon: React.ComponentType<{ className?: string }> }> = [
@@ -97,8 +99,14 @@ export const ConsoleView: React.FC = () => {
     localHost?.computer_name
   );
 
+  const selectedPeerId = useTunaKvmStore((s) => s.selectedPeerId);
+  const setSelectedPeerId = useTunaKvmStore((s) => s.setSelectedPeerId);
+
   const peers = status?.peers ?? [];
-  const peer0 = peers[0] ?? null;
+  const peer0 =
+    (selectedPeerId ? peers.find((p) => p.id === selectedPeerId) : undefined) ??
+    peers[0] ??
+    null;
   const fav0 = peer0
     ? favorites.find((f) => f.id === peer0.id)
     : favorites[0] ?? null;
@@ -114,10 +122,12 @@ export const ConsoleView: React.FC = () => {
   const isTakeover = workMode === 'takeover';
   const isExtend = workMode === 'extend' || showMatrixView;
   const focusIsLocal = !status || status.focus === 'local';
-  const effectiveSide: StitchSide = hoverSide ?? topology?.peers[0]?.edge ?? stitchSide;
+  const selectedTopoPeer =
+    (peer0 ? topology?.peers.find((p) => p.node_id === peer0.id) : undefined) ?? topology?.peers[0];
+  const effectiveSide: StitchSide = hoverSide ?? selectedTopoPeer?.edge ?? stitchSide;
 
   const localMonitors: MonitorInfo[] = topology?.local.monitors ?? [];
-  const peerMonitors: MonitorInfo[] = topology?.peers[0]?.monitors ?? [];
+  const peerMonitors: MonitorInfo[] = selectedTopoPeer?.monitors ?? [];
 
   const copyLocalIp = () => {
     if (!localIp) return;
@@ -157,12 +167,12 @@ export const ConsoleView: React.FC = () => {
   };
 
   const handleOpenTakeover = () => {
-    const firstPeer = peers[0];
-    if (!firstPeer) {
-      pushToast('warn', '暂无在线副机可接管', '请先确认另一台常用电脑已开机并在线');
+    const targetPeer = peer0 ?? peers[0];
+    if (!targetPeer) {
+      pushToast('warn', '暂无在线副机可接管', '请先确认目标电脑已开机并在线');
       return;
     }
-    setTakeoverTarget(firstPeer.id);
+    setTakeoverTarget(targetPeer.id);
     setTakeoverModalOpen(true);
   };
 
@@ -399,7 +409,7 @@ export const ConsoleView: React.FC = () => {
   const sendAudio = Boolean(status?.audio?.send_enabled);
   const receiveAudio = Boolean(status?.audio?.receive_enabled);
   const peer0Audio = peer0
-    ? status?.audio?.settings.peers[peer0.id] ?? { gain: 1, mute: false, output: null }
+    ? status?.audio?.settings?.peers?.[peer0.id] ?? { gain: 1, mute: false, output: null }
     : null;
   const peer0VolPct = peer0Audio ? Math.round(peer0Audio.gain * 100) : 100;
 
@@ -450,12 +460,17 @@ export const ConsoleView: React.FC = () => {
           type="button"
           disabled={!running}
           onClick={() => void emergencyRelease()}
-          className="inline-flex items-center gap-1.5 rounded-lg border border-[#EF4444] bg-red-50/70 px-3 py-1.5 text-xs font-medium text-[#EF4444] whitespace-nowrap transition-colors hover:bg-[#EF4444] hover:text-white disabled:opacity-40 dark:bg-red-500/10 dark:hover:bg-[#EF4444]"
+          className="inline-flex items-center gap-1.5 rounded-lg border border-red-300/90 bg-red-50/75 px-3 py-1.5 text-xs font-medium text-[#EF4444] whitespace-nowrap transition-colors hover:bg-[#EF4444] hover:text-white disabled:opacity-40 dark:border-red-500/40 dark:bg-red-500/10 dark:hover:bg-[#EF4444]"
         >
           <AlertOctagon className="h-3.5 w-3.5" />
-          {isTakeover ? '退出接管 (Ctrl+Alt+F12)' : '紧急收回控制 (Ctrl+Alt+F12)'}
+          {isTakeover
+            ? `退出接管 (${platformShortcut('⌃⌥F12', 'Ctrl+Alt+F12')})`
+            : `紧急收回控制 (${platformShortcut('⌃⌥F12', 'Ctrl+Alt+F12')})`}
         </button>
       </div>
+
+      {/* 中央组网服务器管理面板 */}
+      <GroupServerPanel />
 
       {/* 管理员窗口提示横幅 */}
       {status?.input.uipi_blocked && (
@@ -622,7 +637,7 @@ export const ConsoleView: React.FC = () => {
                 className="inline-flex items-center gap-1.5 text-xs font-medium text-[#6B7280] hover:text-[#2563EB] dark:text-[#9CA3AF]"
               >
                 <KeyRound className="h-3.5 w-3.5" />
-                改用 6 位配对码连接
+                组网服务器 / 临时 P2P 直连
               </button>
 
               <button
@@ -651,10 +666,10 @@ export const ConsoleView: React.FC = () => {
               type="button"
               disabled={switchingMode}
               onClick={() => void handleSwitchCoop()}
-              className={`rounded-xl border-2 p-3.5 text-left transition-colors ${
+              className={`rounded-xl border p-3.5 text-left transition-all ${
                 !isTakeover && !isExtend
-                  ? 'border-[#2563EB] bg-[#EFF6FF]/60 dark:border-[#3B82F6] dark:bg-blue-500/15'
-                  : 'border-[#E5E7EB] bg-[#FFFFFF] hover:border-[#CBD5E1] dark:border-[#343844] dark:bg-[#1E2025]'
+                  ? 'border-[#2563EB] bg-[#EFF6FF]/65 ring-1 ring-[#2563EB]/20 dark:border-[#3B82F6] dark:bg-blue-500/15'
+                  : 'border-[#E6E8EE] bg-[#FFFFFF] hover:border-[#CBD5E1] dark:border-[#2C303A] dark:bg-[#20232A]'
               }`}
             >
               <div className="flex items-center justify-between gap-2">
@@ -675,10 +690,10 @@ export const ConsoleView: React.FC = () => {
               type="button"
               disabled={switchingMode}
               onClick={() => void handleOpenExtendMatrix()}
-              className={`rounded-xl border-2 p-3.5 text-left transition-colors ${
+              className={`rounded-xl border p-3.5 text-left transition-all ${
                 isExtend && !isTakeover
-                  ? 'border-[#2563EB] bg-[#EFF6FF]/60 dark:border-[#3B82F6] dark:bg-blue-500/15'
-                  : 'border-[#E5E7EB] bg-[#FFFFFF] hover:border-[#CBD5E1] dark:border-[#343844] dark:bg-[#1E2025]'
+                  ? 'border-[#2563EB] bg-[#EFF6FF]/65 ring-1 ring-[#2563EB]/20 dark:border-[#3B82F6] dark:bg-blue-500/15'
+                  : 'border-[#E6E8EE] bg-[#FFFFFF] hover:border-[#CBD5E1] dark:border-[#2C303A] dark:bg-[#20232A]'
               }`}
             >
               <div className="flex items-center justify-between gap-2">
@@ -705,10 +720,10 @@ export const ConsoleView: React.FC = () => {
               type="button"
               disabled={switchingMode}
               onClick={() => !isTakeover && handleOpenTakeover()}
-              className={`rounded-xl border-2 p-3.5 text-left transition-colors ${
+              className={`rounded-xl border p-3.5 text-left transition-all ${
                 isTakeover
-                  ? 'border-[#2563EB] bg-[#EFF6FF]/60 dark:border-[#3B82F6] dark:bg-blue-500/15'
-                  : 'border-[#E5E7EB] bg-[#FFFFFF] hover:border-[#CBD5E1] dark:border-[#343844] dark:bg-[#1E2025]'
+                  ? 'border-[#2563EB] bg-[#EFF6FF]/65 ring-1 ring-[#2563EB]/20 dark:border-[#3B82F6] dark:bg-blue-500/15'
+                  : 'border-[#E6E8EE] bg-[#FFFFFF] hover:border-[#CBD5E1] dark:border-[#2C303A] dark:bg-[#20232A]'
               }`}
             >
               <div className="flex items-center justify-between gap-2">
@@ -721,14 +736,102 @@ export const ConsoleView: React.FC = () => {
                 {isTakeover ? (
                   <Badge tone="blue">接管中</Badge>
                 ) : (
-                  <Badge tone="neutral">Ctrl+Alt+F12 退出</Badge>
+                  <Badge tone="neutral">{platformShortcut('⌃⌥F12', 'Ctrl+Alt+F12')} 退出</Badge>
                 )}
               </div>
               <p className="mt-1.5 text-[11px] leading-relaxed text-[#6B7280] dark:text-[#9CA3AF]">
-                一键全屏接管目标主机画面与键鼠，随时按 Ctrl+Alt+F12 紧急退出并恢复。
+                一键全屏接管目标主机画面与键鼠，随时按 {platformShortcut('⌃⌥F12', 'Ctrl+Alt+F12')} 紧急退出并恢复。
               </p>
             </button>
           </div>
+
+          {/* 多设备选择与一键控制切换栏（支持 2~10+ 台任意数量设备，彻底消除跳动与单机限制） */}
+          {peers.length > 0 && (
+            <Card className="p-3.5">
+              <div className="mb-2.5 flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <span className="text-xs font-semibold text-[#111827] dark:text-[#F3F4F6]">
+                    在线设备列表（共 {peers.length} 台，点击选择当前配置/接管目标）
+                  </span>
+                  {!focusIsLocal && (
+                    <button
+                      type="button"
+                      onClick={() => void switchFocus('local')}
+                      className="rounded-md bg-amber-500/15 px-2 py-0.5 text-[11px] font-semibold text-amber-700 hover:bg-amber-500/25 dark:text-amber-300"
+                    >
+                      收回本机控制
+                    </button>
+                  )}
+                </div>
+                <span className="text-[11px] text-[#6B7280] dark:text-[#9CA3AF]">
+                  支持多台主机并行在线，独立设置每台方位与焦点
+                </span>
+              </div>
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                {peers.map((p) => {
+                  const pIp = p.address.split(':')[0];
+                  const pFav = favorites.find((f) => f.id === p.id);
+                  const pName =
+                    deviceAliases[p.id] ||
+                    pFav?.alias ||
+                    friendlyDeviceName(p.id, pIp, false, deviceAliases);
+                  const isSel = peer0?.id === p.id;
+                  const isFocused = status?.focus === p.id;
+                  const pEdge = topology?.peers.find((t) => t.node_id === p.id)?.edge;
+                  const edgeLabel: Record<string, string> = {
+                    left: '左侧',
+                    right: '右侧',
+                    top: '上方',
+                    bottom: '下方',
+                  };
+                  return (
+                    <div
+                      key={p.id}
+                      onClick={() => setSelectedPeerId(p.id)}
+                      className={`flex cursor-pointer items-center justify-between gap-2 rounded-xl border px-3 py-2.5 transition-all ${
+                        isSel
+                          ? 'border-[#2563EB] bg-[#EFF6FF]/75 ring-1 ring-[#2563EB]/25 dark:border-[#3B82F6] dark:bg-blue-500/15'
+                          : 'border-[#E6E8EE] bg-[#F9FAFB] hover:border-[#CBD5E1] dark:border-[#2C303A] dark:bg-[#191C22]'
+                      }`}
+                    >
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5">
+                          <span className="h-2 w-2 shrink-0 rounded-full bg-emerald-500" />
+                          <span className="truncate text-xs font-semibold text-[#111827] dark:text-[#F3F4F6]">
+                            {pName}
+                          </span>
+                          {pEdge && (
+                            <span className="rounded bg-black/5 px-1.5 py-0.5 text-[10px] text-[#4B5563] dark:bg-white/10 dark:text-[#D1D5DB]">
+                              {edgeLabel[pEdge] ?? pEdge}
+                            </span>
+                          )}
+                        </div>
+                        <div className="mt-0.5 flex items-center gap-2 font-mono text-[10px] text-[#6B7280] tabular-nums dark:text-[#9CA3AF]">
+                          <span>{pIp}</span>
+                          <span>{p.rtt_ms.toFixed(1)} ms</span>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setSelectedPeerId(p.id);
+                          void switchFocus(isFocused ? 'local' : p.id);
+                        }}
+                        className={`shrink-0 rounded-lg px-2.5 py-1.5 text-[11px] font-semibold transition-colors ${
+                          isFocused
+                            ? 'bg-emerald-600 text-white hover:bg-emerald-700'
+                            : 'bg-[#2563EB] text-white hover:bg-blue-700'
+                        }`}
+                      >
+                        {isFocused ? '控制中·收回' : '切换控制'}
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            </Card>
+          )}
 
           {isExtend && !isTakeover && <DisplayMatrixPanel />}
 

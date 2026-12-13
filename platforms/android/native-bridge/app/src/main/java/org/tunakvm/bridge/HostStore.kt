@@ -47,7 +47,7 @@ object HostStore {
         return dir
     }
 
-    fun list(context: Context): List<SavedHost> {
+    private fun paired(context: Context): List<SavedHost> {
         val raw = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
             .getString(KEY_HOSTS, "[]") ?: "[]"
         val arr = runCatching { JSONArray(raw) }.getOrDefault(JSONArray())
@@ -85,20 +85,61 @@ object HostStore {
         return out
     }
 
+    fun signedGroup(context: Context): JSONObject? = runCatching {
+        val file = File(context.filesDir, "identity/signed-roster.json")
+        if (!file.exists()) null else JSONObject(file.readText())
+    }.getOrNull()
+
+    // Derived entries never overwrite a manually pinned certificate or become permanent peers.
+    fun list(context: Context): List<SavedHost> {
+        val direct = paired(context)
+        val group = signedGroup(context) ?: return direct
+        val members = group.getJSONArray("members")
+        val revoked = group.getJSONArray("revoked_device_ids").let { a -> (0 until a.length()).map { a.getString(it) } }
+        val active = (0 until members.length()).map { members.getJSONObject(it) }
+            .filter { !it.optBoolean("revoked") && it.getString("device_id") !in revoked }
+        val me = localFingerprint(context)
+        if (active.none { it.getString("device_id") == me }) return direct
+        val derived = active.mapNotNull { member ->
+            runCatching {
+                val fp = member.getString("device_id")
+                if (fp == me || direct.any { it.fingerprint == fp }) return@mapNotNull null
+                val endpoints = member.getJSONArray("endpoints")
+                val routes = (0 until endpoints.length()).map { endpoints.getString(it) }.filter { validEndpoint(it) }
+                if (routes.isEmpty()) return@mapNotNull null
+                val cert = member.getString("device_certificate_hex").chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+                val path = File(peersDir(context), "group-$fp.der")
+                if (!path.exists() || !path.readBytes().contentEquals(cert)) path.writeBytes(cert)
+                SavedHost(fp, member.getString("alias"), routes.first(), path.absolutePath, routes,
+                    group.getString("group_id"), group.getString("group_name"), member.getString("role"))
+            }.getOrNull()
+        }
+        return direct + derived
+    }
+
+    private fun validEndpoint(value: String): Boolean {
+        val host = value.substringBeforeLast(':').removeSurrounding("[", "]")
+        return android.util.Patterns.IP_ADDRESS.matcher(host).matches() &&
+            (value.substringAfterLast(':').toIntOrNull() ?: 0) in 1..65535
+    }
+    fun alternatives(context: Context, cert: String) = JSONArray(
+        list(context).find { it.certPath == cert }?.addresses.orEmpty().filter { validEndpoint(it) }
+    )
+
     fun save(context: Context, host: SavedHost) {
         val existing = list(context).find { it.fingerprint == host.fingerprint }
         val mergedAddrs = (listOf(host.address) + host.addresses + (existing?.addresses ?: emptyList()))
             .filter { it.isNotBlank() }
             .distinct()
         val updated = host.copy(addresses = mergedAddrs)
-        val current = list(context).filter { it.fingerprint != host.fingerprint }.toMutableList()
+        val current = paired(context).filter { it.fingerprint != host.fingerprint }.toMutableList()
         current.add(0, updated)
         persist(context, current)
     }
 
     fun updateAddress(context: Context, fingerprint: String, newAddress: String) {
         val current = list(context)
-        val target = current.find { it.fingerprint == fingerprint } ?: return
+        val target = current.find { it.fingerprint == fingerprint && it.groupId.isEmpty() } ?: return
         val merged = (listOf(newAddress) + target.addresses).distinct()
         save(context, target.copy(address = newAddress, addresses = merged))
     }
@@ -129,7 +170,7 @@ object HostStore {
     }
 
     fun remove(context: Context, fingerprint: String) {
-        val current = list(context)
+        val current = paired(context)
         current.find { it.fingerprint == fingerprint }?.let {
             runCatching { File(it.certPath).delete() }
         }

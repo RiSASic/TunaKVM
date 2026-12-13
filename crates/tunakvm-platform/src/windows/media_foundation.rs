@@ -133,8 +133,52 @@ impl HardwareEncoder {
             } else {
                 MFVideoFormat_H264
             };
+            // Determine target vendor from capture D3D11 adapter so multi-GPU hosts (e.g. Intel iGPU + NVIDIA RTX)
+            // always prefer the matching discrete GPU encoder (NVENC / AMF) instead of cross-GPU fallback.
+            let preferred_vendor: u32 = device
+                .and_then(|d| {
+                    let dxgi: windows::Win32::Graphics::Dxgi::IDXGIDevice = d.cast().ok()?;
+                    let adapter = dxgi.GetAdapter().ok()?;
+                    let desc = adapter.GetDesc().ok()?;
+                    Some(desc.VendorId)
+                })
+                .unwrap_or(0);
+            let mut activations = enumerate(MFT_CATEGORY_VIDEO_ENCODER, subtype, true)?;
+            activations.sort_by_key(|a| {
+                let n = name(a).unwrap_or_default().to_ascii_lowercase();
+                let is_nv = n.contains("nvidia") || n.contains("nvenc");
+                let is_amd = n.contains("amd") || n.contains("amf");
+                let is_intel = n.contains("intel") || n.contains("quick sync") || n.contains("qsv");
+                let vendor_match = match preferred_vendor {
+                    0x10DE => is_nv,
+                    0x1002 => is_amd,
+                    0x8086 => is_intel,
+                    _ => false,
+                };
+                let tier = if vendor_match {
+                    0
+                } else if is_nv {
+                    1
+                } else if is_amd {
+                    2
+                } else if is_intel {
+                    3
+                } else {
+                    4
+                };
+                tier
+            });
+            // Dynamic resolution-aware bitrate: avoid starving 1440p/4K text clarity.
+            let pixels = u64::from(width) * u64::from(height);
+            let target_bitrate: u32 = if pixels > 2560 * 1440 {
+                55_000_000
+            } else if pixels > 1920 * 1080 {
+                35_000_000
+            } else {
+                20_000_000
+            };
             let mut failures = Vec::new();
-            for activation in enumerate(MFT_CATEGORY_VIDEO_ENCODER, subtype, true)? {
+            for activation in activations {
                 let friendly = name(&activation)?;
                 let result=(||->Result<(IMFTransform,IMFMediaEventGenerator,MFT_OUTPUT_STREAM_INFO,Option<IMFDXGIDeviceManager>)>{
                     let transform:IMFTransform=activation.ActivateObject()?;
@@ -152,7 +196,7 @@ impl HardwareEncoder {
                     } else {None};
                     let output=MFCreateMediaType()?;
                     output.SetGUID(&MF_MT_MAJOR_TYPE,&MFMediaType_Video)?;output.SetGUID(&MF_MT_SUBTYPE,&subtype)?;
-                    output.SetUINT32(&MF_MT_AVG_BITRATE,12_000_000)?;output.SetUINT32(&MF_MT_INTERLACE_MODE,2)?;
+                    output.SetUINT32(&MF_MT_AVG_BITRATE,target_bitrate)?;output.SetUINT32(&MF_MT_INTERLACE_MODE,2)?;
                     output.SetUINT64(&MF_MT_FRAME_SIZE,((width as u64)<<32)|height as u64)?;
                     output.SetUINT64(&MF_MT_FRAME_RATE,(60u64<<32)|1)?;output.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO,(1u64<<32)|1)?;
                     transform.SetOutputType(0,&output,0)?;
@@ -167,6 +211,8 @@ impl HardwareEncoder {
                         // A hardware transform refusing zero B frames is not suitable here.
                         api.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount,&windows::Win32::System::Variant::VARIANT::from(0u32))?;
                         let _=api.SetValue(&CODECAPI_AVLowLatencyMode,&windows::Win32::System::Variant::VARIANT::from(true));
+                        let _=api.SetValue(&CODECAPI_AVEncMPVGOPSize,&windows::Win32::System::Variant::VARIANT::from(60u32));
+                        let _=api.SetValue(&CODECAPI_AVEncCommonQuality,&windows::Win32::System::Variant::VARIANT::from(85u32));
                     }
 
                     let events=transform.cast::<IMFMediaEventGenerator>()?;

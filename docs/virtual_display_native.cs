@@ -25,5 +25,32 @@ public static class TunaKvmIddInstall {
    if(reboot)throw new Exception("Driver installation requires reboot; takeover not ready.");
   }catch{if(registered)SetupDiCallClassInstaller(5,set,ref i);throw;}finally{SetupDiDestroyDeviceInfoList(set);}
  }
- public static bool Detach(){for(uint j=0;j<64;j++){Display d=new Display();d.size=Marshal.SizeOf(d);if(!EnumDisplayDevicesW(null,j,ref d,0))break;if(d.desc=="Virtual Display Driver"){Mode m=new Mode();m.size=220;m.fields=0x180020;int r=ChangeDisplaySettingsExW(d.name,ref m,IntPtr.Zero,1,IntPtr.Zero);if(r!=0)throw new Exception("Detach failed: "+r);return true;}}return false;}
+ public static Display[] Outputs() {
+  var devices = new System.Collections.Generic.List<Display>();
+  for (uint j=0; j<64; j++) {
+   Display d = new Display();
+   d.size = Marshal.SizeOf(d);
+   if (!EnumDisplayDevicesW(null, j, ref d, 0)) break;
+   if (d.desc == "Virtual Display Driver") devices.Add(d);
+  }
+  return devices.ToArray();
+ }
+ // Only called immediately after a fresh installation on an empty adapter set.
+ public static bool DetachNewOutput() {
+  var outputs = Outputs();
+  if (outputs.Length != 1) return false;
+  Display d = outputs[0];
+  if ((d.flags & 4) != 0) throw new Exception("Refusing to detach the primary display.");
+  if ((d.flags & 1) != 0) {
+   Mode m = new Mode();
+   m.size = 220;
+   m.fields = 0x180020;
+   int r = ChangeDisplaySettingsExW(d.name, ref m, IntPtr.Zero, 1, IntPtr.Zero);
+   if (r != 0) throw new Exception("Detach failed: " + r);
+  }
+  foreach (Display check in Outputs()) {
+   if (check.name == d.name && check.key == d.key && (check.flags & 1) == 0) return true;
+  }
+  return false;
+ }
 }

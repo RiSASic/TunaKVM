@@ -56,6 +56,14 @@ pub enum InputFrame {
         hover: bool,
         buttons: u8,
         eraser: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tip_down: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        distance: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rotation: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timestamp_us: Option<u64>,
         palm_rejection: bool,
     },
     InputReleaseAll,
@@ -113,11 +121,15 @@ impl InputFrame {
                 pressure,
                 tilt_x,
                 tilt_y,
+                distance,
+                rotation,
                 ..
             } => ensure!(
                 unit(*x)
                     && unit(*y)
                     && unit(*pressure)
+                    && distance.is_none_or(|d| d.is_finite() && d >= 0.)
+                    && rotation.is_none_or(|r| r.is_finite() && r.abs() <= 360.)
                     && [tilt_x, tilt_y]
                         .iter()
                         .all(|t| t.is_finite() && t.abs() <= 90.),
@@ -140,6 +152,41 @@ pub fn map_modifiers(bits: u8, mapping: KeyMapping, cross_macos: bool) -> u8 {
 mod tests {
     use super::*;
     #[test]
+    fn pen_extensions_are_optional_and_bounded() {
+        let mut json = serde_json::json!({"type":"INPUT_PEN","x":0.0,"y":0.0,
+            "pressure":0.0,"tilt_x":0.0,"tilt_y":0.0,"hover":true,"buttons":0,
+            "eraser":false,"palm_rejection":true});
+        let mut frame: InputFrame = serde_json::from_value(json.clone()).unwrap();
+        frame.validate().unwrap();
+        assert_eq!(serde_json::to_value(&frame).unwrap(), json);
+        json["tip_down"] = false.into();
+        json["distance"] = 0.0.into();
+        json["rotation"] = (-360.0).into();
+        json["timestamp_us"] = u64::MAX.into();
+        frame = serde_json::from_value(json.clone()).unwrap();
+        frame.validate().unwrap();
+        assert_eq!(serde_json::to_value(&frame).unwrap(), json);
+        json["unknown"] = true.into();
+        assert!(serde_json::from_value::<InputFrame>(json).is_err());
+        for (d, r) in [
+            (-0.1, 0.),
+            (f64::INFINITY, 0.),
+            (0., 360.1),
+            (0., -361.),
+            (0., f64::NAN),
+        ] {
+            if let InputFrame::InputPen {
+                distance, rotation, ..
+            } = &mut frame
+            {
+                *distance = Some(d);
+                *rotation = Some(r);
+            }
+            assert!(frame.validate().is_err());
+        }
+    }
+
+    #[test]
     fn rejects_nonfinite_and_duplicate_touch() {
         assert!(InputFrame::InputPen {
             x: f64::NAN,
@@ -150,6 +197,10 @@ mod tests {
             hover: true,
             buttons: 0,
             eraser: false,
+            tip_down: None,
+            distance: None,
+            rotation: None,
+            timestamp_us: None,
             palm_rejection: true
         }
         .validate()

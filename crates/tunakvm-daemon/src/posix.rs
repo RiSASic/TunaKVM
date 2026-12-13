@@ -40,6 +40,21 @@ unsafe extern "C" {
     fn umask(mask: u32) -> u32;
 }
 async fn run(config: tunakvm_core::config::Config, seconds: Option<u64>, test: bool) -> Result<()> {
+    use tunakvm_platform::unix::ipc;
+    use tunakvm_protocol::transport::{read_frame, write_frame};
+    let path = ipc::path();
+    let probe = async {
+        let mut io = tokio::net::UnixStream::connect(&path).await?;
+        let request = serde_json::json!({"jsonrpc":"2.0","id":1,"method":"status","params":{}});
+        write_frame(&mut io, &request).await?;
+        let reply: serde_json::Value = read_frame(&mut io).await?;
+        Ok::<_, anyhow::Error>(reply["id"] == 1 && reply["result"].is_object())
+    };
+    if let Ok(Ok(true)) = tokio::time::timeout(Duration::from_secs(1), probe).await {
+        anyhow::bail!("TunaKVM daemon already running at {}", path.display());
+    }
+    // Binding under the owner lock removes only stale, connection-refused sockets.
+    let listener = ipc::UnixListener::bind(&path)?;
     let (tx, rx) = tokio::sync::mpsc::channel(1024);
     #[cfg(target_os = "linux")]
     let native =
@@ -56,9 +71,18 @@ async fn run(config: tunakvm_core::config::Config, seconds: Option<u64>, test: b
         .iter()
         .map(|p| std::fs::read(&p.certificate))
         .collect::<std::io::Result<Vec<_>>>()?;
-    let endpoint = tunakvm_protocol::transport::endpoint(config.listen, &cert, &key, &trusted)?;
-    let listener =
-        tunakvm_platform::unix::ipc::UnixListener::bind(&tunakvm_platform::unix::ipc::path())?;
+    let endpoint = bind_when_ready(|| {
+        tunakvm_protocol::transport::endpoint(config.listen, &cert, &key, &trusted)
+    })
+    .await.map_err(|err| {
+        if err.downcast_ref::<std::io::Error>()
+            .is_some_and(|e| e.kind() == std::io::ErrorKind::AddrInUse)
+        {
+            err.context(format!("UDP {} already in use. Stop the other daemon or change listen in the configuration", config.listen))
+        } else {
+            err
+        }
+    })?;
     let (stop, _) = tokio::sync::watch::channel(false);
     let app = tunakvm_core::runtime::App::new(
         tunakvm_protocol::transport::fingerprint(&cert),
@@ -180,4 +204,50 @@ fn spawn_posix_wake_monitor(app: std::sync::Arc<tunakvm_core::runtime::App>) {
             }
         })
         .ok();
+}
+
+// Launch agents can start before DHCP. Never widen a configured address to INADDR_ANY.
+async fn bind_when_ready<T>(mut bind: impl FnMut() -> Result<T>) -> Result<T> {
+    for seconds in [1, 2, 4, 8, 15, 30] {
+        match bind() {
+            Err(err)
+                if err
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::AddrNotAvailable) =>
+            {
+                tracing::warn!(event="waiting_for_listen_address", seconds, error=%err);
+                tokio::time::sleep(Duration::from_secs(seconds)).await;
+            }
+            result => return result,
+        }
+    }
+    bind()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn delayed_address_retries_but_busy_port_fails_immediately() {
+        use std::io::{Error, ErrorKind};
+        let mut calls = 0;
+        let result = bind_when_ready(|| {
+            calls += 1;
+            if calls == 1 {
+                return Err(Error::from(ErrorKind::AddrNotAvailable).into());
+            }
+            Ok(42)
+        })
+        .await
+        .unwrap();
+        assert_eq!(result, 42);
+        let mut calls = 0;
+        let result: Result<()> = bind_when_ready(|| {
+            calls += 1;
+            Err(Error::from(ErrorKind::AddrInUse).into())
+        })
+        .await;
+        assert!(result.is_err());
+        assert_eq!(calls, 1);
+    }
 }

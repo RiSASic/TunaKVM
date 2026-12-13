@@ -53,6 +53,7 @@ export interface CapabilitiesResponse {
 }
 
 export interface PermissionsStatus {
+  system?: { accessibility?: boolean; input_monitoring?: boolean; screen_recording?: boolean; uinput?: "writable" | "missing" | "denied" | "unavailable" } | null;
   platform: string;
   input: DesktopStatus;
   video: VideoDriverInfo | null;

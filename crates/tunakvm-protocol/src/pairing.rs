@@ -127,19 +127,20 @@ pub fn random_code() -> Result<String> {
         .map_err(|_| anyhow::anyhow!("random pairing code generation failed"))?;
     Ok(format!("{:06}", u32::from_le_bytes(n) % 1_000_000))
 }
+pub fn validate_secret(code: &str) -> Result<()> {
+    if code.trim().len() < 12 || code.len() > 128 || code.chars().any(char::is_control) {
+        bail!("pairing secret requires 12..128 UTF-8 bytes without control characters");
+    }
+    Ok(())
+}
+
 async fn exchange(
     c: &quinn::Connection,
     own_cert: &[u8],
     code: &str,
     initiator: bool,
 ) -> Result<Vec<u8>> {
-    if !((code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit()))
-        || ((8..=128).contains(&code.len()) && !code.chars().any(char::is_control)))
-    {
-        bail!(
-            "pairing secret requires six digits or 8..128 UTF-8 bytes without control characters"
-        );
-    }
+    validate_secret(code)?;
     let identity = c
         .peer_identity()
         .context("no pairing certificate")?
@@ -196,6 +197,7 @@ async fn exchange(
     Ok(peer)
 }
 pub async fn listen(addr: SocketAddr, cert: &[u8], key: &[u8], code: &str) -> Result<Vec<u8>> {
+    validate_secret(code)?;
     let e = endpoint_pair(addr, cert, key)?;
     let outcome = tokio::time::timeout(Duration::from_secs(120), async {
         loop {
@@ -216,13 +218,7 @@ pub async fn listen(addr: SocketAddr, cert: &[u8], key: &[u8], code: &str) -> Re
     outcome?
 }
 pub async fn connect(addr: SocketAddr, cert: &[u8], key: &[u8], code: &str) -> Result<Vec<u8>> {
-    if !((code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit()))
-        || ((8..=128).contains(&code.len()) && !code.chars().any(char::is_control)))
-    {
-        bail!(
-            "pairing secret requires six digits or 8..128 UTF-8 bytes without control characters"
-        );
-    }
+    validate_secret(code)?;
     let e = endpoint_pair("0.0.0.0:0".parse()?, cert, key)?;
     let result = tokio::time::timeout(Duration::from_secs(120), async {
         loop {
@@ -394,6 +390,7 @@ pub async fn pair_custom_key_tcp(
     own_name: &str,
     secret_key: &str,
 ) -> Result<(Vec<u8>, String, u16)> {
+    validate_secret(secret_key)?;
     let secret_a = secret_key.to_string();
     let cert_a = own_cert.to_vec();
     let name_a = own_name.to_string();
@@ -480,11 +477,14 @@ mod tests {
     }
     #[tokio::test]
     async fn pake_authenticates_code_and_channel_binding() -> Result<()> {
-        let (a, b) = attempt("123456", "123456", false).await?;
+        for invalid in ["123456", "12345678901", "12345678901 ", "123456abcdef\n"] {
+            assert!(validate_secret(invalid).is_err());
+        }
+        let (a, b) = attempt("123456abcdef", "123456abcdef", false).await?;
         assert!(a.is_ok() && b.is_ok());
-        let (a, b) = attempt("123456", "654321", false).await?;
+        let (a, b) = attempt("123456abcdef", "654321abcdef", false).await?;
         assert!(a.is_err() && b.is_err());
-        let (a, b) = attempt("123456", "123456", true).await?;
+        let (a, b) = attempt("123456abcdef", "123456abcdef", true).await?;
         assert!(a.is_err() && b.is_err());
         Ok(())
     }

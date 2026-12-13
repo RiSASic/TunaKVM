@@ -180,26 +180,50 @@ pub extern "system" fn Java_org_tunakvm_bridge_NativeBridge_sendInput(
     id: jlong,
     json: JString,
 ) -> jboolean {
-    let result = (|| -> anyhow::Result<()> {
-        let text: String = env.get_string(&json)?.into();
-        let frame = super::validate_input(&text)?;
-        let clients = CLIENTS.get_or_init(Default::default).lock().unwrap();
-        let client = clients
-            .get(&(id as u64))
-            .ok_or_else(|| anyhow::anyhow!("unknown native client"))?;
-        anyhow::ensure!(
-            client.input_gate.load(Ordering::Acquire),
-            "input focus has been released; explicitly request it again"
-        );
-        client.input.try_send(frame)?;
-        Ok(())
-    })();
-    if let Err(e) = result {
-        let _ = env.throw_new("java/lang/IllegalStateException", format!("{e:#}"));
-        0
-    } else {
-        1
+    let text: String = match env.get_string(&json) {
+        Ok(s) => s.into(),
+        Err(_) => return 0,
+    };
+    let Ok(frame) = super::validate_input(&text) else {
+        return 0;
+    };
+    let clients = CLIENTS.get_or_init(Default::default).lock().unwrap();
+    let Some(client) = clients.get(&(id as u64)) else {
+        return 0;
+    };
+    // Never throw a fatal IllegalStateException onto the Android UI thread when input focus
+    // is temporarily released or reconnecting; simply drop and return false.
+    if !client.input_gate.load(Ordering::Acquire) {
+        return 0;
     }
+    if client.input.try_send(frame).is_ok() {
+        1
+    } else {
+        0
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_tunakvm_bridge_NativeBridge_requestHostStream(
+    mut env: JNIEnv,
+    _class: JClass,
+    id: jlong,
+    mode: JString,
+    width: jni::sys::jint,
+    height: jni::sys::jint,
+) -> jboolean {
+    let result = (|| -> anyhow::Result<()> {
+        let mode: String = env.get_string(&mode)?.into();
+        command(
+            id,
+            super::client::Command::RequestHostStream {
+                mode,
+                width: width.max(640) as u32,
+                height: height.max(480) as u32,
+            },
+        )
+    })();
+    boolean_result(&mut env, result)
 }
 
 #[no_mangle]

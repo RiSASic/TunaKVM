@@ -16,6 +16,8 @@ pub struct Peer {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_server: Option<GroupServer>,
     #[serde(default)]
     pub displays: std::collections::BTreeMap<String, tunakvm_platform::services::DisplayPolicy>,
     #[serde(default)]
@@ -24,6 +26,7 @@ pub struct Config {
     pub clipboard: ClipboardConfig,
     pub listen: SocketAddr,
     pub identity_dir: PathBuf,
+    #[serde(default)]
     pub trusted_peers: Vec<Peer>,
     #[serde(default = "right")]
     pub edge: String,
@@ -37,6 +40,25 @@ pub struct Config {
     pub edge_dwell_ms: u64,
     #[serde(default = "speed")]
     pub edge_max_speed: i32,
+}
+#[derive(Default, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct GroupServer {
+    pub address: String,
+    pub fingerprint: String,
+    pub group_name: String,
+    pub device_name: String,
+    pub session_token: String,
+    pub enabled: bool,
+    pub group_id: String,
+    pub device_id: String,
+}
+impl std::fmt::Debug for GroupServer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GroupServer")
+            .field("address", &self.address)
+            .finish_non_exhaustive()
+    }
 }
 fn right() -> String {
     "right".into()
@@ -69,11 +91,13 @@ impl Config {
                 h.name = name.clone();
             }
         }
-        let base = path.parent().unwrap_or(Path::new("."));
+        let absolute = std::path::absolute(path)?;
+        let base = absolute.parent().unwrap_or(Path::new("."));
         if c.identity_dir.is_relative() {
             c.identity_dir = base.join(&c.identity_dir);
         }
         for p in &mut c.trusted_peers {
+            p.fingerprint.make_ascii_lowercase();
             if p.certificate.is_relative() {
                 p.certificate = base.join(&p.certificate);
             }

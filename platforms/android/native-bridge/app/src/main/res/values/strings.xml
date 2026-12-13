@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="accessibility_service_desc">TunaKVM 独立实体设备模式：允许局域网内已配对电脑的鼠标和键盘跨屏控制本机（渲染悬浮光标、模拟点击/滑动/返回）。</string>
+</resources>

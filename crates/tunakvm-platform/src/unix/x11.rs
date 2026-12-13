@@ -39,6 +39,7 @@ impl Drop for Handle {
     }
 }
 pub struct Native {
+    pen: Mutex<super::pen::Pen>,
     handle: Mutex<Handle>,
     forward: AtomicBool,
     emergency: AtomicBool,
@@ -60,6 +61,7 @@ impl Native {
             "X11/XTest unavailable; a real X11 session is required"
         );
         let native = Arc::new(Self {
+            pen: Mutex::default(),
             handle: Mutex::new(Handle(p)),
             forward: false.into(),
             emergency: false.into(),
@@ -451,11 +453,25 @@ impl Desktop for Native {
                 }
                 Ok(())
             }
+            tunakvm_protocol::input::InputFrame::InputPen { .. } => {
+                self.pen.lock().unwrap().send(f).context("Linux uinput pen")
+            }
             tunakvm_protocol::input::InputFrame::InputReleaseAll => self.release(),
             _ => anyhow::bail!("use normalized packet adapter for this input kind"),
         }
     }
+    fn system_permissions(&self) -> Option<serde_json::Value> {
+        use std::io::ErrorKind;
+        let access = match std::fs::OpenOptions::new().write(true).open("/dev/uinput") {
+            Ok(_) => "writable",
+            Err(e) if e.kind() == ErrorKind::PermissionDenied => "denied",
+            Err(e) if e.kind() == ErrorKind::NotFound => "missing",
+            Err(_) => "unavailable",
+        };
+        Some(serde_json::json!({"uinput":access}))
+    }
     fn release(&self) -> Result<()> {
+        *self.pen.lock().unwrap() = Default::default();
         self.captured.store(0, Ordering::Release);
         self.forward.store(false, Ordering::Release);
         unsafe {
