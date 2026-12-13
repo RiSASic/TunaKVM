@@ -102,7 +102,7 @@ export const TopBar: React.FC = () => {
       neutral:
         'border-[#E6E8EE] bg-[#F4F5F8] text-[#6B7280] dark:border-[#2E323D] dark:bg-[#1E2129] dark:text-[#9CA3AF]',
     };
-    return `inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium tabular-nums whitespace-nowrap transition-colors ${map[tone]}`;
+    return `inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10.5px] font-medium tabular-nums whitespace-nowrap transition-colors ${map[tone]}`;
   };
 
   return (
@@ -113,10 +113,10 @@ export const TopBar: React.FC = () => {
         if ((e.target as HTMLElement).closest('button')) return;
         void client.windowToggleMaximize();
       }}
-      className="relative flex h-12 shrink-0 items-center justify-between gap-2 border-b border-[#E6E8EE] bg-[#FFFFFF]/90 px-4 backdrop-blur-md select-none dark:border-[#262933] dark:bg-[#1B1E24]/90"
+      className="relative flex h-12 shrink-0 items-center justify-between gap-1.5 border-b border-[#E6E8EE] bg-[#FFFFFF]/90 px-3 backdrop-blur-md select-none dark:border-[#262933] dark:bg-[#1B1E24]/90"
     >
       {/* 五段独立状态徽章：服务器 / 设备 / 路径(LAN·P2P·Relay) / 视频 / 输入 */}
-      <div className="flex min-w-0 items-center gap-1.5 overflow-x-auto py-0.5">
+      <div className="flex min-w-0 items-center gap-1 overflow-x-auto py-0.5">
         <div
           title={serviceTooltip}
           className={pillCls(

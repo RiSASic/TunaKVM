@@ -1639,7 +1639,6 @@ class DisplaySessionActivity : Activity(), SurfaceHolder.Callback, NativeBridge.
         init {
             isFocusable = true
             isFocusableInTouchMode = true
-            requestFocus()
         }
 
         override fun onCheckIsTextEditor() = true

@@ -94,6 +94,13 @@ async fn connect_unix() -> Result<tokio::net::UnixStream> {
     let path = std::env::var_os("TUNAKVM_SOCKET")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
+            #[cfg(target_os = "macos")]
+            {
+                if let Some(home) = std::env::var_os("HOME") {
+                    return PathBuf::from(home)
+                        .join("Library/Application Support/TunaKVM/run/daemon.sock");
+                }
+            }
             std::env::var_os("XDG_RUNTIME_DIR")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| std::env::temp_dir().join(format!("tunakvm-{uid}")))

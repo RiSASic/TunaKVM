@@ -12,7 +12,7 @@ private func writePacket(_ fd:Int32,_ data:Data)->Bool{var size=UInt32(data.coun
 private func jsonData(_ value:Any)->Data{(try? JSONSerialization.data(withJSONObject:value)) ?? Data()}
 private let macCodes:[UInt16:CGKeyCode]=[0x41:0,0x42:11,0x43:8,0x44:2,0x45:14,0x46:3,0x47:5,0x48:4,0x49:34,0x4a:38,0x4b:40,0x4c:37,0x4d:46,0x4e:45,0x4f:31,0x50:35,0x51:12,0x52:15,0x53:1,0x54:17,0x55:32,0x56:9,0x57:13,0x58:7,0x59:16,0x5a:6,0x30:29,0x31:18,0x32:19,0x33:20,0x34:21,0x35:23,0x36:22,0x37:26,0x38:28,0x39:25,0x0d:36,0x1b:53,0x08:51,0x09:48,0x20:49,0x25:123,0x26:126,0x27:124,0x28:125,0xa2:59,0xa3:62,0xa0:56,0xa1:60,0xa4:58,0xa5:61,0x5b:55,0x5c:54,0xba:41,0xbb:24,0xbc:43,0xbd:27,0xbe:47,0xbf:44,0xc0:50,0xdb:33,0xdc:42,0xdd:30,0xde:39,0x70:122,0x71:120,0x72:99,0x73:118,0x74:96,0x75:97,0x76:98,0x77:100,0x78:101,0x79:109,0x7a:103,0x7b:111]
 private func smartCode(_ vk:UInt16,_ smart:Bool)->CGKeyCode?{let mapped:UInt16=smart ? ([0xa2:UInt16(0x5b),0xa3:0x5c,0x11:0x5b,0x5b:0xa2,0x5c:0xa3][vk] ?? vk):vk;return macCodes[mapped]}
-private func hidVK(_ usage:Int)->UInt16?{switch usage{case 4...29:return UInt16(0x41+usage-4);case 30...38:return UInt16(0x31+usage-30);case 39:return 0x30;case 40:return 0x0d;case 41:return 0x1b;case 42:return 8;case 43:return 9;case 44:return 0x20;case 58...69:return UInt16(0x70+usage-58);case 79:return 0x27;case 80:return 0x25;case 81:return 0x28;case 82:return 0x26;case 224...231:return [0xa2,0xa0,0xa4,0x5b,0xa3,0xa1,0xa5,0x5c][usage-224];default:return nil}}
+private func hidVK(_ usage:Int)->UInt16?{switch usage{case 4...29:return UInt16(0x41+usage-4);case 30...38:return UInt16(0x31+usage-30);case 39:return 0x30;case 40:return 0x0d;case 41:return 0x1b;case 42:return 8;case 43:return 9;case 44:return 0x20;case 45:return 0xbd;case 46:return 0xbb;case 58...69:return UInt16(0x70+usage-58);case 79:return 0x27;case 80:return 0x25;case 81:return 0x28;case 82:return 0x26;case 224...231:return [0xa2,0xa0,0xa4,0x5b,0xa3,0xa1,0xa5,0x5c][usage-224];default:return nil}}
 final class NativeServer {
  let clipboard=ClipboardBridge();let audio=AudioBridge();var audioFD:Int32 = -1
  let socketPath:String;let deadline:Date;let owner:pid_t
@@ -28,7 +28,7 @@ final class NativeServer {
  func flags()->CGEventFlags{var value:CGEventFlags=[];for code in pressed{switch code{case 55,54:value.insert(.maskCommand);case 59,62:value.insert(.maskControl);case 56,60:value.insert(.maskShift);case 58,61:value.insert(.maskAlternate);default:break}};return value}
  func key(_ code:CGKeyCode,_ down:Bool){if down{pressed.insert(code)}else{pressed.remove(code)};let e=CGEvent(keyboardEventSource:nil,virtualKey:code,keyDown:down);e?.flags=flags();e?.setIntegerValueField(.eventSourceUserData,value:injectedTag);e?.post(tap:.cghidEventTap);injected+=1}
  func release(){lock.lock();defer{lock.unlock()};forwarding=false;for code in Array(pressed){key(code,false)};for button in buttons{mouseButton(button,false)};buttons.removeAll();if penDown{penDown=false;mouseButton(0,false)}}
- func emergency(){lock.lock();let first = !latched;latched=true;lock.unlock();release();Task{await self.stopAll()};if first{emit(["event":"emergency"])}}
+ func emergency(){release();Task{await self.stopAll()};emit(["event":"emergency"])}
  func mouseButton(_ button:Int,_ down:Bool){let mapping:[CGMouseButton]=[.left,.right,.center];let b=button<3 ? mapping[button]:CGMouseButton(rawValue:UInt32(button))!;let type:CGEventType=button==0 ? (down ? .leftMouseDown:.leftMouseUp):button==1 ? (down ? .rightMouseDown:.rightMouseUp):(down ? .otherMouseDown:.otherMouseUp);let e=CGEvent(mouseEventSource:nil,mouseType:type,mouseCursorPosition:CGEvent(source:nil)?.location ?? .zero,mouseButton:b);e?.setIntegerValueField(.eventSourceUserData,value:injectedTag);e?.post(tap:.cghidEventTap);if down{buttons.insert(button)}else{buttons.remove(button)};injected+=1}
  func place(_ x:Double,_ y:Double){let e=CGEvent(mouseEventSource:nil,mouseType:buttons.contains(0) ? .leftMouseDragged:.mouseMoved,mouseCursorPosition:CGPoint(x:x,y:y),mouseButton:.left);e?.setIntegerValueField(.eventSourceUserData,value:injectedTag);e?.post(tap:.cghidEventTap);injected+=1}
  func injectPacket(_ p:[String:Any])throws{guard AXIsProcessTrusted(),!latched else{throw NSError(domain:"input permission missing or emergency latch",code:1)};lock.lock();defer{lock.unlock()};switch p["kind"] as? String{
@@ -39,8 +39,39 @@ final class NativeServer {
  default:throw NSError(domain:"unknown packet",code:3)}}
  func injectFrame(_ p:[String:Any])throws{guard AXIsProcessTrusted(),!latched else{throw NSError(domain:"input permission missing or emergency latch",code:1)};switch p["type"] as? String{
  case "INPUT_TEXT":for scalar in (p["commit_text"] as? String ?? "").unicodeScalars{let text=Array(String(scalar).utf16);for down in [true,false]{let e=CGEvent(keyboardEventSource:nil,virtualKey:0,keyDown:down);text.withUnsafeBufferPointer{e?.keyboardSetUnicodeString(stringLength:text.count,unicodeString:$0.baseAddress!)};e?.setIntegerValueField(.eventSourceUserData,value:injectedTag);e?.post(tap:.cghidEventTap)}}
- case "INPUT_KEY":guard let usage=p["usage"] as? Int,let vk=hidVK(usage),let code=smartCode(vk,p["mapping"] as? String != "raw") else{throw NSError(domain:"unmapped HID usage",code:4)};key(code,p["down"] as? Bool ?? false)
- case "INPUT_POINTER":let current=CGEvent(source:nil)?.location ?? .zero;if let absolute=p["absolute"] as? [Double],absolute.count==2{let rect=NSScreen.screens.map{$0.frame}.reduce(CGRect.null){$0.union($1)};place(rect.minX+absolute[0]*rect.width,rect.minY+absolute[1]*rect.height)}else{place(current.x+(p["dx"] as? Double ?? 0),current.y+(p["dy"] as? Double ?? 0))}
+ case "INPUT_KEY":
+  guard let usage=p["usage"] as? Int,let vk=hidVK(usage),let code=smartCode(vk,p["mapping"] as? String != "raw") else{throw NSError(domain:"unmapped HID usage",code:4)}
+  let down = p["down"] as? Bool ?? false
+  let mods = p["modifiers"] as? Int ?? 0
+  let modCodes:[CGKeyCode] = [
+   ((mods & 0x11) != 0) ? 59 : nil,
+   ((mods & 0x22) != 0) ? 56 : nil,
+   ((mods & 0x44) != 0) ? 58 : nil,
+   ((mods & 0x88) != 0) ? 55 : nil,
+  ].compactMap{$0}
+  if down { for mc in modCodes { key(mc, true) } }
+  key(code, down)
+  if !down { for mc in modCodes.reversed() { key(mc, false) } }
+ case "INPUT_POINTER":
+  let current=CGEvent(source:nil)?.location ?? .zero
+  if let absolute=p["absolute"] as? [Double],absolute.count==2{let rect=NSScreen.screens.map{$0.frame}.reduce(CGRect.null){$0.union($1)};place(rect.minX+absolute[0]*rect.width,rect.minY+absolute[1]*rect.height)}
+  else if let dx=p["dx"] as? Double, let dy=p["dy"] as? Double, (dx != 0 || dy != 0) {place(current.x+dx,current.y+dy)}
+  if let mask=p["buttons"] as? Int {
+   for idx in 0..<3 {
+    let want = (mask & (1 << idx)) != 0
+    if want != buttons.contains(idx) { mouseButton(idx, want) }
+   }
+  }
+  if let wheel=p["wheel"] as? [Double], wheel.count==2 {
+   let wx = Int32((wheel[0] * 10.0).rounded())
+   let wy = Int32((wheel[1] * 10.0).rounded())
+   if wx != 0 || wy != 0 {
+    let e=CGEvent(scrollWheelEvent2Source:nil,units:.pixel,wheelCount:2,wheel1:wy,wheel2:wx,wheel3:0)
+    e?.setIntegerValueField(.eventSourceUserData,value:injectedTag)
+    e?.post(tap:.cghidEventTap)
+    injected+=1
+   }
+  }
  case "INPUT_PEN":
   let rect=NSScreen.screens.map{$0.frame}.reduce(CGRect.null){$0.union($1)}
   let nx=min(max(p["x"] as? Double ?? 0,0),1);let ny=min(max(p["y"] as? Double ?? 0,0),1)

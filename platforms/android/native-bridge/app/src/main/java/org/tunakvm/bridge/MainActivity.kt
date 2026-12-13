@@ -130,8 +130,9 @@ class MainActivity : Activity() {
                     setTextColor(textPrimary)
                     setPadding(dp(8), 0, 0, dp(2))
                 })
+                val appVerName = runCatching { packageManager.getPackageInfo(packageName, 0).versionName }.getOrNull() ?: "0.0.3-rescue"
                 rail.addView(TextView(this@MainActivity).apply {
-                    text = "v0.0.3-dev-alpha2"
+                    text = "v$appVerName"
                     textSize = 11f
                     setTextColor(textMuted)
                     setPadding(dp(8), 0, 0, dp(18))
@@ -168,8 +169,9 @@ class MainActivity : Activity() {
                     typeface = Typeface.DEFAULT_BOLD
                     setTextColor(textPrimary)
                 }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                val phoneVer = runCatching { packageManager.getPackageInfo(packageName, 0).versionName }.getOrNull() ?: "0.0.3"
                 header.addView(TextView(this@MainActivity).apply {
-                    text = "alpha2"
+                    text = "v$phoneVer"
                     textSize = 11f
                     setTextColor(textMuted)
                 })
@@ -826,8 +828,11 @@ class MainActivity : Activity() {
                 typeface = Typeface.DEFAULT_BOLD
                 setTextColor(textPrimary)
             })
+            val pkgInfo = runCatching { packageManager.getPackageInfo(packageName, 0) }.getOrNull()
+            val verName = pkgInfo?.versionName ?: "0.0.3-rescue"
+            val verCode = if (android.os.Build.VERSION.SDK_INT >= 28) pkgInfo?.longVersionCode ?: 0L else @Suppress("DEPRECATION") (pkgInfo?.versionCode?.toLong() ?: 0L)
             addView(TextView(this@MainActivity).apply {
-                text = "版本：v0.0.3-dev-alpha2 (versionCode 207)\n证书指纹：${fp.take(32)}…"
+                text = "版本：v$verName (versionCode $verCode)\n证书指纹：${fp.take(32)}…"
                 textSize = 11f
                 setTextColor(textMuted)
                 setPadding(0, dp(4), 0, 0)

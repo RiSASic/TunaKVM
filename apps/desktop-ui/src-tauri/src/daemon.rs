@@ -330,7 +330,18 @@ fn find_running_daemon_pid() -> Option<u32> {
     }
     #[cfg(not(windows))]
     {
-        None
+        std::process::Command::new("pgrep")
+            .args(["-x", "tunakvm-daemon"])
+            .output()
+            .ok()
+            .and_then(|out| {
+                if !out.status.success() {
+                    return None;
+                }
+                String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    .find_map(|line| line.trim().parse::<u32>().ok())
+            })
     }
 }
 

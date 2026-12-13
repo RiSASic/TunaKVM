@@ -255,13 +255,26 @@ class ScreenAnnotationActivity : Activity(), NativeBridge.Callback {
             val cfg = JSONObject()
                 .put("address", hostAddress)
                 .put("identity_dir", HostStore.identityDir(this).absolutePath)
-                .put("peer_cert", hostCert)
-                .put("name", "TunaKVM-Annotate")
+                .put("peer_certificate", hostCert)
+                .put("codecs", org.json.JSONArray())
+                .put("width", 1920)
+                .put("height", 1080)
+                .put("auto_exit_secs", 0)
+                .put("receive_input_only", true)
                 .toString()
-            val handle = runCatching { NativeBridge.connect(cfg, this) }.getOrDefault(0L)
+            var errMsg: String? = null
+            val handle = try {
+                NativeBridge.connect(cfg, this)
+            } catch (t: Throwable) {
+                errMsg = t.message ?: t.javaClass.simpleName
+                0L
+            }
             if (handle != 0L) {
                 client = handle
                 runOnUiThread { statusLabel.text = "批注已连接 · $hostAlias" }
+            } else {
+                val detail = errMsg?.take(80) ?: "未连接远端"
+                runOnUiThread { statusLabel.text = "批注 · 本地预览 ($detail)" }
             }
         }.start()
     }

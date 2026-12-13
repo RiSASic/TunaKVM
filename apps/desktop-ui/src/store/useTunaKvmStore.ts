@@ -338,6 +338,7 @@ export const useTunaKvmStore = create<TunaKvmStore>((set, get) => ({
     saveJson('tunakvm_auto_edge', auto);
     set({ autoEdgeSwitch: auto });
     persistPrefsToDisk(get);
+    void client.rpc('input.set_auto_edge', { enabled: auto }).catch(() => {});
     get().pushToast(
       'info',
       auto ? '已开启鼠标滑过边缘自动切换' : '已切换为仅用快捷键切换 (Ctrl+Alt+F11)'

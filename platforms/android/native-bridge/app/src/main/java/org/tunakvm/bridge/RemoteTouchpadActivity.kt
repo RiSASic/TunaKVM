@@ -514,17 +514,28 @@ class RemoteTouchpadActivity : Activity(), NativeBridge.Callback {
             val cfg = JSONObject()
                 .put("address", hostAddress)
                 .put("identity_dir", HostStore.identityDir(this).absolutePath)
-                .put("peer_cert", hostCert)
-                .put("name", "TunaKVM-Touchpad")
+                .put("peer_certificate", hostCert)
+                .put("codecs", org.json.JSONArray())
+                .put("width", 1920)
+                .put("height", 1080)
+                .put("auto_exit_secs", 0)
+                .put("receive_input_only", true)
                 .toString()
-            val handle = runCatching { NativeBridge.connect(cfg, this) }.getOrDefault(0L)
+            var errMsg: String? = null
+            val handle = try {
+                NativeBridge.connect(cfg, this)
+            } catch (t: Throwable) {
+                errMsg = t.message ?: t.javaClass.simpleName
+                0L
+            }
             if (handle != 0L) {
                 client = handle
                 online = true
                 runCatching { NativeBridge.requestInputFocus(handle, true) }
                 runOnUiThread { statusText.text = "触控板已连接 · $hostAlias" }
             } else {
-                runOnUiThread { statusText.text = "连接失败 · $hostAlias" }
+                val detail = errMsg?.take(90) ?: "请确认电脑端 TunaKVM 已开启"
+                runOnUiThread { statusText.text = "连接失败 · $hostAlias ($detail)" }
             }
         }.start()
     }

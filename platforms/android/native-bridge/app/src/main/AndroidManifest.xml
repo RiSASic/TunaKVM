@@ -31,10 +31,12 @@
     <activity
         android:name=".DisplaySessionActivity"
         android:exported="false"
+        android:windowSoftInputMode="stateAlwaysHidden|adjustResize"
         android:configChanges="orientation|screenSize|keyboardHidden"/>
     <activity
         android:name=".RemoteTouchpadActivity"
         android:exported="false"
+        android:windowSoftInputMode="stateAlwaysHidden|adjustResize"
         android:configChanges="orientation|screenSize|keyboardHidden"/>
     <activity
         android:name=".EntityTargetActivity"
