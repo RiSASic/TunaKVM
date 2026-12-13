@@ -423,23 +423,20 @@ impl Native {
         Ok(())
     }
     fn escape(&self) {
-        self.latched.store(true, Ordering::SeqCst);
+        // Recoverable emergency release: immediately drop forwarding, unclip cursor,
+        // stop takeover video, and notify core runtime to release remote/local leases,
+        // WITHOUT killing the desktop message loop or permanently latching the daemon.
         self.forwarding.store(false, Ordering::SeqCst);
-        // Never wait for the injection mutex inside a low-level hook. SendInput
-        // may itself be waiting for this hook to return. Unclip/unhook first;
-        // the desktop thread releases the retained bitmap immediately on exit.
         unsafe {
             if let Err(e) = ClipCursor(None) {
                 eprintln!("emergency cursor release: {e}");
             }
         }
+        EDGE.with(|edge| *edge.borrow_mut() = None);
+        LAST_HOOK_PT.with(|pt| pt.set(None));
         super::video::emergency_stop();
         let _ = self.events.try_send(DesktopEvent::Emergency);
         *self.captured.lock().unwrap() = KeyBitmap::default();
-        GUARD.with(|g| g.borrow_mut().take());
-        unsafe {
-            PostQuitMessage(0);
-        }
     }
 }
 impl Desktop for Native {
@@ -800,7 +797,6 @@ impl Desktop for Native {
         }
     }
     fn emergency(&self) -> Result<()> {
-        self.latched.store(true, Ordering::SeqCst);
         self.forwarding.store(false, Ordering::SeqCst);
         let id = self.thread_id.load(Ordering::SeqCst);
         if id != 0 {

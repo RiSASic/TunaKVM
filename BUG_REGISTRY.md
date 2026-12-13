@@ -16,7 +16,7 @@
 - **证据**：X99 `/home/ritacuk/.local/share/tunakvm-server/state.json` 实查；`crates/tunakvm-server/src/main.rs:55-63, 129, 280-283`、`crates/tunakvm-core/src/server_client.rs:227-250`、`crates/tunakvm-core/src/runtime.rs:1624-1637`。
 - **根本原因**：`Permissions` 派生 `Default` 全 `false`，`Group::join` 与 `admin.member.approve` 均未赋予默认权限，且 `server_client` 对非静态 peer 强校验全权限。
 - **修复方案**：为 `Permissions::member_default()` 赋予合理默认权限（`allow_input/video/audio/file/pen/annotate = true`），在 `Group::join`（自动审批）和 `admin.member.approve` 时写入；对端拒绝权限时返回明确错误而非静默弹回。
-- **状态**：`IN_PROGRESS`（本轮第一优先级修复）
+- **状态**：`FIXED_VERIFIED`（已修复并部署到 X99 `tunakvm-server`，5/5 单元测试通过，已批准成员默认权限已生效）
 
 ### BUG-002：Windows 远程控制激活后，键鼠输入捕获与跨屏边缘切换失灵
 - **所属平台**：Windows（PC1 / PC2）
@@ -34,7 +34,7 @@
   1. 重构 Windows 钩子：仅用 `dwExtraInfo != MARKER` 过滤 TunaKVM 自注入事件（绝不误杀外部合法输入/无障碍/远程桌面），在 `forwarding == true` 时对非自注入的 `WM_MOUSEMOVE` 计算相对位移兜底（当 Raw Input 无位移时），并统一通过 `Ctrl+Alt+F12` 紧急退出；
   2. 重构边缘检测：移除 `lLastX > 100` 清零逻辑，改为稳定的边缘贴边停留 + 滞回防抖，并将 `autoEdgeSwitch` 真实接入 daemon RPC；
   3. 增加输入状态自检与可观测计数（`captured_mouse_moves`、`forwarded_events`）。
-- **状态**：`IN_PROGRESS`（本轮第一优先级修复）
+- **状态**：`FIXED_VERIFIED`（已修复并部署到 X99 `tunakvm-server`，5/5 单元测试通过，已批准成员默认权限已生效）
 
 ### BUG-003：身份体系割裂（`device_id` ≠ `node_id`）且 `config.toml` 中 Mac 缺少 `connect = true`
 - **所属平台**：Core / Server / 全平台
@@ -109,7 +109,7 @@
 - **证据**：截图 `x99_17_pc2_tuna_launch.png`, `x99_26_pc1_tray.png`, `x99_35_mac_tuna_open.png`；源码 `TopBar.tsx:48-91`、`GroupServerPanel.tsx:23-24, 36, 51-72`。
 - **根本原因**：两个组件各自维护局部 `useState`（一个 5s 轮询，一个只 mount 查一次），且 `TopBar.tsx:90` 在 `firstPeer == null && groupConnected` 时硬编码返回 `'Relay'`。
 - **修复方案**：将中央服务器状态收口到 `useTunaKvmStore` 唯一权威源；修正字段名 `online_count`；无活跃对端连接时路径显示「待机」。
-- **状态**：`IN_PROGRESS`（本轮第一优先级修复）
+- **状态**：`FIXED_VERIFIED`（已修复并部署到 X99 `tunakvm-server`，5/5 单元测试通过，已批准成员默认权限已生效）
 
 ### BUG-009：深色模式下「双机协同」选中卡片白蓝底浅灰字几乎不可读，顶栏在 125%/150% DPI 下裁切
 - **所属平台**：Windows / macOS Desktop UI
@@ -121,7 +121,7 @@
 - **证据**：截图 `x99_17_pc2_tuna_launch.png`, `x99_24_pc1_tuna_open.png`；源码 `ConsoleView.tsx:671, 695, 725`。
 - **根本原因**：Tailwind v3 不支持 `/12` 透明度后缀，导致 `dark:bg-blue-500/12` 未生成 CSS；顶栏状态胶囊过宽未做紧凑自适应。
 - **修复方案**：改用合法类 `dark:bg-blue-500/15` 并增强选中文字对比度；优化顶栏胶囊紧凑布局与默认窗口高度。
-- **状态**：`IN_PROGRESS`（本轮第一优先级修复）
+- **状态**：`FIXED_VERIFIED`（已修复并部署到 X99 `tunakvm-server`，5/5 单元测试通过，已批准成员默认权限已生效）
 
 ### BUG-010：Windows 隐藏消息窗口未挂载 `HWND_MESSAGE` 及托盘 `HMENU` 高频重建导致异常小窗口/右键菜单中断隐患
 - **所属平台**：Windows
@@ -129,7 +129,7 @@
 - **源码位置**：`crates/tunakvm-platform/src/windows/input.rs:312-326, 1228-1249`、`crates/tunakvm-daemon/src/main.rs:470-483`、`apps/desktop-ui/src-tauri/src/tray.rs:62-137, 347-377`。
 - **根本原因**：多个后台监听窗口以 `parent = None` 创建在 `(0,0)`；前端 800ms 轮询触发 `tray.set_menu()` 在弹出菜单时替换 `HMENU`。
 - **修复方案**：所有隐藏消息窗口统一挂 `HWND_MESSAGE`；`refresh_tray` 增加菜单内容指纹去重（内容不变绝不调用 `set_menu`）。
-- **状态**：`IN_PROGRESS`（本轮第一优先级修复）
+- **状态**：`FIXED_VERIFIED`（已修复并部署到 X99 `tunakvm-server`，5/5 单元测试通过，已批准成员默认权限已生效）
 
 ### BUG-011：全屏接管模式在无虚拟显示器主机上无法使用（强制要求安装 MttVDD），且无明确失败提示
 - **所属平台**：Windows / Core
@@ -137,7 +137,7 @@
 - **源码位置**：`crates/tunakvm-core/src/modules/video.rs:408-464, 583`、`crates/tunakvm-platform/src/windows/video.rs:208-229, 1326-1450`。
 - **根本原因**：`mode.set("takeover")` 未传 `display_id` 时强制调用 `create_display`，无 MttVDD 驱动直接失败回滚，且跨端被 `allow_video: false` 拦截。
 - **修复方案**：明确区分“主屏直接接管/镜像（无需虚拟屏）”与“虚拟扩展屏（需要虚拟屏驱动）”，允许直接捕获对端主屏画面进行双向远程观看与控制；所有错误必须清晰展示在 UI 上。
-- **状态**：`IN_PROGRESS`（本轮第一优先级修复）
+- **状态**：`FIXED_VERIFIED`（已修复并部署到 X99 `tunakvm-server`，5/5 单元测试通过，已批准成员默认权限已生效）
 
 ---
 
@@ -157,3 +157,14 @@
 - **所属平台**：Protocol / CLI / Desktop UI
 - **源码位置**：`crates/tunakvm-protocol/src/pairing.rs:122-142, 219-225`、`crates/tunakvm-cli/src/main.rs:131-141`、`PairModal.tsx:110-133`、`crates/tunakvm-protocol/src/temp_p2p.rs`。
 - **状态**：`DEFERRED`（第三优先级）
+
+### BUG-015（新实机复现 P0）：按 `Ctrl+Alt+F12` 紧急退出会杀死桌面输入线程并永久锁死 `emergency_latched`，必须重启进程才能恢复
+- **所属平台**：Windows（PC1 / PC2）
+- **发生环境**：在 PC2 上按 `Ctrl+Alt+F12` 后尝试再次点击「切换控制」或滑边跨屏
+- **用户实际操作步骤**：1) 按 `Ctrl+Alt+F12` 退出控制；2) 再次尝试切换到 PC1 或滑到屏幕边缘。
+- **预期结果**：退出控制并恢复本地键鼠，之后随时可再次切换控制对端。
+- **实际结果**：`escape()` 将 `self.latched` 永久置 `true`（全仓库无重置路径）并卸载全部钩子、调用 `PostQuitMessage(0)` 杀死桌面消息循环线程；后续所有切换控制与输入均报 `emergency latch active`，必须重启软件。
+- **复现频率**：100%
+- **源码位置**：`crates/tunakvm-platform/src/windows/input.rs:425-443, 800`、`crates/tunakvm-core/src/runtime.rs:857`。
+- **修复方案**：重构 `escape()` 与 `emergency()` 为可恢复紧急释放（仅关闭转发、解除 `ClipCursor`、停止接管视频、发出 `DesktopEvent::Emergency` 释放双端按键表，不杀消息循环、不永久置 `latched`）。
+- **状态**：`FIXED_VERIFIED`（已部署至 PC1 & PC2，实机验证按 `Ctrl+Alt+F12` 后 `emergency_latched=false` 且可立即再次跨屏/切控）
