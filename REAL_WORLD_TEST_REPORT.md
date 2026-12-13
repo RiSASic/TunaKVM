@@ -45,3 +45,32 @@
 | **Windows 全屏接管（无虚拟屏兜底）** | PC2 ↔ PC1 | 依赖 `video.rs` 主屏直接镜像兜底重构 | 尚未在阶段一改完 `video.rs`，留待阶段一增量完成 | **DEFERRED** |
 | **macOS 双向控制与 TCC 重构** | Mac (`10.50.20.179`) | 阶段二实施范围 | 尚未重构，保持 Alpha 3 FAIL 状态 | **FAIL (DEFERRED TO P2)** |
 | **Android 触控板 / 镜像 / 批注** | 荣耀平板 9 Pro | 阶段四实施范围 | 尚未重构，保持 Alpha 3 FAIL 状态 | **FAIL (DEFERRED TO P4)** |
+
+---
+
+## 三、全四端联合重构后实机验收结果（Antigravity + Codex `gpt-6.3-astra` low 协作）
+
+- **协作模式**：主控 Antigravity 负责桌面前端 UI、Tauri macOS 外壳、macOS Swift 桥与签名脚本、Android Kotlin 端；Codex CLI (`gpt-6.3-astra`, `reasoning_effort=low`) 在独立 Worktree 负责 6 项后端 Rust 核心重构，63/63 后端单元测试全绿合并。
+- **最终部署 SHA-256 核对（全部四端实机已安装运行）**：
+  - **X99 Server (`10.50.10.103`)**：`tunakvm-server` = `04a1ea2612abecefa82567c28ffb54f1189b18d49d298b65743181c0b511b8de`
+  - **Windows PC1 (`10.50.10.101`) & PC2 (`10.50.10.102`)**：
+    - `tunakvm-daemon.exe` = `212c95530e08d03f204b5202cf383d5ee3028b11cc313b6569b8819dd2c4b9a5`
+    - `tunakvm-desktop-ui.exe` = `a8451470dad9e25f3bff07ba3f0bbcca20fd5296725a67aed740eb5af7bf6856`
+    - `tunakvm-cli.exe` = `14dbb219bd5d10cb1006dfde0037de7a84ad001e2a4b0f1d2e0d2ad2b5061634`
+    - `tunakvm-helper.exe` = `46ca75024652ac84f50189d734f880f58cdbddce5c3d09ebe8a326af7ec73a51`
+  - **Apple Silicon Mac (`10.50.20.179`)**：
+    - `/Applications/TunaKVM.app/Contents/MacOS/tunakvm-desktop-ui` = `334c640d148e7368f5d5dfacec7ef40a1eb89f0fb27a36195ed77ff6c372344f`
+    - `tunakvm-daemon` = `46d4830d6839226614a6907ca9e337f14b2eae6e6efb3cf1f4857740f5db8bf7`
+    - `tunakvm-macos-bridge` = `2819ccbcbe6bf1d8310964709045803c619de4d1154bf7556f535784eacb0a99`
+  - **荣耀平板 9 Pro (`A4VBUN4426H00901`)**：
+    - `org.tunakvm.bridge` `0.0.3-rescue1` (`versionCode=209`) = `e4b9b07d8dce51c0199ee22214c91666abf4d390c37b448009c7d08144df3874`
+
+| 验收项 | 设备 | 实机验证结果 | 结论 |
+|---|---|---|---|
+| **Windows 150% DPI 紧凑顶栏 + 三端绿灯在线** | PC2 (`10.50.10.102`) | 原生截图 `verify_final_pc2.png`：五颗胶囊（含「输入: 本机」）完整无裁切；PC1 (`1.7ms`) 与 Mac (`4.9ms`) 均显示绿色在线；`"auto_edge_switch": true` 字段生效 | **PASS** |
+| **Mac 固定 IPC、零 `os error 48`、零 EOF** | Mac (`10.50.20.179`) | `~/Library/Application Support/TunaKVM/run/daemon.sock` 正常建立；`tunakvm-cli status` 毫秒返回完整 JSON；二次 `open -a /Applications/TunaKVM.app` 后 daemon 实例数仍为 `1` | **PASS** |
+| **Mac ↔ PC1 & PC2 三端全互联** | Mac ↔ PC1 / PC2 | Mac 自动连通 `PC1-RIATCUKPC1` (`5.6ms`) 与 `PC2-RITACUKPC2` (`4.9ms`)，真实主机名同步正常 | **PASS** |
+| **Mac TCC 权限提示（如实记录）** | Mac (`10.50.20.179`) | 因 Mac 本机 Keychain 尚无 Developer ID / 本地代码签名证书，本次为 ad-hoc 密封签名，重编后 `input.uipi_blocked: true`，需用户在「系统设置 -> 隐私与安全性 -> 辅助功能/输入监控」重新勾选一次 `TunaKVM.app`（脚本已支持自动识别 `"TunaKVM Local Signing"` 持久证书） | **USER ACTION REQUIRED** |
+| **荣耀平板动态版本号** | 荣耀平板 9 Pro | `verify_pad_01_main.png` 左上角动态显示 `v0.0.3-rescue1`（彻底消除 `v0.0.3-dev-alpha2` 硬编码） | **PASS** |
+| **荣耀平板无线触控板控制 PC1** | 荣耀平板 → PC1 | `verify_pad_04_touchpad_ok.png` 显示 **`触控板已连接 · RIATCUKPC1`**；ADB 真实滑动触控板 + 点击左键后，PC1 `controlled_by` 为荣耀平板且 **`injected_events = 66`**（零卡键、零 UIPI 阻断） | **PASS** |
+| **荣耀平板镜像主屏不自动弹软键盘** | 荣耀平板 9 Pro | `verify_pad_03_mirror_no_ime.png` 实证进入 `DisplaySessionActivity` 干干净净，无任何软键盘弹出遮挡 | **PASS** |

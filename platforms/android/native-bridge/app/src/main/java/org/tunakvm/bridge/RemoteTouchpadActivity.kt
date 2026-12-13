@@ -515,7 +515,7 @@ class RemoteTouchpadActivity : Activity(), NativeBridge.Callback {
                 .put("address", hostAddress)
                 .put("identity_dir", HostStore.identityDir(this).absolutePath)
                 .put("peer_certificate", hostCert)
-                .put("codecs", org.json.JSONArray())
+                .put("codecs", org.json.JSONArray().put("h264"))
                 .put("width", 1920)
                 .put("height", 1080)
                 .put("auto_exit_secs", 0)
