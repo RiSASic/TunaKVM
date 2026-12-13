@@ -21,13 +21,6 @@ import { client } from '@/lib/client';
 import { formatBytes } from '@/lib/i18n';
 import { isMacOsPlatform } from '@/lib/platform';
 
-interface GroupServerMiniStatus {
-  connected?: boolean;
-  active?: boolean;
-  path?: string;
-  transport?: string;
-}
-
 export const TopBar: React.FC = () => {
   const status = useTunaKvmStore((s) => s.status);
   const modeStatus = useTunaKvmStore((s) => s.modeStatus);
@@ -45,27 +38,18 @@ export const TopBar: React.FC = () => {
   const refreshLogs = useTunaKvmStore((s) => s.refreshLogs);
 
   const [bellOpen, setBellOpen] = useState(false);
-  const [groupSrv, setGroupSrv] = useState<GroupServerMiniStatus | null>(null);
+  const groupSrv = useTunaKvmStore((s) => s.groupServerStatus);
+  const refreshGroupServerStatus = useTunaKvmStore((s) => s.refreshGroupServerStatus);
 
   const isMac = isMacOsPlatform();
 
   useEffect(() => {
-    let active = true;
-    const poll = async () => {
-      try {
-        const res = await client.rpc<GroupServerMiniStatus>('group.server.status', {});
-        if (active) setGroupSrv(res);
-      } catch {
-        if (active) setGroupSrv(null);
-      }
-    };
-    void poll();
-    const timer = setInterval(() => void poll(), 5000);
+    void refreshGroupServerStatus();
+    const timer = setInterval(() => void refreshGroupServerStatus(), 5000);
     return () => {
-      active = false;
       clearInterval(timer);
     };
-  }, []);
+  }, [refreshGroupServerStatus]);
 
   const serviceRunning = Boolean(status?.listening);
   const groupConnected = Boolean(groupSrv?.connected || groupSrv?.active);
@@ -76,18 +60,16 @@ export const TopBar: React.FC = () => {
   const inputLocked = Boolean(status?.input?.emergency_latched);
   const inputRemote = Boolean(status && status.focus && status.focus !== 'local');
 
-  // 路径判定：LAN / P2P / Relay
+  // 路径判定：仅在存在活跃对端连接时显示 LAN / P2P / Relay，否则显示待机
   const pathLabel = (() => {
+    if (!firstPeer) return '待机';
     const raw = (groupSrv?.path || groupSrv?.transport || '').toUpperCase();
     if (raw.includes('RELAY')) return 'Relay';
     if (raw.includes('P2P')) return 'P2P';
     if (raw.includes('LAN')) return 'LAN';
-    if (firstPeer) {
-      const ip = firstPeer.address.split(':')[0] || '';
-      if (/^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|127\.)/.test(ip)) return 'LAN';
-      return 'P2P';
-    }
-    return groupConnected ? 'Relay' : '待机';
+    const ip = firstPeer.address.split(':')[0] || '';
+    if (/^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|127\.)/.test(ip)) return 'LAN';
+    return 'P2P';
   })();
 
   const servicePid = daemonRuntime?.active_pid ?? daemonRuntime?.managed_pid ?? null;

@@ -52,7 +52,7 @@ enum Status {
     Pending,
     Revoked,
 }
-#[derive(Serialize, Deserialize, Default)]
+#[derive(Serialize, Deserialize, Default, Clone, Copy, PartialEq, Eq)]
 struct Permissions {
     allow_input: bool,
     allow_video: bool,
@@ -60,6 +60,26 @@ struct Permissions {
     allow_file: bool,
     allow_pen: bool,
     allow_annotate: bool,
+}
+impl Permissions {
+    fn member_default() -> Self {
+        Self {
+            allow_input: true,
+            allow_video: true,
+            allow_audio: true,
+            allow_file: true,
+            allow_pen: true,
+            allow_annotate: true,
+        }
+    }
+    fn is_all_false(&self) -> bool {
+        !self.allow_input
+            && !self.allow_video
+            && !self.allow_audio
+            && !self.allow_file
+            && !self.allow_pen
+            && !self.allow_annotate
+    }
 }
 fn field<'a>(p: &'a Value, k: &str) -> Result<&'a str> {
     p[k].as_str()
@@ -126,7 +146,11 @@ impl Group {
             } else {
                 Status::Approved
             },
-            permissions: Default::default(),
+            permissions: if self.require_approval {
+                Default::default()
+            } else {
+                Permissions::member_default()
+            },
             lan_addrs: addresses(p)?,
             observed_addr: Some(peer.into()),
             last_seen_unix: time,
@@ -279,6 +303,9 @@ impl Server {
             match method {
                 "admin.member.approve" if m.status == Status::Pending => {
                     m.status = Status::Approved;
+                    if m.permissions.is_all_false() {
+                        m.permissions = Permissions::member_default();
+                    }
                     m.online = time.saturating_sub(m.last_seen_unix) < 15;
                 }
                 "admin.member.reject" if m.status == Status::Pending => {

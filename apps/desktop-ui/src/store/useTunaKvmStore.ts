@@ -101,6 +101,21 @@ interface TunaKvmStore {
   permissionsStatus: PermissionsStatus | null;
   keyboardMapping: KeyboardMappingMode;
   clipboardStatus: ClipboardStatus | null;
+  groupServerStatus: {
+    connected?: boolean;
+    active?: boolean;
+    server_addr?: string;
+    server_url?: string;
+    group_id?: string;
+    group_name?: string;
+    device_name?: string;
+    online_count?: number;
+    online_members?: number;
+    member_count?: number;
+    path?: string;
+    transport?: string;
+    last_error?: string | null;
+  } | null;
 
   daemonRuntime: DaemonRuntimeState | null;
   localHost: LocalHostInfo | null;
@@ -132,6 +147,7 @@ interface TunaKvmStore {
 
   bootstrap: () => Promise<void>;
   pollFast: () => Promise<void>;
+  refreshGroupServerStatus: () => Promise<void>;
   refreshAll: () => Promise<void>;
   refreshDisplays: (runProbe?: boolean) => Promise<void>;
   refreshDisplayMatrix: () => Promise<void>;
@@ -234,6 +250,7 @@ export const useTunaKvmStore = create<TunaKvmStore>((set, get) => ({
   permissionsStatus: null,
   keyboardMapping: 'smart',
   clipboardStatus: null,
+  groupServerStatus: null,
 
   daemonRuntime: null,
   localHost: null,
@@ -482,6 +499,15 @@ export const useTunaKvmStore = create<TunaKvmStore>((set, get) => ({
     }
   },
 
+  refreshGroupServerStatus: async () => {
+    try {
+      const res = await client.rpc<TunaKvmStore['groupServerStatus']>('group.server.status', {});
+      set({ groupServerStatus: res });
+    } catch {
+      set({ groupServerStatus: null });
+    }
+  },
+
   refreshAll: async () => {
     const [runtime, autostart, favorites] = await Promise.all([
       client.getDaemonState().catch(() => null),
@@ -540,6 +566,7 @@ export const useTunaKvmStore = create<TunaKvmStore>((set, get) => ({
         capabilities,
         permissionsStatus,
         kbMappingRes,
+        groupServerStatus,
       ] = await Promise.all([
         client.rpc<DaemonStatus>('status'),
         client.rpc<ModeStatus>('mode.get').catch(() => null),
@@ -553,11 +580,12 @@ export const useTunaKvmStore = create<TunaKvmStore>((set, get) => ({
         client.rpc<CapabilitiesResponse>('capabilities.get').catch(() => null),
         client.rpc<PermissionsStatus>('permissions.get').catch(() => null),
         client.rpc<{ mode: KeyboardMappingMode }>('keyboard.mapping.get').catch(() => null),
+        client.rpc<TunaKvmStore['groupServerStatus']>('group.server.status', {}).catch(() => null),
       ]);
 
       const curSel = get().selectedPeerId;
       const activeTopoPeer =
-        (curSel ? topology.peers.find((p) => p.node_id === curSel) : undefined) ?? topology.peers[0];
+        (curSel ? topology.peers.find((p: { node_id: string }) => p.node_id === curSel) : undefined) ?? topology.peers[0];
       const peerEdge = activeTopoPeer?.edge;
       set({
         status,
@@ -572,6 +600,7 @@ export const useTunaKvmStore = create<TunaKvmStore>((set, get) => ({
         permissionsStatus,
         keyboardMapping: kbMappingRes?.mode ?? get().keyboardMapping,
         clipboardStatus,
+        groupServerStatus,
         ...(peerEdge ? { stitchSide: peerEdge } : {}),
       });
       await get().refreshDisplays(false);

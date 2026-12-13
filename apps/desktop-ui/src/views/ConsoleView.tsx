@@ -668,7 +668,7 @@ export const ConsoleView: React.FC = () => {
               onClick={() => void handleSwitchCoop()}
               className={`rounded-xl border p-3.5 text-left transition-all ${
                 !isTakeover && !isExtend
-                  ? 'border-[#2563EB] bg-[#EFF6FF]/65 ring-1 ring-[#2563EB]/20 dark:border-[#3B82F6] dark:bg-blue-500/12'
+                  ? 'border-[#2563EB] bg-[#EFF6FF]/65 ring-1 ring-[#2563EB]/20 dark:border-[#3B82F6] dark:bg-blue-500/15'
                   : 'border-[#E6E8EE] bg-[#FFFFFF] hover:border-[#CBD5E1] dark:border-[#2C303A] dark:bg-[#20232A]'
               }`}
             >
@@ -692,7 +692,7 @@ export const ConsoleView: React.FC = () => {
               onClick={() => void handleOpenExtendMatrix()}
               className={`rounded-xl border p-3.5 text-left transition-all ${
                 isExtend && !isTakeover
-                  ? 'border-[#2563EB] bg-[#EFF6FF]/65 ring-1 ring-[#2563EB]/20 dark:border-[#3B82F6] dark:bg-blue-500/12'
+                  ? 'border-[#2563EB] bg-[#EFF6FF]/65 ring-1 ring-[#2563EB]/20 dark:border-[#3B82F6] dark:bg-blue-500/15'
                   : 'border-[#E6E8EE] bg-[#FFFFFF] hover:border-[#CBD5E1] dark:border-[#2C303A] dark:bg-[#20232A]'
               }`}
             >
@@ -722,7 +722,7 @@ export const ConsoleView: React.FC = () => {
               onClick={() => !isTakeover && handleOpenTakeover()}
               className={`rounded-xl border p-3.5 text-left transition-all ${
                 isTakeover
-                  ? 'border-[#2563EB] bg-[#EFF6FF]/65 ring-1 ring-[#2563EB]/20 dark:border-[#3B82F6] dark:bg-blue-500/12'
+                  ? 'border-[#2563EB] bg-[#EFF6FF]/65 ring-1 ring-[#2563EB]/20 dark:border-[#3B82F6] dark:bg-blue-500/15'
                   : 'border-[#E6E8EE] bg-[#FFFFFF] hover:border-[#CBD5E1] dark:border-[#2C303A] dark:bg-[#20232A]'
               }`}
             >

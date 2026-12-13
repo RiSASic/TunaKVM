@@ -32,7 +32,7 @@ use windows::{
 };
 const MARKER: usize = 0x4c4b564d;
 static SHARED: OnceLock<Arc<Native>> = OnceLock::new();
-thread_local! { static IME_DISABLED:Cell<bool>=const{Cell::new(false)}; static GUARD:RefCell<Option<Hooks>>=const{RefCell::new(None)}; static EDGE:RefCell<Option<(String,Instant)>>=const{RefCell::new(None)}; }
+thread_local! { static IME_DISABLED:Cell<bool>=const{Cell::new(false)}; static GUARD:RefCell<Option<Hooks>>=const{RefCell::new(None)}; static EDGE:RefCell<Option<(String,Instant)>>=const{RefCell::new(None)}; static LAST_HOOK_PT:Cell<Option<(i32,i32)>>=const{Cell::new(None)}; }
 enum NativeAction {
     Focus(bool),
     Inject(Packet),
@@ -318,7 +318,7 @@ impl Native {
             0,
             0,
             0,
-            None,
+            Some(HWND_MESSAGE),
             None,
             Some(instance.into()),
             None,
@@ -975,7 +975,9 @@ unsafe extern "system" fn key_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     if code >= 0 {
         if let Some(n) = SHARED.get() {
             let k = &*(l.0 as *const KBDLLHOOKSTRUCT);
-            if k.dwExtraInfo != MARKER && k.flags.0 & LLKHF_INJECTED.0 == 0 {
+            // Only ignore events injected by TunaKVM itself (tagged with MARKER),
+            // so legitimate external/accessibility/remote-desktop input still works.
+            if k.dwExtraInfo != MARKER {
                 let down = w.0 as u32 == WM_KEYDOWN || w.0 as u32 == WM_SYSKEYDOWN;
                 {
                     let mut keys = n.captured.lock().unwrap();
@@ -1018,12 +1020,28 @@ unsafe extern "system" fn mouse_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT
     if code >= 0 {
         if let Some(n) = SHARED.get() {
             let m = &*(l.0 as *const MSLLHOOKSTRUCT);
-            if !n.forwarding.load(Ordering::SeqCst) && w.0 as u32 == WM_MOUSEMOVE {
+            let remote = n.forwarding.load(Ordering::SeqCst);
+            if !remote && w.0 as u32 == WM_MOUSEMOVE {
+                LAST_HOOK_PT.with(|pt| pt.set(Some((m.pt.x, m.pt.y))));
                 edge_check(n, m.pt);
             }
-            if m.dwExtraInfo != MARKER && m.flags & 1 == 0 {
-                let remote = n.forwarding.load(Ordering::SeqCst);
+            if m.dwExtraInfo != MARKER {
                 if remote {
+                    if w.0 as u32 == WM_MOUSEMOVE && (m.flags & 1 != 0) {
+                        // Software/remote-desktop mouse move does not generate WM_INPUT Raw Input;
+                        // derive relative delta from successive hook points as fallback.
+                        LAST_HOOK_PT.with(|pt| {
+                            if let Some((lx, ly)) = pt.get() {
+                                let dx = (m.pt.x - lx) as i64;
+                                let dy = (m.pt.y - ly) as i64;
+                                if dx != 0 || dy != 0 {
+                                    n.dx.fetch_add(dx, Ordering::Relaxed);
+                                    n.dy.fetch_add(dy, Ordering::Relaxed);
+                                }
+                            }
+                            pt.set(Some((m.pt.x, m.pt.y)));
+                        });
+                    }
                     let p = match w.0 as u32 {
                         WM_LBUTTONDOWN => Some(Packet::Button {
                             button: 0,
@@ -1087,10 +1105,10 @@ unsafe fn edge_check(n: &Native, p: POINT) {
         .unwrap()
         .iter()
         .find(|edge| match edge.as_str() {
-            "left" => p.x <= left + 1,
-            "right" => p.x >= right - 2,
-            "top" => p.y <= top + 1,
-            "bottom" => p.y >= bottom - 2,
+            "left" => p.x <= left + 2,
+            "right" => p.x >= right - 3,
+            "top" => p.y <= top + 2,
+            "bottom" => p.y >= bottom - 3,
             _ => false,
         })
         .cloned();
@@ -1171,8 +1189,6 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                         if n.forwarding.load(Ordering::SeqCst) {
                             n.dx.fetch_add(m.lLastX as i64, Ordering::Relaxed);
                             n.dy.fetch_add(m.lLastY as i64, Ordering::Relaxed);
-                        } else if m.lLastX.abs() > n.max_edge_speed {
-                            EDGE.with(|e| *e.borrow_mut() = None);
                         }
                     }
                 }

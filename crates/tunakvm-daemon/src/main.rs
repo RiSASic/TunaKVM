@@ -476,7 +476,7 @@ fn spawn_windows_wake_and_net_monitors(app: std::sync::Arc<tunakvm_core::runtime
                     0,
                     0,
                     0,
-                    0,
+                    -3isize, // HWND_MESSAGE: message-only window, never appears at (0,0)
                     0,
                     hinst,
                     std::ptr::null_mut(),

@@ -32,8 +32,9 @@ export const GroupServerPanel: React.FC = () => {
   const pushToast = useTunaKvmStore((s) => s.pushToast);
   const setPairModalOpen = useTunaKvmStore((s) => s.setPairModalOpen);
   const refreshAll = useTunaKvmStore((s) => s.refreshAll);
+  const serverStatus = useTunaKvmStore((s) => s.groupServerStatus);
+  const refreshGroupServerStatus = useTunaKvmStore((s) => s.refreshGroupServerStatus);
 
-  const [serverStatus, setServerStatus] = useState<GroupServerStatusReply | null>(null);
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
   const [expanded, setExpanded] = useState(false);
@@ -48,20 +49,20 @@ export const GroupServerPanel: React.FC = () => {
     }
   }, [localHost?.computer_name, deviceName]);
 
+  useEffect(() => {
+    if (serverStatus?.server_addr) {
+      setServerAddr(serverStatus.server_addr);
+    }
+  }, [serverStatus?.server_addr]);
+
   const fetchStatus = useCallback(async () => {
     setLoading(true);
     try {
-      const res = await client.rpc<GroupServerStatusReply>('group.server.status', {});
-      setServerStatus(res);
-      if (res?.server_addr) {
-        setServerAddr(res.server_addr);
-      }
-    } catch {
-      setServerStatus(null);
+      await refreshGroupServerStatus();
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [refreshGroupServerStatus]);
 
   useEffect(() => {
     void fetchStatus();
@@ -69,7 +70,11 @@ export const GroupServerPanel: React.FC = () => {
 
   const isConnected = Boolean(serverStatus?.connected || serverStatus?.active);
   const activeAddr = serverStatus?.server_addr || serverStatus?.server_url || '';
-  const memberCount = serverStatus?.online_members ?? serverStatus?.member_count ?? null;
+  const memberCount =
+    serverStatus?.online_count ??
+    serverStatus?.online_members ??
+    serverStatus?.member_count ??
+    null;
 
   const handleJoin = async () => {
     if (!serverAddr.trim() || !joinKey.trim()) {
