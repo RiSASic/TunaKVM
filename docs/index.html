@@ -3,257 +3,542 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>TunaKVM — 一套键鼠控多机，平板电脑变副屏</title>
+  <title>TunaKVM — 一套键鼠控多机，电脑平板秒变无线副屏</title>
+  <meta name="description" content="TunaKVM v0.0.3 — 开源跨平台软件 KVM、无线扩展屏与中央组网协同工具，支持 Windows / macOS / Linux / Android。" />
   <style>
     :root {
-      --bg: #f8fafc;
-      --card: #ffffff;
-      --text: #0f172a;
-      --muted: #475569;
-      --border: #e2e8f0;
-      --primary: #2563eb;
-      --primary-hover: #1d4ed8;
-      --accent-bg: #eff6ff;
-      --green: #10b981;
-    }
-    @media (prefers-color-scheme: dark) {
-      :root {
-        --bg: #0b0f19;
-        --card: #131a29;
-        --text: #f1f5f9;
-        --muted: #94a3b8;
-        --border: #1e293b;
-        --primary: #3b82f6;
-        --primary-hover: #60a5fa;
-        --accent-bg: rgba(59, 130, 246, 0.14);
-      }
+      --bg: #070b14;
+      --bg-soft: #0d1424;
+      --card: rgba(17, 25, 43, 0.78);
+      --card-solid: #11192b;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --border: rgba(148, 163, 184, 0.16);
+      --border-strong: rgba(56, 189, 248, 0.35);
+      --primary: #38bdf8;
+      --primary-deep: #0284c7;
+      --accent: #818cf8;
+      --green: #34d399;
+      --amber: #fbbf24;
+      --shadow: 0 20px 50px -20px rgba(2, 6, 23, 0.85);
     }
     * { box-sizing: border-box; margin: 0; padding: 0; }
+    html { scroll-behavior: smooth; }
     body {
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
-      background: var(--bg);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      background:
+        radial-gradient(ellipse 80% 50% at 50% -10%, rgba(56, 189, 248, 0.16), transparent 60%),
+        radial-gradient(ellipse 50% 40% at 85% 20%, rgba(129, 140, 248, 0.12), transparent 55%),
+        var(--bg);
       color: var(--text);
       line-height: 1.65;
+      overflow-x: hidden;
     }
-    .container { max-width: 1040px; margin: 0 auto; padding: 0 24px; }
+    a { color: inherit; }
+    .container { max-width: 1120px; margin: 0 auto; padding: 0 24px; }
+
+    /* Nav */
     header {
-      position: sticky; top: 0; z-index: 20;
-      backdrop-filter: blur(12px);
-      background: color-mix(in srgb, var(--bg) 85%, transparent);
+      position: sticky; top: 0; z-index: 30;
+      backdrop-filter: blur(16px);
+      -webkit-backdrop-filter: blur(16px);
+      background: rgba(7, 11, 20, 0.78);
       border-bottom: 1px solid var(--border);
     }
     .nav {
       display: flex; align-items: center; justify-content: space-between;
-      height: 64px;
+      height: 66px; gap: 16px;
     }
-    .brand { display: flex; align-items: center; gap: 10px; font-weight: 800; font-size: 1.2rem; text-decoration: none; color: var(--text); }
-    .nav-actions { display: flex; align-items: center; gap: 12px; }
-    .lang-btn, .ghost-btn {
-      border: 1px solid var(--border); background: var(--card); color: var(--text);
-      padding: 6px 14px; border-radius: 999px; font-size: 0.875rem; font-weight: 600;
-      cursor: pointer; text-decoration: none; transition: all .15s;
+    .brand {
+      display: flex; align-items: center; gap: 10px;
+      font-weight: 800; font-size: 1.15rem; text-decoration: none; letter-spacing: -0.02em;
     }
-    .lang-btn:hover, .ghost-btn:hover { border-color: var(--primary); color: var(--primary); }
-    .hero { text-align: center; padding: 72px 0 56px; }
-    .pill {
+    .brand-badge {
+      width: 34px; height: 34px; border-radius: 10px;
+      background: linear-gradient(135deg, #38bdf8, #6366f1);
+      display: inline-flex; align-items: center; justify-content: center;
+      font-size: 1.1rem; box-shadow: 0 6px 18px rgba(56, 189, 248, 0.35);
+    }
+    .nav-links { display: flex; align-items: center; gap: 22px; font-size: 0.9rem; color: var(--muted); }
+    .nav-links a { text-decoration: none; transition: color .15s; }
+    .nav-links a:hover { color: var(--text); }
+    .nav-actions { display: flex; align-items: center; gap: 10px; }
+    .pill-btn {
+      border: 1px solid var(--border); background: rgba(255,255,255,0.03); color: var(--text);
+      padding: 7px 14px; border-radius: 999px; font-size: 0.84rem; font-weight: 600;
+      cursor: pointer; text-decoration: none; transition: all .18s;
+    }
+    .pill-btn:hover { border-color: var(--primary); color: var(--primary); background: rgba(56,189,248,0.08); }
+
+    /* Hero */
+    .hero { padding: 84px 0 56px; text-align: center; position: relative; }
+    .version-tag {
       display: inline-flex; align-items: center; gap: 8px;
-      background: var(--accent-bg); color: var(--primary);
-      padding: 6px 14px; border-radius: 999px; font-size: 0.85rem; font-weight: 600;
+      padding: 6px 16px; border-radius: 999px;
+      background: rgba(56, 189, 248, 0.1); border: 1px solid var(--border-strong);
+      color: var(--primary); font-size: 0.84rem; font-weight: 700; margin-bottom: 24px;
+    }
+    .dot-live {
+      width: 8px; height: 8px; border-radius: 50%; background: var(--green);
+      box-shadow: 0 0 10px var(--green); display: inline-block;
+    }
+    h1 {
+      font-size: clamp(2.1rem, 5vw, 3.6rem);
+      line-height: 1.16; letter-spacing: -0.03em; font-weight: 850;
       margin-bottom: 20px;
+      background: linear-gradient(180deg, #ffffff 20%, #bae6fd 100%);
+      -webkit-background-clip: text; -webkit-text-fill-color: transparent;
     }
-    h1 { font-size: clamp(2rem, 4.5vw, 3.2rem); line-height: 1.2; letter-spacing: -0.02em; margin-bottom: 18px; }
     .subtitle {
-      max-width: 680px; margin: 0 auto 32px; font-size: 1.1rem; color: var(--muted);
+      max-width: 720px; margin: 0 auto 34px;
+      font-size: clamp(1rem, 1.8vw, 1.16rem); color: var(--muted);
     }
-    .cta-row { display: flex; flex-wrap: wrap; justify-content: center; gap: 14px; }
+    .cta-row { display: flex; flex-wrap: wrap; justify-content: center; gap: 14px; margin-bottom: 48px; }
     .btn-primary {
-      display: inline-flex; align-items: center; gap: 8px;
-      background: var(--primary); color: #fff; text-decoration: none;
-      padding: 13px 26px; border-radius: 12px; font-weight: 700; font-size: 1rem;
-      transition: background .15s;
+      display: inline-flex; align-items: center; gap: 9px;
+      background: linear-gradient(135deg, #38bdf8, #3b82f6);
+      color: #04111f; text-decoration: none;
+      padding: 14px 28px; border-radius: 14px; font-weight: 800; font-size: 1rem;
+      box-shadow: 0 12px 30px -8px rgba(56, 189, 248, 0.5);
+      transition: transform .15s, box-shadow .15s;
     }
-    .btn-primary:hover { background: var(--primary-hover); }
+    .btn-primary:hover { transform: translateY(-2px); box-shadow: 0 16px 36px -8px rgba(56, 189, 248, 0.65); }
     .btn-secondary {
       display: inline-flex; align-items: center; gap: 8px;
       background: var(--card); color: var(--text); border: 1px solid var(--border);
-      text-decoration: none; padding: 13px 24px; border-radius: 12px; font-weight: 600; font-size: 1rem;
+      text-decoration: none; padding: 14px 24px; border-radius: 14px; font-weight: 600; font-size: 1rem;
+      transition: border-color .15s, background .15s;
     }
-    .btn-secondary:hover { border-color: var(--primary); color: var(--primary); }
-    section { padding: 48px 0; }
-    .section-title { font-size: 1.7rem; text-align: center; margin-bottom: 10px; }
-    .section-desc { text-align: center; color: var(--muted); margin-bottom: 36px; }
-    .grid {
-      display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 20px;
+    .btn-secondary:hover { border-color: var(--primary); background: rgba(56,189,248,0.08); }
+
+    /* Interactive Desk Topology Preview */
+    .desk-stage {
+      max-width: 900px; margin: 0 auto;
+      background: linear-gradient(180deg, rgba(17, 25, 43, 0.92), rgba(10, 15, 28, 0.95));
+      border: 1px solid var(--border); border-radius: 22px;
+      padding: 24px; box-shadow: var(--shadow);
     }
+    .stage-bar {
+      display: flex; align-items: center; justify-content: space-between;
+      margin-bottom: 18px; font-size: 0.84rem; color: var(--muted); flex-wrap: wrap; gap: 10px;
+    }
+    .stage-title { display: flex; align-items: center; gap: 8px; color: var(--text); font-weight: 700; }
+    .stage-devices {
+      display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px;
+    }
+    .dev-node {
+      border: 1px solid var(--border); border-radius: 16px; padding: 18px 14px;
+      background: rgba(255,255,255,0.02); cursor: pointer; text-align: left;
+      transition: all .2s; position: relative;
+    }
+    .dev-node:hover { border-color: rgba(56,189,248,0.45); transform: translateY(-2px); }
+    .dev-node.active {
+      border-color: var(--primary);
+      background: linear-gradient(180deg, rgba(56,189,248,0.14), rgba(56,189,248,0.04));
+      box-shadow: 0 0 0 1px rgba(56,189,248,0.35), 0 12px 24px -12px rgba(56,189,248,0.45);
+    }
+    .dev-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; }
+    .dev-icon { font-size: 1.45rem; }
+    .dev-pill {
+      font-size: 0.7rem; font-weight: 700; padding: 2px 8px; border-radius: 999px;
+      background: rgba(52, 211, 153, 0.14); color: var(--green);
+    }
+    .dev-node.active .dev-pill { background: rgba(56, 189, 248, 0.2); color: var(--primary); }
+    .dev-name { font-weight: 700; font-size: 0.96rem; margin-bottom: 4px; color: var(--text); }
+    .dev-meta { font-size: 0.78rem; color: var(--muted); }
+    .stage-status {
+      margin-top: 16px; padding: 12px 16px; border-radius: 12px;
+      background: rgba(2, 6, 23, 0.55); border: 1px solid var(--border);
+      display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px;
+      font-size: 0.85rem;
+    }
+    .kbd {
+      display: inline-block; padding: 2px 7px; border-radius: 6px;
+      background: rgba(148,163,184,0.14); border: 1px solid rgba(148,163,184,0.28);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.78rem; color: var(--text);
+    }
+
+    /* Sections */
+    section { padding: 64px 0; }
+    .sec-head { text-align: center; max-width: 680px; margin: 0 auto 42px; }
+    .sec-kicker {
+      font-size: 0.8rem; font-weight: 800; letter-spacing: 0.1em; text-transform: uppercase;
+      color: var(--primary); margin-bottom: 8px;
+    }
+    .sec-title { font-size: clamp(1.6rem, 3vw, 2.25rem); font-weight: 800; letter-spacing: -0.02em; margin-bottom: 10px; }
+    .sec-desc { color: var(--muted); font-size: 1rem; }
+
+    .grid-3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 20px; }
+    .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 20px; }
     .card {
       background: var(--card); border: 1px solid var(--border);
-      border-radius: 16px; padding: 24px;
+      border-radius: 18px; padding: 26px; transition: border-color .2s, transform .2s;
     }
-    .card-icon { font-size: 1.8rem; margin-bottom: 12px; }
-    .card h3 { font-size: 1.12rem; margin-bottom: 8px; }
-    .card p { font-size: 0.94rem; color: var(--muted); }
-    .steps {
-      display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 18px;
-    }
-    .step-num {
-      width: 32px; height: 32px; border-radius: 10px;
-      background: var(--accent-bg); color: var(--primary);
+    .card:hover { border-color: rgba(56, 189, 248, 0.35); transform: translateY(-2px); }
+    .card-icon {
+      width: 44px; height: 44px; border-radius: 12px;
+      background: rgba(56, 189, 248, 0.12); border: 1px solid rgba(56, 189, 248, 0.22);
       display: inline-flex; align-items: center; justify-content: center;
-      font-weight: 800; margin-bottom: 12px;
+      font-size: 1.35rem; margin-bottom: 16px;
     }
+    .card h3 { font-size: 1.12rem; margin-bottom: 8px; font-weight: 750; }
+    .card p { font-size: 0.94rem; color: var(--muted); }
+
+    /* Downloads */
+    .dl-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 16px; }
+    .dl-card {
+      background: var(--card); border: 1px solid var(--border); border-radius: 18px;
+      padding: 22px; display: flex; flex-direction: column; justify-content: space-between; gap: 14px;
+      text-decoration: none; transition: all .18s;
+    }
+    .dl-card:hover { border-color: var(--primary); transform: translateY(-3px); background: rgba(56, 189, 248, 0.06); }
+    .dl-os { font-size: 1.08rem; font-weight: 800; display: flex; align-items: center; gap: 8px; }
+    .dl-file { font-size: 0.82rem; color: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; word-break: break-all; }
+    .dl-cta { font-size: 0.86rem; font-weight: 700; color: var(--primary); }
+
+    /* Server Deploy Box */
+    .deploy-box {
+      background: linear-gradient(135deg, rgba(17, 25, 43, 0.95), rgba(15, 23, 42, 0.9));
+      border: 1px solid var(--border-strong); border-radius: 22px; padding: 32px;
+      display: grid; grid-template-columns: 1.2fr 1fr; gap: 28px; align-items: center;
+    }
+    .code-block {
+      background: #040812; border: 1px solid var(--border); border-radius: 14px;
+      padding: 16px 18px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.82rem; color: #bae6fd; overflow-x: auto; position: relative;
+    }
+    .copy-btn {
+      position: absolute; top: 10px; right: 10px;
+      border: 1px solid var(--border); background: rgba(15, 23, 42, 0.9); color: var(--text);
+      padding: 4px 10px; border-radius: 8px; font-size: 0.74rem; cursor: pointer;
+    }
+    .copy-btn:hover { border-color: var(--primary); color: var(--primary); }
+
+    /* Safety banner */
+    .safety-banner {
+      margin-top: 28px; padding: 20px 24px; border-radius: 16px;
+      background: rgba(251, 191, 36, 0.08); border: 1px solid rgba(251, 191, 36, 0.28);
+      display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 14px;
+      font-size: 0.93rem;
+    }
+
     footer {
-      border-top: 1px solid var(--border); padding: 32px 0; margin-top: 32px;
-      text-align: center; color: var(--muted); font-size: 0.9rem;
+      border-top: 1px solid var(--border); padding: 36px 0 48px; margin-top: 24px;
+      color: var(--muted); font-size: 0.88rem;
     }
-    footer a { color: var(--primary); text-decoration: none; }
+    .footer-inner { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 16px; }
+    .footer-links { display: flex; flex-wrap: wrap; gap: 18px; }
+    .footer-links a { color: var(--muted); text-decoration: none; }
+    .footer-links a:hover { color: var(--primary); }
+
     [data-lang="en"] { display: none; }
     body.lang-en [data-lang="zh"] { display: none; }
     body.lang-en [data-lang="en"] { display: initial; }
-    body.lang-en div[data-lang="en"], body.lang-en p[data-lang="en"], body.lang-en h1[data-lang="en"], body.lang-en h2[data-lang="en"], body.lang-en h3[data-lang="en"] { display: block; }
+    body.lang-en div[data-lang="en"], body.lang-en p[data-lang="en"], body.lang-en h1[data-lang="en"], body.lang-en h2[data-lang="en"], body.lang-en h3[data-lang="en"], body.lang-en li[data-lang="en"] { display: block; }
+
+    @media (max-width: 820px) {
+      .nav-links { display: none; }
+      .stage-devices { grid-template-columns: repeat(2, 1fr); }
+      .deploy-box { grid-template-columns: 1fr; }
+    }
+    @media (max-width: 480px) {
+      .stage-devices { grid-template-columns: 1fr; }
+    }
   </style>
 </head>
 <body>
   <header>
     <div class="container nav">
-      <a class="brand" href="#">🐟 TunaKVM</a>
+      <a class="brand" href="#">
+        <span class="brand-badge">🐟</span>
+        <span>TunaKVM</span>
+      </a>
+      <nav class="nav-links">
+        <a href="#features"><span data-lang="zh">核心能力</span><span data-lang="en">Features</span></a>
+        <a href="#downloads"><span data-lang="zh">下载 v0.0.3</span><span data-lang="en">Download</span></a>
+        <a href="#server"><span data-lang="zh">中央组网</span><span data-lang="en">Group Server</span></a>
+        <a href="https://github.com/RiSASic" target="_blank" rel="noopener">RiSASic</a>
+      </nav>
       <div class="nav-actions">
-        <button class="lang-btn" id="langToggle" type="button">English / 中文</button>
-        <a class="ghost-btn" href="https://github.com/user/TunaKVM" target="_blank" rel="noopener">GitHub</a>
+        <button class="pill-btn" id="langToggle" type="button">EN / 中文</button>
+        <a class="pill-btn" href="https://github.com/RiSASic/TunaKVM" target="_blank" rel="noopener">GitHub</a>
       </div>
     </div>
   </header>
 
   <main class="container">
     <section class="hero">
-      <div class="pill">✨ v0.0.1 · MIT Open Source · Pure LAN mTLS</div>
+      <div class="version-tag">
+        <span class="dot-live"></span>
+        <span data-lang="zh">v0.0.3 正式版 · 四端同屏 · 中央组网 + 局域网直连</span>
+        <span data-lang="en">v0.0.3 Official · Windows / macOS / Linux / Android · MIT</span>
+      </div>
 
-      <h1 data-lang="zh">一套键鼠控多台电脑<br />闲置电脑与平板秒变无线副屏</h1>
-      <h1 data-lang="en">One Keyboard &amp; Mouse for Every Desk PC<br />Turn Any Laptop or Tablet into a Wireless Screen</h1>
+      <h1 data-lang="zh">一套键鼠控多台电脑<br />平板与闲置机器秒变无线副屏</h1>
+      <h1 data-lang="en">One Keyboard &amp; Mouse for Every Device<br />Turn Any Laptop or Tablet into a Wireless Screen</h1>
 
       <p class="subtitle" data-lang="zh">
-        TunaKVM 是一款免费开源的局域网跨设备协同神器。鼠标滑过边缘无缝切电脑、无线扩展副屏、跨机复制粘贴超大文件、共享声音和 U 盘——全程局域网加密直连，不经任何云端服务器。
+        不用拔插线、不用注册云账号。把桌面上的 Windows、Mac、Linux 和安卓平板连进同一个设备组，鼠标滑过边缘直接切屏，顺手传文字、图片和文件，还能一键部署自己的中央组网服务器。
       </p>
       <p class="subtitle" data-lang="en">
-        TunaKVM is a free, open-source local-network KVM &amp; wireless display tool. Glide your mouse across PCs, add wireless extended screens, copy-paste huge files, share audio and USB drives—all over encrypted LAN with zero cloud servers.
+        No cable swapping, no cloud accounts. Put your Windows PCs, Apple Silicon Mac, Linux box, and Android tablet into one private group—glide your mouse across screens, share clipboard &amp; audio, and self-host your group server in minutes.
       </p>
 
       <div class="cta-row">
-        <a class="btn-primary" href="https://github.com/user/TunaKVM/releases/tag/v0.0.1" target="_blank" rel="noopener">
-          <span data-lang="zh">⬇️ 下载 v0.0.1 安装包 (Windows / Android)</span>
-          <span data-lang="en">⬇️ Download v0.0.1 (Windows / Android)</span>
+        <a class="btn-primary" href="#downloads">
+          <span data-lang="zh">⬇️ 下载 TunaKVM v0.0.3</span>
+          <span data-lang="en">⬇️ Download v0.0.3</span>
         </a>
-        <a class="btn-secondary" href="https://github.com/user/TunaKVM" target="_blank" rel="noopener">
-          <span data-lang="zh">📖 查看源码与文档</span>
-          <span data-lang="en">📖 View Source on GitHub</span>
+        <a class="btn-secondary" href="https://github.com/RiSASic/TunaKVM" target="_blank" rel="noopener">
+          <span data-lang="zh">📖 查看中文说明与源码</span>
+          <span data-lang="en">📖 Docs &amp; Source on GitHub</span>
         </a>
+      </div>
+
+      <!-- Interactive multi-device preview -->
+      <div class="desk-stage">
+        <div class="stage-bar">
+          <div class="stage-title">
+            <span>🖥️</span>
+            <span data-lang="zh">点击下方任意设备，体验跨机焦点切换</span>
+            <span data-lang="en">Click any device below to preview instant focus switching</span>
+          </div>
+          <span data-lang="zh">链路：中央组网发现 · QUIC mTLS 加密直连</span>
+          <span data-lang="en">Link: Group Discovery · Encrypted QUIC mTLS</span>
+        </div>
+        <div class="stage-devices" id="deskDevices">
+          <button class="dev-node active" type="button" data-dev="win1">
+            <div class="dev-head"><span class="dev-icon">💻</span><span class="dev-pill">ACTIVE</span></div>
+            <div class="dev-name">Windows 主机 A</div>
+            <div class="dev-meta">100% DPI · 主控键鼠</div>
+          </button>
+          <button class="dev-node" type="button" data-dev="win2">
+            <div class="dev-head"><span class="dev-icon">🖥️</span><span class="dev-pill">ONLINE</span></div>
+            <div class="dev-name">Windows 副机 B</div>
+            <div class="dev-meta">150% DPI · 无线扩展/远控</div>
+          </button>
+          <button class="dev-node" type="button" data-dev="mac">
+            <div class="dev-head"><span class="dev-icon">🍎</span><span class="dev-pill">ONLINE</span></div>
+            <div class="dev-name">Apple Silicon Mac</div>
+            <div class="dev-meta">原生窗口 · Cmd 键位适配</div>
+          </button>
+          <button class="dev-node" type="button" data-dev="pad">
+            <div class="dev-head"><span class="dev-icon">📱</span><span class="dev-pill">ONLINE</span></div>
+            <div class="dev-name">Android 平板</div>
+            <div class="dev-meta">触控板 · 多指手势 · 数位笔</div>
+          </button>
+        </div>
+        <div class="stage-status">
+          <span id="stageHint">当前焦点：Windows 主机 A — 鼠标可随时滑过边缘进入其他设备</span>
+          <span>
+            <span data-lang="zh">紧急收回键鼠：</span><span data-lang="en">Emergency Release: </span>
+            <span class="kbd">Ctrl</span> + <span class="kbd">Alt</span> + <span class="kbd">F12</span>
+          </span>
+        </div>
       </div>
     </section>
 
-    <section>
-      <h2 class="section-title" data-lang="zh">为什么用 TunaKVM？</h2>
-      <h2 class="section-title" data-lang="en">Why TunaKVM?</h2>
-      <p class="section-desc" data-lang="zh">把桌面多设备的繁琐操作全部变成直觉</p>
-      <p class="section-desc" data-lang="en">Everything you need for a clean, cable-free multi-device desk</p>
+    <section id="features">
+      <div class="sec-head">
+        <div class="sec-kicker">WHY TUNAKVM</div>
+        <h2 class="sec-title" data-lang="zh">把多设备办公的繁琐，变成肌肉记忆</h2>
+        <h2 class="sec-title" data-lang="en">Multi-Device Desk, Zero Friction</h2>
+        <p class="sec-desc" data-lang="zh">v0.0.3 对底层输入状态机、多 DPI 坐标映射与中央组网进行了彻底重构</p>
+        <p class="sec-desc" data-lang="en">Rebuilt input state machine, multi-DPI coordinate mapping, and central group networking in v0.0.3</p>
+      </div>
 
-      <div class="grid">
+      <div class="grid-3">
         <div class="card">
           <div class="card-icon">🖱️</div>
-          <h3 data-lang="zh">鼠标滑过边缘无缝切电脑</h3>
-          <h3 data-lang="en">Seamless Edge Switching</h3>
-          <p data-lang="zh">支持把副机摆在本机左/右/上/下任意方向，也支持仅用 Ctrl+Alt+F11 切换。随时按 Ctrl+Alt+F12 紧急收回控制权，永不卡键。</p>
-          <p data-lang="en">Place peers on any side (left, right, top, bottom) or switch via Ctrl+Alt+F11. Press Ctrl+Alt+F12 anytime for instant emergency release.</p>
+          <h3 data-lang="zh">边缘滑屏 + 防卡键状态机</h3>
+          <h3 data-lang="en">Edge Switching &amp; Stuck-Key Guard</h3>
+          <p data-lang="zh">鼠标移到屏幕边缘自动滑入另一台电脑；不同分辨率和 150% 高分屏都能精准落点。断连或按下 Ctrl+Alt+F12 瞬间释放全部按键与鼠标。</p>
+          <p data-lang="en">Glide across screen edges seamlessly across mixed DPI displays. Disconnecting or pressing Ctrl+Alt+F12 immediately releases all keys and cursor lock.</p>
         </div>
-
         <div class="card">
-          <div class="card-icon">🖥️</div>
-          <h3 data-lang="zh">无线扩展屏 &amp; 全屏接管</h3>
-          <h3 data-lang="en">Wireless Display &amp; Takeover</h3>
-          <p data-lang="zh">可视化显示器逐块分配矩阵，支持硬件加速 HEVC/H.264 推流；把闲置电脑或安卓平板变成副屏，或一键全屏接管另一台主机。</p>
-          <p data-lang="en">Create virtual displays and assign them per-screen to any PC or Android tablet with hardware HEVC/H.264, or take over a host fullscreen in one click.</p>
+          <div class="card-icon">🌐</div>
+          <h3 data-lang="zh">中央组网 + 局域网直连</h3>
+          <h3 data-lang="en">Central Group + Direct LAN</h3>
+          <p data-lang="zh">填好自建服务器地址和组密钥，所有设备自动上线互认。平时数据走局域网高速直连，跨网段时自动通过中继兜底，断网重连不用重新配对。</p>
+          <p data-lang="en">Join once with your server address and group secret. Devices discover each other automatically, stream over fast LAN when possible, and fall back to relay when needed.</p>
         </div>
-
+        <div class="card">
+          <div class="card-icon">📺</div>
+          <h3 data-lang="zh">无线扩展屏 &amp; 远程画面</h3>
+          <h3 data-lang="en">Wireless Display &amp; Remote View</h3>
+          <p data-lang="zh">把闲置笔记本或安卓平板变成第二块屏幕，或直接全屏接管另一台主机，支持硬件编码低延迟传输。</p>
+          <p data-lang="en">Use a spare laptop or Android tablet as an extra display, or take over another PC in fullscreen with low-latency hardware encoding.</p>
+        </div>
         <div class="card">
           <div class="card-icon">📋</div>
-          <h3 data-lang="zh">跨机复制粘贴文字、图片与大文件</h3>
-          <h3 data-lang="en">Cross-PC Clipboard &amp; Huge Files</h3>
-          <p data-lang="zh">A 电脑 Ctrl+C，B 电脑直接 Ctrl+V。大文件采用按需流式拉取，复制零等待、粘贴高速直传，不占多余内存。</p>
-          <p data-lang="en">Copy on one PC, paste on another. Text, screenshots, and multi-GB files streamed lazily on demand without eating your RAM.</p>
+          <h3 data-lang="zh">跨机剪贴板 &amp; 文件互传</h3>
+          <h3 data-lang="en">Clipboard &amp; File Transfer</h3>
+          <p data-lang="zh">在这台电脑复制文字或截图，切到另一台直接粘贴；传输大文件走局域网流式拉取，不用借助聊天软件倒腾。</p>
+          <p data-lang="en">Copy text or screenshots on one computer and paste on another. Large files stream directly over your network without third-party clouds.</p>
         </div>
-
-        <div class="card">
-          <div class="card-icon">🔊</div>
-          <h3 data-lang="zh">一副耳机听两台电脑的声音</h3>
-          <h3 data-lang="en">Simple Cross-PC Audio</h3>
-          <p data-lang="zh">极简「发送本机声音 / 接收对方声音」双开关，支持发送时自动静音本机扬声器，每台电脑独立调节音量。</p>
-          <p data-lang="en">Two clean toggles—Send &amp; Receive—with optional local auto-mute and per-peer volume sliders so one headset covers your whole desk.</p>
-        </div>
-
-        <div class="card">
-          <div class="card-icon">🔌</div>
-          <h3 data-lang="zh">U 盘与外设“隔空借用”</h3>
-          <h3 data-lang="en">Share USB Devices Over LAN</h3>
-          <p data-lang="zh">插在一台电脑上的 U 盘、移动硬盘、手柄或开发板，可一键安全弹出并交接给另一台电脑直接使用，自动保护系统键鼠与网卡。</p>
-          <p data-lang="en">Safely hand off flash drives, external disks, controllers, or serial boards between Windows PCs while automatically protecting system devices.</p>
-        </div>
-
         <div class="card">
           <div class="card-icon">📱</div>
-          <h3 data-lang="zh">安卓平板 &amp; 手机双形态原生 App</h3>
-          <h3 data-lang="en">Native Android Tablet &amp; Phone App</h3>
-          <p data-lang="zh">平板支持直接触控、双指触控板与压感手写笔；手机支持大面积多指远程触控板、组合键工具栏与中/日文软键盘直传。</p>
-          <p data-lang="en">Tablets get wireless display + touch/trackpad/stylus; phones get a full multi-touch trackpad, shortcut toolbar, and direct Unicode text input.</p>
+          <h3 data-lang="zh">安卓平板原生触控板</h3>
+          <h3 data-lang="en">Native Android Trackpad</h3>
+          <p data-lang="zh">单指移动、双指滚动与右键、三指四指手势，贴近笔记本触控板手感；支持压感手写笔与屏幕批注。</p>
+          <p data-lang="en">Smooth single-finger cursor, two-finger scroll &amp; right-click, multi-finger gestures, plus stylus pressure and screen annotation.</p>
+        </div>
+        <div class="card">
+          <div class="card-icon">🔐</div>
+          <h3 data-lang="zh">端到端加密，数据留在本机</h3>
+          <h3 data-lang="en">Private mTLS Encryption</h3>
+          <p data-lang="zh">每台设备首次启动自动生成独立身份密钥，通信全程 mTLS 加密。代码完全开源，不依赖任何官方云服务。</p>
+          <p data-lang="en">Every device generates its own cryptographic identity on first launch with mTLS transport. 100% open source and self-hostable.</p>
+        </div>
+      </div>
+
+      <div class="safety-banner">
+        <div>
+          <strong data-lang="zh">🛡️ 安全逃生热键始终生效：</strong>
+          <strong data-lang="en">🛡️ Always-On Escape Hatch: </strong>
+          <span data-lang="zh">无论发生什么情况，按下 <span class="kbd">Ctrl</span> + <span class="kbd">Alt</span> + <span class="kbd">F12</span> 都会立即强制退出远程控制并归还本机键鼠。</span>
+          <span data-lang="en">Press <span class="kbd">Ctrl</span> + <span class="kbd">Alt</span> + <span class="kbd">F12</span> anytime to immediately release remote control and recover local input.</span>
         </div>
       </div>
     </section>
 
-    <section>
-      <h2 class="section-title" data-lang="zh">3 步快速开始</h2>
-      <h2 class="section-title" data-lang="en">Up and Running in 3 Steps</h2>
-      <p class="section-desc" data-lang="zh">不用改配置文件，不用折腾复杂网络</p>
-      <p class="section-desc" data-lang="en">No config files to edit, no accounts to register</p>
+    <section id="downloads">
+      <div class="sec-head">
+        <div class="sec-kicker">DOWNLOAD v0.0.3</div>
+        <h2 class="sec-title" data-lang="zh">全平台安装包直达</h2>
+        <h2 class="sec-title" data-lang="en">Download for Your Platform</h2>
+        <p class="sec-desc" data-lang="zh">所有构建产物均附带 SHA256SUMS.txt 校验文件</p>
+        <p class="sec-desc" data-lang="en">All release packages ship with SHA256SUMS.txt checksums</p>
+      </div>
 
-      <div class="steps">
-        <div class="card">
-          <div class="step-num">1</div>
-          <h3 data-lang="zh">安装应用</h3>
-          <h3 data-lang="en">Install</h3>
-          <p data-lang="zh">在电脑上安装 Windows 安装包，或在平板/手机上安装通用 APK，首次打开自动生成独立安全证书。</p>
-          <p data-lang="en">Install the Windows setup wizard or Android APK. Each device generates its own private identity automatically on first launch.</p>
+      <div class="dl-grid">
+        <a class="dl-card" href="https://github.com/RiSASic/TunaKVM/releases/download/v0.0.3/TunaKVM-Windows-x64-v0.0.3.zip">
+          <div>
+            <div class="dl-os">🪟 Windows (x64)</div>
+            <div class="dl-file">TunaKVM-Windows-x64-v0.0.3.zip</div>
+          </div>
+          <div class="dl-cta" data-lang="zh">下载便携包 →</div>
+          <div class="dl-cta" data-lang="en">Download ZIP →</div>
+        </a>
+        <a class="dl-card" href="https://github.com/RiSASic/TunaKVM/releases/download/v0.0.3/TunaKVM-macOS-AppleSilicon-v0.0.3.dmg">
+          <div>
+            <div class="dl-os">🍎 macOS (Apple Silicon)</div>
+            <div class="dl-file">TunaKVM-macOS-AppleSilicon-v0.0.3.dmg</div>
+          </div>
+          <div class="dl-cta" data-lang="zh">下载 DMG →</div>
+          <div class="dl-cta" data-lang="en">Download DMG →</div>
+        </a>
+        <a class="dl-card" href="https://github.com/RiSASic/TunaKVM/releases/download/v0.0.3/TunaKVM-Linux-x86_64-v0.0.3.tar.gz">
+          <div>
+            <div class="dl-os">🐧 Linux (x86_64)</div>
+            <div class="dl-file">TunaKVM-Linux-x86_64-v0.0.3.tar.gz</div>
+          </div>
+          <div class="dl-cta" data-lang="zh">下载压缩包 →</div>
+          <div class="dl-cta" data-lang="en">Download tar.gz →</div>
+        </a>
+        <a class="dl-card" href="https://github.com/RiSASic/TunaKVM/releases/download/v0.0.3/TunaKVM-Android-v0.0.3.apk">
+          <div>
+            <div class="dl-os">🤖 Android</div>
+            <div class="dl-file">TunaKVM-Android-v0.0.3.apk</div>
+          </div>
+          <div class="dl-cta" data-lang="zh">下载 APK →</div>
+          <div class="dl-cta" data-lang="en">Download APK →</div>
+        </a>
+        <a class="dl-card" href="https://github.com/RiSASic/TunaKVM/releases/download/v0.0.3/TunaKVM-Server-Deploy-v0.0.3.tar.gz">
+          <div>
+            <div class="dl-os">☁️ 中央组网服务器</div>
+            <div class="dl-file">TunaKVM-Server-Deploy-v0.0.3.tar.gz</div>
+          </div>
+          <div class="dl-cta" data-lang="zh">下载一键部署包 →</div>
+          <div class="dl-cta" data-lang="en">Download Server Bundle →</div>
+        </a>
+      </div>
+    </section>
+
+    <section id="server">
+      <div class="deploy-box">
+        <div>
+          <div class="sec-kicker">SELF-HOSTED SERVER</div>
+          <h2 class="sec-title" style="text-align:left;" data-lang="zh">3 分钟搭好自己的中央组网服务器</h2>
+          <h2 class="sec-title" style="text-align:left;" data-lang="en">Self-Host Your Group Server in 3 Minutes</h2>
+          <p class="sec-desc" style="margin:12px 0 22px;" data-lang="zh">
+            任何一台能跑 Linux 的旧电脑、NAS 或云服务器都能部署。不会敲命令也没关系，我们专门准备了一版「AI 代部署提示词」，直接发给任意 AI 助手就能帮你自动装好并配置开机自启。
+          </p>
+          <p class="sec-desc" style="margin:12px 0 22px;" data-lang="en">
+            Runs on any Linux machine, home NAS, or VPS. We provide both a one-line installer script and a copy-paste AI deployment prompt.
+          </p>
+          <div style="display:flex;flex-wrap:wrap;gap:12px;">
+            <a class="btn-secondary" href="https://github.com/RiSASic/TunaKVM/blob/main/docs/SERVER_DEPLOY_GUIDE.md" target="_blank" rel="noopener">
+              <span data-lang="zh">📘 服务器部署教程</span>
+              <span data-lang="en">📘 Deployment Guide</span>
+            </a>
+            <a class="btn-secondary" href="https://github.com/RiSASic/TunaKVM/blob/main/docs/AI_SERVER_DEPLOY_PROMPT.md" target="_blank" rel="noopener">
+              <span data-lang="zh">🤖 AI 一键代部署提示词</span>
+              <span data-lang="en">🤖 AI Deploy Prompt</span>
+            </a>
+          </div>
         </div>
-        <div class="card">
-          <div class="step-num">2</div>
-          <h3 data-lang="zh">扫描局域网 + 输入暗号</h3>
-          <h3 data-lang="en">Scan LAN &amp; Enter Passphrase</h3>
-          <p data-lang="zh">点击扫描发现对方设备（或填 IP），两边输入同一串你随便编的自定义密钥，点「立即连接并保存」。</p>
-          <p data-lang="en">Pick the peer via LAN scan (or enter its IP), type the same custom passphrase on both devices, and hit Connect &amp; Save.</p>
-        </div>
-        <div class="card">
-          <div class="step-num">3</div>
-          <h3 data-lang="zh">永久记住，开机自动连</h3>
-          <h3 data-lang="en">Auto-Reconnect Forever</h3>
-          <p data-lang="zh">配对后永久存入常用电脑，断网或休眠唤醒 2 秒内自动重连，关闭窗口仅留零内存托盘图标。</p>
-          <p data-lang="en">Paired peers reconnect automatically on boot and recover within 2 seconds after sleep or network blips.</p>
+        <div class="code-block">
+          <button class="copy-btn" type="button" id="copyDeploy">复制</button>
+          <pre id="deployCmd">tar -xzf TunaKVM-Server-Deploy-v0.0.3.tar.gz
+cd TunaKVM-Server-Deploy-v0.0.3
+sudo bash deploy_tunakvm_server.sh \
+  --group-secret "你的设备组密钥"</pre>
         </div>
       </div>
     </section>
   </main>
 
   <footer>
-    <div class="container">
-      <p>
-        TunaKVM v0.0.1 · Released under the <a href="https://github.com/user/TunaKVM/blob/main/LICENSE">MIT License</a> ·
-        <a href="https://github.com/user/TunaKVM">GitHub Repository</a>
-      </p>
+    <div class="container footer-inner">
+      <div>TunaKVM v0.0.3 · MIT License · Made by <a href="https://github.com/RiSASic" target="_blank" rel="noopener">RiSASic</a></div>
+      <div class="footer-links">
+        <a href="https://github.com/RiSASic/TunaKVM" target="_blank" rel="noopener">GitHub</a>
+        <a href="https://github.com/RiSASic/TunaKVM/releases/tag/v0.0.3" target="_blank" rel="noopener">Releases</a>
+        <a href="https://risasic.github.io/eva-time/">EVA-Time</a>
+        <a href="https://risasic.github.io/dsh-webdemo-chatds/">WebChat</a>
+        <a href="https://risasic.github.io/dsh-plugin-magi/">MAGI</a>
+      </div>
     </div>
   </footer>
 
   <script>
-    const btn = document.getElementById('langToggle');
+    const langBtn = document.getElementById('langToggle');
     if (navigator.language && !navigator.language.toLowerCase().startsWith('zh')) {
       document.body.classList.add('lang-en');
     }
-    btn.addEventListener('click', () => {
-      document.body.classList.toggle('lang-en');
+    langBtn.addEventListener('click', () => document.body.classList.toggle('lang-en'));
+
+    const hints = {
+      win1: { zh: '当前焦点：Windows 主机 A — 鼠标可随时滑过边缘进入其他设备', en: 'Focus: Windows Host A — glide cursor past edge to switch' },
+      win2: { zh: '当前焦点：Windows 副机 B — 150% DPI 坐标已自动校准，支持无线扩展屏', en: 'Focus: Windows Peer B — 150% DPI calibrated, wireless display ready' },
+      mac:  { zh: '当前焦点：Apple Silicon Mac — 原生窗口焦点与快捷键映射已接管', en: 'Focus: Apple Silicon Mac — native window focus & shortcuts active' },
+      pad:  { zh: '当前焦点：Android 平板 — 触控板手势、压感笔与副屏流实时同步', en: 'Focus: Android Tablet — trackpad gestures, stylus & display stream active' }
+    };
+    const nodes = document.querySelectorAll('.dev-node');
+    const hintEl = document.getElementById('stageHint');
+    let currentDev = 'win1';
+    function renderHint() {
+      const en = document.body.classList.contains('lang-en');
+      hintEl.textContent = hints[currentDev][en ? 'en' : 'zh'];
+    }
+    nodes.forEach(node => {
+      node.addEventListener('click', () => {
+        nodes.forEach(n => { n.classList.remove('active'); n.querySelector('.dev-pill').textContent = 'ONLINE'; });
+        node.classList.add('active');
+        node.querySelector('.dev-pill').textContent = 'ACTIVE';
+        currentDev = node.dataset.dev;
+        renderHint();
+      });
+    });
+    langBtn.addEventListener('click', renderHint);
+
+    document.getElementById('copyDeploy').addEventListener('click', (e) => {
+      navigator.clipboard.writeText(document.getElementById('deployCmd').textContent).then(() => {
+        e.target.textContent = document.body.classList.contains('lang-en') ? 'Copied!' : '已复制';
+        setTimeout(() => { e.target.textContent = document.body.classList.contains('lang-en') ? 'Copy' : '复制'; }, 1600);
+      });
     });
   </script>
 </body>
