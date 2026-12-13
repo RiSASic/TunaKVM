@@ -2431,7 +2431,7 @@ mod reconnect_stability_tests {
                 listen = "127.0.0.1:0"
                 identity_dir = "."
                 [[trusted_peers]]
-                address = "10.50.10.101:24872"
+                address = "192.168.1.101:24872"
                 certificate = '{}'
                 fingerprint = "{pin}"
             "#, cert.display()))?;

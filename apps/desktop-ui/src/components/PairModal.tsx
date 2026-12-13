@@ -36,7 +36,7 @@ export const PairModal: React.FC = () => {
   const [mode, setMode] = useState<'group' | 'p2p'>('group');
 
   // Group Network 表单
-  const [serverAddr, setServerAddr] = useState('10.50.10.103:24880');
+  const [serverAddr, setServerAddr] = useState('192.168.1.100:24880');
   const [groupKey, setGroupKey] = useState('');
   const [deviceName, setDeviceName] = useState(localHost?.computer_name || '');
 
@@ -193,7 +193,7 @@ export const PairModal: React.FC = () => {
                   <input
                     value={serverAddr}
                     onChange={(e) => setServerAddr(e.target.value)}
-                    placeholder="例如 10.50.10.103:24880"
+                    placeholder="例如 192.168.1.100:24880"
                     className="w-full rounded-lg border border-[#E5E7EB] bg-[#F9FAFB] px-3 py-2 text-xs font-mono outline-none focus:border-[#2563EB] dark:border-[#343844] dark:bg-[#16181D]"
                   />
                 </div>
@@ -257,7 +257,7 @@ export const PairModal: React.FC = () => {
                   <input
                     value={targetIp}
                     onChange={(e) => setTargetIp(e.target.value)}
-                    placeholder="例如 10.50.10.102"
+                    placeholder="例如 192.168.1.102"
                     className="w-full rounded-lg border border-[#E5E7EB] bg-[#F9FAFB] px-3 py-2 text-xs font-mono outline-none focus:border-[#2563EB] dark:border-[#343844] dark:bg-[#16181D]"
                   />
                 </div>

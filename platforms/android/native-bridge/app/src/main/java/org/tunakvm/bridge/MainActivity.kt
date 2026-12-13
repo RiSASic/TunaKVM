@@ -601,7 +601,7 @@ class MainActivity : Activity() {
             }
             val col = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.VERTICAL }
             col.addView(TextView(this@MainActivity).apply {
-                text = "麦克风共享（荣耀平板 → $targetName）"
+                text = "麦克风共享（Android 平板 → $targetName）"
                 textSize = 14f
                 typeface = Typeface.DEFAULT_BOLD
                 setTextColor(textPrimary)
@@ -646,7 +646,7 @@ class MainActivity : Activity() {
             }
             val col = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.VERTICAL }
             col.addView(TextView(this@MainActivity).apply {
-                text = "扬声器接收（$targetName → 荣耀平板扬声器）"
+                text = "扬声器接收（$targetName → Android 平板扬声器）"
                 textSize = 14f
                 typeface = Typeface.DEFAULT_BOLD
                 setTextColor(textPrimary)
@@ -689,7 +689,7 @@ class MainActivity : Activity() {
             }
             val col = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.VERTICAL }
             col.addView(TextView(this@MainActivity).apply {
-                text = "摄像头共享（荣耀平板摄像头 → $targetName）"
+                text = "摄像头共享（Android 平板摄像头 → $targetName）"
                 textSize = 14f
                 typeface = Typeface.DEFAULT_BOLD
                 setTextColor(textPrimary)
@@ -845,7 +845,7 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(20), dp(12), dp(20), dp(8))
         }
-        val ipInput = EditText(this).apply { hint = "对方局域网 IP（例如 10.50.10.101）" }
+        val ipInput = EditText(this).apply { hint = "对方局域网 IP（例如 192.168.1.101）" }
         val keyInput = EditText(this).apply { hint = "双方一致的连接密钥" }
         val aliasInput = EditText(this).apply { hint = "备注名称（可选，如 PC1）" }
         box.addView(ipInput)

@@ -436,7 +436,7 @@ mod tests {
         let (cert, _) = tunakvm_protocol::transport::generate_identity()?;
         let id = fingerprint(&cert);
         let mut member = json!({"device_id":"central-id","device_name":"Studio","online":true,"status":"pending","cert_der_b64":encode(&cert),
-            "lan_addrs":["10.50.20.179:24872","127.0.0.1:24872","bad"]});
+            "lan_addrs":["192.168.1.103:24872","127.0.0.1:24872","bad"]});
         assert!(routes(&[member.clone()], "local").is_empty());
         member["status"] = json!("approved");
         assert!(routes(&[member.clone()], &id).is_empty());
@@ -446,7 +446,7 @@ mod tests {
         assert!(map[&id].online);
         assert_eq!(
             map[&id].addresses,
-            vec!["10.50.20.179:24872".parse::<SocketAddr>()?]
+            vec!["192.168.1.103:24872".parse::<SocketAddr>()?]
         );
         member["cert_der_b64"] = json!("invalid");
         assert!(routes(&[member], "local").is_empty());

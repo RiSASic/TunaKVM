@@ -32,7 +32,7 @@
 
 ### 2. 六位配对码与旧去中心化签名组 — 【淘汰】
 - **现有设计**：`pairing.rs` 保留 6 位数字码；`group_store.rs` 维护本地 `group_roster.json`（默认组名 `Home Studio`）。
-- **已发现问题**：与中央服务器（`HomeStudio`）并存导致设备列表、权限模型、证书同步全部撕裂（实机中 Android 停留在旧组，PC1/PC2 混用静态 `trusted_peers` 与中央组）。
+- **已发现问题**：与中央服务器（`MyGroup`）并存导致设备列表、权限模型、证书同步全部撕裂（实机中 Android 停留在旧组，PC1/PC2 混用静态 `trusted_peers` 与中央组）。
 - **迁移方式**：默认全部走**中央服务器模式**；Temporary P2P 仅在内存中保存会话凭证，断开或退出进程自动销毁，不写入持久 `trusted_peers`。
 
 ### 3. 中央组网服务器与身份模型 — 【重构】

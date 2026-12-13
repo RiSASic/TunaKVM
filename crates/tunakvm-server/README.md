@@ -7,7 +7,7 @@ Creation and rotation print the new key once. The admin credential stays in
 
 ```sh
 tunakvm-server init --data-dir ./data --group-name home
-tunakvm-server serve --data-dir ./data --bind 10.50.10.103:24880 --relay-bind 10.50.10.103:24881 --health-bind 127.0.0.1:24882
+tunakvm-server serve --data-dir ./data --bind 192.168.1.100:24880 --relay-bind 192.168.1.100:24881 --health-bind 127.0.0.1:24882
 tunakvm-server status --data-dir ./data
 tunakvm-server group create --data-dir ./data --name work --require-approval
 tunakvm-server group list --data-dir ./data

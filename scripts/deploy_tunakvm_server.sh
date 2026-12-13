@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # TunaKVM 中央组网服务器 (tunakvm-server) 一键部署与升级脚本 (Linux x86_64)
 # 用法示例：
-#   bash scripts/deploy_tunakvm_server.sh --bind-ip 10.50.10.103 --group-name HomeStudio
+#   bash scripts/deploy_tunakvm_server.sh --bind-ip 192.168.1.100 --group-name MyGroup
 #   bash scripts/deploy_tunakvm_server.sh --bind-ip 0.0.0.0 --group-name MyTeam --require-approval --systemd system
 set -euo pipefail
 
@@ -11,7 +11,7 @@ BIND_IP=""
 CONTROL_PORT="24880"
 RELAY_PORT="24881"
 HEALTH_PORT="24882"
-GROUP_NAME="HomeStudio"
+GROUP_NAME="MyGroup"
 REQUIRE_APPROVAL="false"
 BIN_SOURCE=""
 INSTALL_DIR="${HOME}/.local/bin"
@@ -27,7 +27,7 @@ TunaKVM 中央组网服务器一键部署脚本 ($VERSION)
   --control-port <PORT>  控制平面 TLS 端口（默认 24880）
   --relay-port <PORT>    Relay 兜底转发端口（默认 24881）
   --health-port <PORT>   本机健康检查 HTTP 端口（默认 24882，仅绑定 127.0.0.1）
-  --group-name <NAME>    首次初始化创建的设备组名称（默认 HomeStudio）
+  --group-name <NAME>    首次初始化创建的设备组名称（默认 MyGroup）
   --require-approval     启用成员审批模式（新设备加入需管理员批准）
   --bin <PATH>           使用本地已有的 tunakvm-server 二进制路径（不填则自动从 GitHub Release 下载）
   --install-dir <DIR>    安装目录（user 模式默认 ~/.local/bin，system 模式默认 /usr/local/bin）

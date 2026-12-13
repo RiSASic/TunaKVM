@@ -3,4 +3,4 @@ ee894dd31c064baebbae68af78b72c172dfe71e3c687c69b1ee253ec45221c0f  TunaKVM-macOS-
 41ddc12adf7fb4abc5963bfd12a4688b778319595cd2dbfd6f568f122efd4e50  TunaKVM-Android-v0.0.3.apk
 106c29d604f52fe0fea0c684b92faba43b5d4efd001061cbeb056bcefba975e8  TunaKVM-Linux-x86_64-v0.0.3.tar.gz
 04a1ea2612abecefa82567c28ffb54f1189b18d49d298b65743181c0b511b8de  TunaKVM-Server-Linux-x86_64-v0.0.3
-fa8b1a13e687a668d5942396939362bce3f7f517ef0db71d6faacb1dfb761550  TunaKVM-Server-Deploy-v0.0.3.tar.gz
+069c16643bdfb4a73a05040bc88e609ea58d8515275570e415f00d097936b77e  TunaKVM-Server-Deploy-v0.0.3.tar.gz

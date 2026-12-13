@@ -39,7 +39,7 @@ export const GroupServerPanel: React.FC = () => {
   const [busy, setBusy] = useState(false);
   const [expanded, setExpanded] = useState(false);
 
-  const [serverAddr, setServerAddr] = useState('10.50.10.103:24880');
+  const [serverAddr, setServerAddr] = useState('192.168.1.100:24880');
   const [joinKey, setJoinKey] = useState('');
   const [deviceName, setDeviceName] = useState('');
 
@@ -208,7 +208,7 @@ export const GroupServerPanel: React.FC = () => {
             <input
               value={serverAddr}
               onChange={(e) => setServerAddr(e.target.value)}
-              placeholder="10.50.10.103:24880"
+              placeholder="192.168.1.100:24880"
               className="w-full rounded-lg border border-[#E5E7EB] bg-[#F9FAFB] px-3 py-2 font-mono text-xs text-[#111827] outline-none focus:border-[#2563EB] dark:border-[#343844] dark:bg-[#16181D] dark:text-[#F3F4F6]"
             />
           </div>

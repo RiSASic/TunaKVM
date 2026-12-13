@@ -147,7 +147,7 @@ mod tests {
         let inv = TempP2pInvite {
             version: 1,
             session_id: "sess-01".into(),
-            target_host: "10.50.10.101".into(),
+            target_host: "192.168.1.101".into(),
             target_port: 24872,
             target_device_id: "dev-a".into(),
             one_time_key: "a".repeat(64),

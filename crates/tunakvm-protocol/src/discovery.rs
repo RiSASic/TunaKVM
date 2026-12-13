@@ -544,7 +544,7 @@ mod tests {
     fn merges_multiple_addresses_for_same_node_id() {
         let node = "a".repeat(64);
         let hits = vec![
-            json!({"node_id": node, "address": "10.50.10.101", "port": 24872}),
+            json!({"node_id": node, "address": "192.168.1.101", "port": 24872}),
             json!({"node_id": node, "address": "192.168.1.10", "port": 24872}),
         ];
         let merged = merge_devices(hits);

@@ -1,6 +1,6 @@
 # TunaKVM 问题复现诊断报告与 v0.0.3 架构改进规划
 
-> 本文档为只读复现与系统化规划报告，**尚未修改任何业务代码**。所有根因均已通过 Apple Silicon Mac（`10.50.20.179`）、荣耀平板 9 Pro（`A4VBUN4426H00901`）与源码逐行取证确认。
+> 本文档为只读复现与系统化规划报告，**尚未修改任何业务代码**。所有根因均已通过 Apple Silicon Mac（`192.168.1.103`）、Android 平板（`<ANDROID_SERIAL>`）与源码逐行取证确认。
 
 ---
 
@@ -8,7 +8,7 @@
 
 ### 1. macOS 安装提示 `“TunaKVM.app”已损坏，无法打开。你应该将它移到废纸篓`
 
-#### 复现证据（实测于 Apple Silicon Mac `10.50.20.179`）
+#### 复现证据（实测于 Apple Silicon Mac `192.168.1.103`）
 执行 `codesign --verify --deep --strict --verbose=4 /Applications/TunaKVM.app` 与 `codesign -dvvv` 得到直接报错：
 ```text
 /Applications/TunaKVM.app: code has no resources but signature indicates they must be present
@@ -40,7 +40,7 @@ Sealed Resources=none
 
 ### 2. Android 推流后闪退
 
-#### 复现证据（抓取自荣耀平板 9 Pro `dumpsys dropbox --print data_app_crash`）
+#### 复现证据（抓取自Android 平板 `dumpsys dropbox --print data_app_crash`）
 ```text
 Package: org.tunakvm.bridge v202 (0.0.2)
 java.lang.IllegalStateException: input focus has been released; explicitly request it again
@@ -141,7 +141,7 @@ java.lang.IllegalStateException: input focus has been released; explicitly reque
    - `video.rs` 中 `display.stream.stop` / `display.destroy` 改为幂等操作，前端在节点断线时自动同步 `displayMatrix`。
 3. **消除 Android 黑屏，支持一键主动拉起扩展屏/镜像屏**：
    - 为 `DisplaySessionActivity` 增加待推流引导层 + 「一键开启扩展屏」「一键镜像主屏」主动协商按钮。
-   - 实机在荣耀平板 9 Pro ↔ Windows `10.50.10.101` 上实测推流稳定不闪退、画面正常显示、停止推流无报错。
+   - 实机在Android 平板 ↔ Windows `192.168.1.101` 上实测推流稳定不闪退、画面正常显示、停止推流无报错。
 
 ### 第二阶段（P1 完整重构 Android 四大工作模式）
 1. 重构 Android 主会话入口为清晰的四模式选择器：**扩展屏/镜像屏** · **远程触控板** · **无线数位屏** · **独立实体设备（电脑键鼠控平板）**。

@@ -4,11 +4,11 @@
 - **冻结基线**：`v0.0.3-dev-alpha3`（分支 `rescue/v0.0.3-alpha3-frozen`，Tag `v0.0.3-dev-alpha3-frozen`，Commit `1923da0`；原 `work/v0.0.3` 保留于 `6d4c7d5`）
 - **审计方式**：四端实机 GUI 亲自操作（RustDesk 远程桌面 + X11 交互 + ADB 实机操控）+ 全量只读源码根因追踪
 - **实测设备拓扑**：
-  - **X99 Linux（中央服务器）**：`10.50.10.103`（`tunakvm-server` SHA256 `52b98cbf...`，端口 `24880/24881/24882`）
-  - **Windows PC1**：`10.50.10.101`（`RIATCUKPC1`，双屏，125% DPI `AppliedDPI=120`，安装 `C:\Program Files\TunaKVM` alpha3）
-  - **Windows PC2**：`10.50.10.102`（`RITACUKPC2`，150% DPI `AppliedDPI=144`，安装 `C:\Program Files\TunaKVM` alpha3）
-  - **Apple Silicon Mac**：`10.50.20.179`（`macOS 26.6.2 arm64`，`/Applications/TunaKVM.app` `0.0.3-dev-alpha3`，`Signature=adhoc`，`CDHash=cd7cb9cb...`）
-  - **荣耀平板 9 Pro**：ADB `A4VBUN4426H00901`（`ROD-W09`，`2560x1600`，`org.tunakvm.bridge` `0.0.3-dev-alpha3` `versionCode=208`）
+  - **Linux 主机（中央服务器）**：`192.168.1.100`（`tunakvm-server` SHA256 `52b98cbf...`，端口 `24880/24881/24882`）
+  - **Windows PC1**：`192.168.1.101`（`Windows-PC1`，双屏，125% DPI `AppliedDPI=120`，安装 `C:\Program Files\TunaKVM` alpha3）
+  - **Windows PC2**：`192.168.1.102`（`Windows-PC2`，150% DPI `AppliedDPI=144`，安装 `C:\Program Files\TunaKVM` alpha3）
+  - **Apple Silicon Mac**：`192.168.1.103`（`macOS 26.6.2 arm64`，`/Applications/TunaKVM.app` `0.0.3-dev-alpha3`，`Signature=adhoc`，`CDHash=cd7cb9cb...`）
+  - **Android 平板**：ADB `<ANDROID_SERIAL>`（`Android-Tablet`，`2560x1600`，`org.tunakvm.bridge` `0.0.3-dev-alpha3` `versionCode=208`）
 
 ---
 
@@ -27,11 +27,11 @@
    - `tunakvm-cli status` 直接返回 **`Error: unexpected end of file`**。
    - 系统「隐私与安全性 -> 辅助功能」中出现 `TunaKVM.app` 与 `tunakvm-daemon` 两个分裂条目，而实际调用 `CGEventTap`/`SCShareableContent` 的第 3 个独立裸进程 `tunakvm-macos-bridge` 根本未通过 Bundle 身份承接授权，且 ad-hoc 签名导致每次升级 CDHash 改变、TCC 授权全部失效。
    - 顶栏菜单为英文默认 Tauri 菜单（`File Edit View Window Help`），界面直接套用 Windows 布局。
-3. **Android 端（荣耀平板 9 Pro）**：
+3. **Android 端（Android 平板）**：
    - 安装的是 `0.0.3-dev-alpha3`，但界面左上角、手机顶栏和关于页三处仍硬编码 **`v0.0.3-dev-alpha2`**。
-   - 未接入中央服务器，仍停留在旧本地签名组 `Home Studio · v5`，列表无在线/离线指示，PC2 无主机名只显示 `10.50.10.102`。
+   - 未接入中央服务器，仍停留在旧本地签名组 `Home Studio · v5`，列表无在线/离线指示，PC2 无主机名只显示 `192.168.1.102`。
    - 点击「镜像主屏」连 Mac 报 **`TLS 证书验证失败: error 51: invalid peer`** 且无限重连，同时**一进入画面就自动弹出软键盘占满下半屏**。
-   - 点击「macOS 逻辑无线触控板」连在线的 PC1 直接显示 **`连接失败 · RIATCUKPC1`**（因 Kotlin 传给 Rust FFI 的 JSON 字段名 `peer_cert`/`name` 与 `#[serde(deny_unknown_fields)]` 100% 冲突）。
+   - 点击「macOS 逻辑无线触控板」连在线的 PC1 直接显示 **`连接失败 · Windows-PC1`**（因 Kotlin 传给 Rust FFI 的 JSON 字段名 `peer_cert`/`name` 与 `#[serde(deny_unknown_fields)]` 100% 冲突）。
    - 屏幕批注同样因该 JSON 错误 100% 建连失败，且即使建连也会被 FFI 剪贴板 MIME 白名单拦截，宿主机端亦无任何渲染实现。
 
 ---

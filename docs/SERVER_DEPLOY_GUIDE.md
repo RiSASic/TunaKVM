@@ -12,21 +12,21 @@ TunaKVM `v0.0.3` 起采用 **「中央服务器控制平面 + 局域网/P2P 优�
 ### 方式 1：局域网主机（普通用户 `systemd --user` 托管，推荐）
 ```bash
 curl -fsSL https://raw.githubusercontent.com/RiSASic/TunaKVM/v0.0.3/scripts/deploy_tunakvm_server.sh -o deploy_tunakvm_server.sh
-bash deploy_tunakvm_server.sh --group-name HomeStudio --systemd user
+bash deploy_tunakvm_server.sh --group-name MyGroup --systemd user
 ```
 
 ### 方式 2：公网 VPS（root 系统级 `systemd` 托管）
 ```bash
 curl -fsSL https://raw.githubusercontent.com/RiSASic/TunaKVM/v0.0.3/scripts/deploy_tunakvm_server.sh -o deploy_tunakvm_server.sh
-sudo bash deploy_tunakvm_server.sh --bind-ip 0.0.0.0 --group-name HomeStudio --systemd system
+sudo bash deploy_tunakvm_server.sh --bind-ip 0.0.0.0 --group-name MyGroup --systemd system
 ```
 
 ### 方式 3：使用本地已下载二进制离线部署
 ```bash
 bash scripts/deploy_tunakvm_server.sh \
   --bin ./TunaKVM-Server-Linux-x86_64-v0.0.3 \
-  --bind-ip 10.50.10.103 \
-  --group-name HomeStudio
+  --bind-ip 192.168.1.100 \
+  --group-name MyGroup
 ```
 
 ---
