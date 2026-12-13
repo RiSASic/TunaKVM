@@ -81,6 +81,7 @@ async fn pinned_server_outage_preserves_quic() -> Result<()> {
     let id = conn.stable_id();
     tokio::spawn(a.clone().connection(conn, true));
     wait_until(|| a.is_peer_connected(&b.node_id)).await?;
+    assert_eq!(a.status()?["peers"][0]["device_name"], "b");
     drop(child);
     wait_until(|| a.server.status()["connected"] == false).await?;
     assert_eq!(a.peer_connection(&b.node_id)?.stable_id(), id);

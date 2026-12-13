@@ -123,6 +123,8 @@ fn encode(cert: &[u8]) -> String {
 }
 #[derive(Clone, PartialEq)]
 pub(crate) struct Route {
+    pub device_name: Option<String>,
+    pub online: bool,
     pub cert: Vec<u8>,
     pub permissions: Value,
     pub addresses: Vec<SocketAddr>,
@@ -166,6 +168,9 @@ fn routes(members: &[Value], local: &str) -> HashMap<String, Route> {
         routes.insert(
             id,
             Route {
+                device_name: m["device_name"].as_str().map(str::trim)
+                    .filter(|name| !name.is_empty()).map(str::to_owned),
+                online: m["online"].as_bool().unwrap_or(true),
                 cert: cert.to_vec(),
                 permissions: m["permissions"].clone(),
                 addresses,
@@ -430,13 +435,15 @@ mod tests {
     fn only_approved_remote_certificates_provide_routes() -> Result<()> {
         let (cert, _) = tunakvm_protocol::transport::generate_identity()?;
         let id = fingerprint(&cert);
-        let mut member = json!({"device_id":"central-id","status":"pending","cert_der_b64":encode(&cert),
+        let mut member = json!({"device_id":"central-id","device_name":"Studio","online":true,"status":"pending","cert_der_b64":encode(&cert),
             "lan_addrs":["10.50.20.179:24872","127.0.0.1:24872","bad"]});
         assert!(routes(&[member.clone()], "local").is_empty());
         member["status"] = json!("approved");
         assert!(routes(&[member.clone()], &id).is_empty());
         let map = routes(&[member.clone()], "local");
         assert_eq!(map[&id].cert, cert);
+        assert_eq!(map[&id].device_name.as_deref(), Some("Studio"));
+        assert!(map[&id].online);
         assert_eq!(
             map[&id].addresses,
             vec!["10.50.20.179:24872".parse::<SocketAddr>()?]

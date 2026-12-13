@@ -628,23 +628,47 @@ impl Desktop for Native {
                         })?;
                     }
                 }
-                if wheel.iter().any(|v| *v != 0.) {
-                    self.inject(&Packet::Wheel {
-                        vertical: wheel[1].round() as i32,
-                        horizontal: wheel[0].round() as i32,
-                    })?;
+                // Unified wheel values are fractions of a detent. Win32 accepts
+                // sub-detent deltas but requires separate packets for each axis.
+                let [x, y] = wheel.map(|v| (v * 120.0).round() as i32);
+                for (vertical, horizontal) in [(y, 0), (0, x)] {
+                    if vertical != 0 || horizontal != 0 {
+                        self.inject(&Packet::Wheel { vertical, horizontal })?;
+                    }
                 }
                 Ok(())
             }
-            InputFrame::InputKey { usage, down, .. } => {
+            InputFrame::InputKey { usage, down, modifiers, .. } => {
                 let vk = crate::input_codes::hid_vk(*usage)
                     .context("HID usage not mapped by Windows adapter")?;
-                self.inject(&Packet::Key {
+                let key = Packet::Key {
                     vk,
                     scan: 0,
                     extended: crate::input_codes::extended(vk, *usage),
                     down: *down,
-                })
+                };
+                let mut keys = Vec::with_capacity(5);
+                for (mask, modifier) in [(0x11, 0xA2), (0x22, 0xA0), (0x44, 0xA4), (0x88, 0x5B)] {
+                    if *modifiers & mask != 0 && modifier != vk {
+                        keys.push(Packet::Key {
+                            vk: modifier,
+                            scan: 0,
+                            extended: modifier == 0x5B,
+                            down: *down,
+                        });
+                    }
+                }
+                keys.push(key);
+                if !down {
+                    keys.reverse();
+                }
+                for packet in keys {
+                    if let Err(error) = self.inject(&packet) {
+                        let _ = self.release();
+                        return Err(error);
+                    }
+                }
+                Ok(())
             }
             InputFrame::InputReleaseAll => self.release(),
             _ => anyhow::bail!("touch/pen injection unavailable; capability is false"),

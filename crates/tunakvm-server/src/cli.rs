@@ -1,6 +1,9 @@
 use super::*;
 pub async fn run() -> Result<()> {
-    let args: Vec<_> = std::env::args().skip(1).collect();
+    run_args(std::env::args().skip(1).collect()).await
+}
+
+pub(super) async fn run_args(args: Vec<String>) -> Result<()> {
     let cmd = args
         .iter()
         .take_while(|a| !a.starts_with("--"))
@@ -34,15 +37,27 @@ pub async fn run() -> Result<()> {
  "member list"=>"group.members",
  "member approve"=>"admin.member.approve",
  "member reject"=>"admin.member.reject",
+ "member set-permissions"=>"admin.member.set_permissions",
  "member revoke"=>"admin.member.revoke",
  "serve"=>"",
- _=>bail!("expected init, serve, status, group create|list|rotate-key or member list|approve|reject|revoke")
+ _=>bail!("expected init, serve, status, group create|list|rotate-key or member list|approve|reject|revoke|set-permissions")
  };
     if cmd.starts_with("member ") || cmd == "group rotate-key" {
         p["group_id"] = json!(flags.remove("--group-id"));
     }
     if method.starts_with("admin.member.") {
         p["device_id"] = json!(flags.remove("--device-id"));
+    }
+    if cmd == "member set-permissions" {
+        let mut permissions = json!({});
+        for name in ["input", "video", "audio", "file", "pen", "annotate"] {
+            let option = format!("--allow-{name}");
+            let value = flags.remove(option.as_str())
+                .with_context(|| format!("missing {option} true|false"))?;
+            permissions[format!("allow_{name}")] = json!(value.parse::<bool>()
+                .with_context(|| format!("{option} expects true or false"))?);
+        }
+        p["permissions"] = permissions;
     }
     let (mut bind, mut relay, mut health) = ("127.0.0.1:24880", "127.0.0.1:24881", None);
     if cmd == "serve" {

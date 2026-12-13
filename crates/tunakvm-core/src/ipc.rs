@@ -66,6 +66,7 @@ async fn dispatch(v: Value, app: &Arc<App>) -> Option<Value> {
             | "capabilities.get"
             | "status"
             | "node.status"
+            | "input.set_auto_edge"
             | "mode.get"
             | "mode.set"
             | "video.status"

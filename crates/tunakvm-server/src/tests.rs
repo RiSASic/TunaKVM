@@ -202,3 +202,26 @@ async fn expired_and_revoked_tickets_fail() {
         connect(&listener, f.s.clone(), &ticket, false).await;
     }
 }
+
+#[tokio::test]
+async fn member_permissions_cli_persists_all_grants() -> Result<()> {
+    let f = Fixture::new(false);
+    let device = f.device(1);
+    f.call("group.join", &device)?;
+    let args = [
+        "member", "set-permissions", "--data-dir", f.dir.to_str().unwrap(),
+        "--group-id", f.group["group_id"].as_str().unwrap(),
+        "--device-id", device["device_id"].as_str().unwrap(),
+        "--allow-input", "true", "--allow-video", "false",
+        "--allow-audio", "true", "--allow-file", "false",
+        "--allow-pen", "true", "--allow-annotate", "false",
+    ].map(str::to_owned);
+    assert!(cli::run_args(args[..args.len() - 2].to_vec()).await.is_err());
+    cli::run_args(args.into()).await?;
+    let list = f.call("group.members", &f.admin(1))?;
+    assert_eq!(list["members"][0]["permissions"], json!({
+        "allow_input":true, "allow_video":false, "allow_audio":true,
+        "allow_file":false, "allow_pen":true, "allow_annotate":false
+    }));
+    Ok(())
+}

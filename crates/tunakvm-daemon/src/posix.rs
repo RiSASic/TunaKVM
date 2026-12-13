@@ -40,6 +40,21 @@ unsafe extern "C" {
     fn umask(mask: u32) -> u32;
 }
 async fn run(config: tunakvm_core::config::Config, seconds: Option<u64>, test: bool) -> Result<()> {
+    use tunakvm_platform::unix::ipc;
+    use tunakvm_protocol::transport::{read_frame, write_frame};
+    let path = ipc::path();
+    let probe = async {
+        let mut io = tokio::net::UnixStream::connect(&path).await?;
+        let request = serde_json::json!({"jsonrpc":"2.0","id":1,"method":"status","params":{}});
+        write_frame(&mut io, &request).await?;
+        let reply: serde_json::Value = read_frame(&mut io).await?;
+        Ok::<_, anyhow::Error>(reply["id"] == 1 && reply["result"].is_object())
+    };
+    if let Ok(Ok(true)) = tokio::time::timeout(Duration::from_secs(1), probe).await {
+        anyhow::bail!("TunaKVM daemon already running at {}", path.display());
+    }
+    // Binding under the owner lock removes only stale, connection-refused sockets.
+    let listener = ipc::UnixListener::bind(&path)?;
     let (tx, rx) = tokio::sync::mpsc::channel(1024);
     #[cfg(target_os = "linux")]
     let native =
@@ -59,9 +74,15 @@ async fn run(config: tunakvm_core::config::Config, seconds: Option<u64>, test: b
     let endpoint = bind_when_ready(|| {
         tunakvm_protocol::transport::endpoint(config.listen, &cert, &key, &trusted)
     })
-    .await?;
-    let listener =
-        tunakvm_platform::unix::ipc::UnixListener::bind(&tunakvm_platform::unix::ipc::path())?;
+    .await.map_err(|err| {
+        if err.downcast_ref::<std::io::Error>()
+            .is_some_and(|e| e.kind() == std::io::ErrorKind::AddrInUse)
+        {
+            err.context(format!("UDP {} already in use. Stop the other daemon or change listen in the configuration", config.listen))
+        } else {
+            err
+        }
+    })?;
     let (stop, _) = tokio::sync::watch::channel(false);
     let app = tunakvm_core::runtime::App::new(
         tunakvm_protocol::transport::fingerprint(&cert),
