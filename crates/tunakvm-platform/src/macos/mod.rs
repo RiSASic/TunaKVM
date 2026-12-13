@@ -126,7 +126,51 @@ impl System {
         Ok(id.parse()?)
     }
 }
+// Never hold the snapshot lock during a bridge call. Each service has at most
+// one outstanding poll, and dropping the service retires its worker.
+#[derive(Default)]
+struct StatusCache {
+    sample: Mutex<Option<(std::time::Instant, Value)>>,
+    revision: AtomicU64,
+}
+impl StatusCache {
+    fn poll(system: &System, method: &'static str, params: Value) -> Arc<Self> {
+        let cache = Arc::new(Self::default());
+        let weak = Arc::downgrade(&cache);
+        let path = system.socket.clone();
+        std::thread::spawn(move || {
+            while let Some(cache) = weak.upgrade() {
+                let revision = cache.revision.load(Ordering::Acquire);
+                let start = std::time::Instant::now();
+                let value = call(&path, method, params.clone());
+                {
+                    let mut sample = cache.sample.lock().unwrap();
+                    if revision == cache.revision.load(Ordering::Acquire) {
+                        *sample = value.ok().map(|v| (start, v));
+                    }
+                }
+                drop(cache);
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        });
+        cache
+    }
+
+    fn invalidate(&self) {
+        let mut sample = self.sample.lock().unwrap();
+        self.revision.fetch_add(1, Ordering::Release);
+        *sample = None;
+    }
+
+    fn get(&self) -> Option<Value> {
+        let sample = self.sample.try_lock().ok()?;
+        let (time, value) = sample.as_ref()?;
+        (time.elapsed() < Duration::from_secs(2)).then(|| value.clone())
+    }
+}
+
 pub struct Native {
+    status: Arc<StatusCache>,
     pub system: Arc<System>,
     stopped: Arc<AtomicBool>,
 }
@@ -202,6 +246,8 @@ impl Native {
         let mut events = system.connect("events.subscribe", json!({}))?;
         let _ = events.set_read_timeout(Some(Duration::from_millis(250)));
         let stopped = Arc::new(AtomicBool::new(false));
+        let status = StatusCache::poll(&system, "status", json!({}));
+        let events_status = status.clone();
         let done = stopped.clone();
         std::thread::spawn(move || {
             while !done.load(Ordering::Acquire) {
@@ -212,7 +258,10 @@ impl Native {
                                 Some("input") => serde_json::from_value(v["packet"].clone())
                                     .ok()
                                     .map(DesktopEvent::Input),
-                                Some("emergency") => Some(DesktopEvent::Emergency),
+                                Some("emergency") => {
+                                    events_status.invalidate();
+                                    Some(DesktopEvent::Emergency)
+                                }
                                 Some("edge") => Some(DesktopEvent::Edge {
                                     side: v["side"].as_str().unwrap_or("").into(),
                                     fraction: v["fraction"].as_f64().unwrap_or(0.5),
@@ -240,7 +289,7 @@ impl Native {
                 }
             }
         });
-        Ok(Arc::new(Self { system, stopped }))
+        Ok(Arc::new(Self { system, stopped, status }))
     }
     pub fn stop(&self) {
         self.stopped.store(true, Ordering::Release);
@@ -280,6 +329,7 @@ impl Desktop for Native {
         Ok(())
     }
     fn emergency(&self) -> Result<()> {
+        self.status.invalidate();
         self.system.rpc("emergency", json!({}))?;
         Ok(())
     }
@@ -291,21 +341,16 @@ impl Desktop for Native {
         self.system.rpc("permissions", json!({})).ok()
     }
     fn status(&self) -> DesktopStatus {
-        match self
-            .system
-            .rpc("status", json!({}))
-            .and_then(|v| Ok(serde_json::from_value(v)?))
-        {
-            Ok(v) => v,
-            Err(_) => DesktopStatus {
+        self.status.get()
+            .and_then(|value| serde_json::from_value(value).ok())
+            .unwrap_or(DesktopStatus {
                 captured_keys: 0,
                 injected_keys: 0,
                 injected_buttons: 0,
                 injected_events: 0,
                 uipi_blocked: true,
                 emergency_latched: true,
-            },
-        }
+            })
     }
     fn memory_bytes(&self) -> Result<u64> {
         let out = std::process::Command::new("/bin/ps")
@@ -321,6 +366,7 @@ impl Desktop for Native {
     }
 }
 pub struct Video {
+    status: Arc<StatusCache>,
     system: Arc<System>,
     id: u64,
     media: Mutex<Option<UnixStream>>,
@@ -330,6 +376,7 @@ impl Video {
     pub fn new(system: Arc<System>) -> Arc<Self> {
         let id = system.next.fetch_add(1, Ordering::Relaxed);
         Arc::new(Self {
+            status: StatusCache::poll(&system, "video.status", json!({"id":id})),
             system,
             id,
             media: Mutex::new(None),
@@ -454,9 +501,7 @@ impl VideoService for Video {
         Ok(())
     }
     fn status(&self) -> Value {
-        self.system
-            .rpc("video.status", json!({"id":self.id}))
-            .unwrap_or_else(|e| json!({"running":false,"last_error":e.to_string()}))
+        self.status.get().unwrap_or_else(|| json!({"running":false,"last_error":"video status unavailable"}))
     }
 }
 impl Drop for Video {

@@ -5,6 +5,11 @@ pub fn path() -> PathBuf {
     std::env::var_os("TUNAKVM_SOCKET")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
+            #[cfg(target_os = "macos")]
+            if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+                return PathBuf::from(home)
+                    .join("Library/Application Support/TunaKVM/run/daemon.sock");
+            }
             std::env::var_os("XDG_RUNTIME_DIR")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| {

@@ -197,6 +197,7 @@ pub struct App {
     pub platform: Arc<dyn Desktop>,
     pub config: Config,
     state: Mutex<State>,
+    auto_edge_switch: AtomicBool,
     pub stopping: AtomicBool,
     pub test_rpc: bool,
     epoch: AtomicU64,
@@ -247,6 +248,7 @@ impl App {
                 last_heartbeat_release_ms: None,
                 last_disconnect_error: String::new(),
             }),
+            auto_edge_switch: AtomicBool::new(true),
             stopping: AtomicBool::new(false),
             test_rpc,
             epoch: AtomicU64::new(1),
@@ -278,6 +280,10 @@ impl App {
             key,
         });
         let _ = self.refresh_group_peers();
+    }
+
+    fn server_device_name(&self, id: &str) -> Option<String> {
+        self.server.routes.lock().unwrap().get(id)?.device_name.clone()
     }
 
     pub fn is_trusted_peer(&self, peer_fp: &str) -> bool {
@@ -486,9 +492,12 @@ impl App {
 
                 let since = *offline_since.get_or_insert_with(Instant::now);
 
-                // Responder passively waits for the Initiator during the first 5s offline.
-                if !is_initiator && since.elapsed() < MAX_RETRY_DELAY {
-                    let remaining = MAX_RETRY_DELAY.saturating_sub(since.elapsed());
+                // Stagger simultaneous online notifications so peers do not replace each other’s session.
+                let server_online = a.server.routes.lock().unwrap().get(&peer.fingerprint)
+                    .is_some_and(|r| r.online && !r.addresses.is_empty());
+                let grace = if server_online { Duration::from_millis(500) } else { MAX_RETRY_DELAY };
+                if !is_initiator && since.elapsed() < grace {
+                    let remaining = grace.saturating_sub(since.elapsed());
                     let wait = remaining.min(Duration::from_millis(500));
                     let mut woke_by_event = false;
                     tokio::select! {
@@ -991,12 +1000,13 @@ impl App {
             .collect();
         live_ids.sort_by(|a, b| a.0.cmp(b.0));
         let peers = live_ids.into_iter().map(|(id,p)| json!({
-            "id":id, "connected":true, "quic_connected":true,
+            "id":id, "device_name":self.server_device_name(id), "connected":true, "quic_connected":true,
             "input_focused":s.owns_input(id),
             "video_active":self.video.active.lock().unwrap().values().any(|a| &a.peer == id),
             "address":p.connection.remote_address(),"rtt_ms":p.connection.rtt().as_secs_f64()*1000.,"connected_ms":p.connected_at.elapsed().as_millis()})).collect::<Vec<_>>();
         let mut value = json!({"node_id":self.node_id,"listen":self.config.listen,"listening":!self.stopping.load(Ordering::SeqCst),"controlled_by":s.peers.iter().find(|(_,p)|p.live() && p.receive_epoch.is_some()).map(|(id,_)|id),"online":!peers.is_empty(),"peers":peers,"focus":s.focus.as_ref().map(|x|x.0.as_str()).unwrap_or("local"),"sent_keys":s.sent.count(),"last_release":s.last_release,"last_disconnect_error":s.last_disconnect_error,"disconnect_release_us":s.last_release_us,"last_heartbeat_release_ms":s.last_heartbeat_release_ms,"last_reconnect_gap_ms":s.last_gap_ms,"input":self.platform.status(),"working_set_bytes":self.platform.memory_bytes()?,"test_rpc":self.test_rpc});
         drop(s);
+        value["auto_edge_switch"] = json!(self.auto_edge_switch.load(Ordering::Relaxed));
         value["mode"] = self.mode_status();
         value["audio"] = match self.audio.service.get() {
             Some(a) => a
@@ -1032,7 +1042,7 @@ impl App {
                     DesktopEvent::Emergency => self.release("emergency"),
                     DesktopEvent::SessionLocked => self.release("session_changed"),
                     DesktopEvent::Toggle if self.takeover_active() => Ok(()),
-                    DesktopEvent::Edge { .. } if self.takeover_active() => Ok(()),
+                    DesktopEvent::Edge { .. } if !self.auto_edge_switch.load(Ordering::Relaxed) || self.takeover_active() => Ok(()),
                     DesktopEvent::Toggle => {
                         let target = {
                             let s = self.state.lock().unwrap();
@@ -1839,7 +1849,7 @@ impl App {
             hints.merge(&id, &mut addresses, Instant::now());
             let current = live.get(&id).or_else(|| addresses.first());
             peers.push(json!({
-                "device_id": id, "connected": live.contains_key(&id), "address": current,
+                "device_id": id, "device_name": self.server_device_name(&id), "connected": live.contains_key(&id), "address": current,
                 "address_type": current.map_or("other", |a| path_type(a.ip())),
                 "addresses": addresses,
             }));
@@ -2211,6 +2221,11 @@ impl App {
                     self.clipboard.progress.cancel_notify.notify_waiters();
                     Ok(self.clipboard.progress.status())
                 }
+                "input.set_auto_edge" => {
+                    let enabled = params["enabled"].as_bool().context("enabled must be boolean")?;
+                    self.auto_edge_switch.store(enabled, Ordering::Relaxed);
+                    Ok(json!({"ok":true,"auto_edge_switch":enabled}))
+                }
                 "status" | "node.status" => {
                     let app = self.clone();
                     tokio::task::spawn_blocking(move || app.status()).await?
@@ -2432,12 +2447,24 @@ mod reconnect_stability_tests {
         };
         let (x, dx, tx) = make(&a, &b, true)?;
         let (y, dy, ty) = make(&b, &a, false)?;
+        assert_eq!(x.status()?["auto_edge_switch"], true);
+        assert!(x.rpc("input.set_auto_edge", json!({"enabled":1})).await.is_err());
         x.attach_endpoint_identity(ea.clone(), a, ak);
         y.attach_endpoint_identity(eb.clone(), b, bk);
         tokio::spawn(y.clone().network(eb.clone()));
         let conn = crate::endpoints::dial_pinned(&ea, eb.local_addr()?, &y.node_id.to_uppercase()).await?;
         tokio::spawn(x.clone().connection(conn, true));
         wait_until(|| x.is_peer_connected(&y.node_id) && y.is_peer_connected(&x.node_id)).await?;
+        x.peer_edges.lock().unwrap().insert(y.node_id.clone(), "right".into());
+        let disabled = x.rpc("input.set_auto_edge", json!({"enabled":false})).await?;
+        assert_eq!(disabled, json!({"ok":true,"auto_edge_switch":false}));
+        assert_eq!(x.status()?["auto_edge_switch"], false);
+        let (edge_tx, edge_rx) = mpsc::channel(1);
+        edge_tx.send(DesktopEvent::Edge { side:"right".into(), fraction:0.5 }).await?;
+        drop(edge_tx);
+        x.clone().events(edge_rx).await;
+        assert_eq!(x.focus_target(), "local");
+        x.rpc("input.set_auto_edge", json!({"enabled":true})).await?;
         for (side, back, explicit) in [("right","left",false),("left","right",false),("top","bottom",false),("bottom","top",false),("right","top",true)] {
             x.peer_edges.lock().unwrap().insert(y.node_id.clone(),side.into());
             if explicit { y.peer_edges.lock().unwrap().insert(x.node_id.clone(),back.into()); }

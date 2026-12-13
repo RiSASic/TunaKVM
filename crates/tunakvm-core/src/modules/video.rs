@@ -451,6 +451,18 @@ impl App {
             let service = self.video.service.get().context("video disabled")?;
             let id = match service.create_display(&spec) {
                 Ok(id) => id,
+                Err(original) if cfg!(windows) && mode == "takeover" => {
+                    let primary = self.platform.topology().with_context(|| {
+                        format!("virtual display unavailable ({original:#}), cannot query primary monitor")
+                    })?.into_iter().find(|m| m.primary)
+                        .context("virtual display unavailable and no primary monitor found")?;
+                    // The physical monitor is never owned or destroyed by this session.
+                    self.start_display(&primary.name, target, mode, false, p["codec"].as_str())
+                        .await.with_context(|| format!(
+                            "virtual display unavailable ({original:#}), primary monitor capture failed"
+                        ))?;
+                    return Ok(self.mode_status());
+                }
                 Err(original) => {
                     if spec.width == 1920 && spec.height == 1080 && spec.refresh_millihz == 60000 {
                         return Err(original);
