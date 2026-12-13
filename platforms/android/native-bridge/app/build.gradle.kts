@@ -12,8 +12,8 @@ android {
         applicationId = "org.tunakvm.bridge"
         minSdk = 26
         targetSdk = 35
-        versionCode = 209
-        versionName = "0.0.3-rescue1"
+        versionCode = 210
+        versionName = "0.0.3"
     }
 
     signingConfigs {
