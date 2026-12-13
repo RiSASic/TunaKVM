@@ -54,9 +54,11 @@ mod tests {
 }
 
 pub mod config;
+mod endpoints;
 pub mod group_store;
 pub mod ipc;
 pub mod runtime;
 
 pub mod display_matrix;
 pub mod modules;
+mod server_client;

@@ -141,40 +141,45 @@ impl Native {
             .unwrap_or_else(|| {
                 std::env::temp_dir().join(format!("tk-native-{}.sock", std::process::id()))
             });
+        let owner_lifetime = seconds.is_none();
         let seconds = seconds.unwrap_or(86400);
         if !socket.exists() {
-            let app = std::env::var_os("TUNAKVM_MAC_APP")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| {
-                    PathBuf::from(std::env::var_os("HOME").unwrap())
-                        .join("Applications/TunaKVMBridge.app")
-                });
-            ensure!(
-                std::process::Command::new("/usr/bin/open")
-                    .args(["-n", "-a"])
-                    .arg(app)
-                    .args([
-                        "--args",
-                        "--serve",
-                        "--socket",
-                        socket.to_str().unwrap(),
-                        "--auto-exit-secs",
-                        &seconds.to_string(),
-                        "--owner-pid",
-                        &std::process::id().to_string()
-                    ])
-                    .status()?
-                    .success(),
-                "LaunchServices failed"
-            );
+            let mut launcher = if let Some(app) = std::env::var_os("TUNAKVM_MAC_APP") {
+                let mut open = std::process::Command::new("/usr/bin/open");
+                open.args(["-n", "-a"]).arg(app).arg("--args");
+                open
+            } else {
+                std::process::Command::new(
+                    std::env::current_exe()?.with_file_name("tunakvm-macos-bridge"),
+                )
+            };
+            if owner_lifetime {
+                launcher.arg("--follow-owner");
+            }
+            let mut child = launcher
+                .arg("--serve")
+                .arg("--socket")
+                .arg(&socket)
+                .arg("--auto-exit-secs")
+                .arg(seconds.to_string())
+                .arg("--owner-pid")
+                .arg(std::process::id().to_string())
+                .spawn()?;
             let until = std::time::Instant::now() + Duration::from_secs(8);
             while !socket.exists() {
-                ensure!(
-                    std::time::Instant::now() < until,
-                    "native app startup timeout; install current TunaKVMBridge.app"
-                );
+                if let Some(status) = child.try_wait()? {
+                    ensure!(status.success(), "macOS bridge exited: {status}");
+                }
+                if std::time::Instant::now() >= until {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    anyhow::bail!("macOS bridge socket timeout");
+                }
                 std::thread::sleep(Duration::from_millis(50));
             }
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
         }
         let displayd = std::env::var_os("TUNAKVM_MAC_DISPLAYD")
             .map(PathBuf::from)
@@ -191,10 +196,9 @@ impl Native {
             next: AtomicU64::new(1),
         });
         let permissions = system.rpc("permissions", json!({}))?;
-        ensure!(
-            permissions["accessibility"] == true && permissions["input_monitoring"] == true,
-            "macOS TCC missing: {permissions}"
-        );
+        if permissions["accessibility"] != true || permissions["input_monitoring"] != true {
+            eprintln!("macOS input disabled by TCC: {permissions}");
+        }
         let mut events = system.connect("events.subscribe", json!({}))?;
         let _ = events.set_read_timeout(Some(Duration::from_millis(250)));
         let stopped = Arc::new(AtomicBool::new(false));
@@ -282,6 +286,9 @@ impl Desktop for Native {
     fn test_emergency_hotkey(&self) -> Result<()> {
         self.system.rpc("hotkey", json!({}))?;
         Ok(())
+    }
+    fn system_permissions(&self) -> Option<Value> {
+        self.system.rpc("permissions", json!({})).ok()
     }
     fn status(&self) -> DesktopStatus {
         match self

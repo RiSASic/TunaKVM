@@ -3,12 +3,14 @@ import {
   LayoutGrid,
   Monitor,
   Plus,
+  Server,
   ShieldCheck,
   Sliders,
   Volume2,
 } from 'lucide-react';
 import { useTunaKvmStore } from '@/store/useTunaKvmStore';
 import { friendlyDeviceName } from '@/lib/i18n';
+import { isMacOsPlatform } from '@/lib/platform';
 
 export const Sidebar: React.FC = () => {
   const tab = useTunaKvmStore((s) => s.tab);
@@ -21,6 +23,7 @@ export const Sidebar: React.FC = () => {
   const openDevice = useTunaKvmStore((s) => s.openDevice);
   const setPairModalOpen = useTunaKvmStore((s) => s.setPairModalOpen);
 
+  const isMac = isMacOsPlatform();
   const localId = status?.node_id ?? 'local';
   const localIp = status?.listen?.split(':')[0] ?? localHost?.local_ip ?? '';
   const localName = friendlyDeviceName(
@@ -33,7 +36,6 @@ export const Sidebar: React.FC = () => {
 
   const onlineMap = new Map((status?.peers ?? []).map((p) => [p.id, p]));
 
-  // 合并「常用电脑」与「当前在线电脑」，保证所有已保存常用电脑永久展示
   const peerItems: Array<{
     id: string;
     name: string;
@@ -68,29 +70,29 @@ export const Sidebar: React.FC = () => {
   }
 
   const navBtn = (active: boolean) =>
-    `flex w-full min-w-0 items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-[13px] font-medium transition-colors ${
+    `flex w-full min-w-0 items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-[13px] font-medium transition-all ${
       active
-        ? 'bg-[#FFFFFF] text-[#2563EB] border border-[#E5E7EB] dark:bg-[#23262D] dark:text-[#60A5FA] dark:border-[#343844]'
-        : 'border border-transparent text-[#4B5563] hover:bg-[#EAECEF] hover:text-[#111827] dark:text-[#9CA3AF] dark:hover:bg-[#1E2027] dark:hover:text-[#F3F4F6]'
+        ? 'border border-[#E2E6EE] bg-[#FFFFFF] text-[#2563EB] shadow-[0_1px_2px_rgba(15,23,42,0.04)] dark:border-[#343946] dark:bg-[#232730] dark:text-[#60A5FA] dark:shadow-none'
+        : 'border border-transparent text-[#4B5563] hover:bg-[#EBEEF3]/80 hover:text-[#111827] dark:text-[#9CA3AF] dark:hover:bg-[#1E2129] dark:hover:text-[#F3F4F6]'
     }`;
 
   return (
-    <aside className="flex h-full w-[224px] shrink-0 flex-col border-r border-[#E5E7EB] bg-[#F4F5F7] select-none dark:border-[#2A2D35] dark:bg-[#16181D]">
-      {/* 顶部无边框拖拽区 + 品牌 */}
+    <aside className="flex h-full w-[232px] shrink-0 flex-col border-r border-[#E6E8EE] bg-[#F3F5F8] select-none dark:border-[#262933] dark:bg-[#14161B]">
+      {/* macOS 原生顶部交通灯节奏留白 + 无边框拖拽品牌区 */}
       <div
         data-tauri-drag-region
-        className="flex h-12 shrink-0 items-center gap-2.5 px-4"
+        className={`flex shrink-0 items-center gap-2.5 px-4 ${isMac ? 'h-14 pt-3' : 'h-12'}`}
       >
         <div
           data-tauri-drag-region
-          className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[#2563EB] text-white dark:bg-[#3B82F6]"
+          className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[#2563EB] text-white shadow-sm dark:bg-[#3B82F6]"
         >
-          <Monitor className="h-4 w-4 pointer-events-none" />
+          <Monitor className="pointer-events-none h-4 w-4" />
         </div>
         <div data-tauri-drag-region className="min-w-0 flex-1">
           <div
             data-tauri-drag-region
-            className="truncate text-sm font-semibold tracking-tight text-[#111827] dark:text-[#F3F4F6]"
+            className="truncate text-[14px] font-semibold tracking-tight text-[#111827] dark:text-[#F3F4F6]"
           >
             TunaKVM
           </div>
@@ -98,7 +100,7 @@ export const Sidebar: React.FC = () => {
       </div>
 
       {/* 导航分组 */}
-      <div className="flex-1 space-y-5 overflow-y-auto px-3 py-2">
+      <div className="flex-1 space-y-5 overflow-y-auto px-3 py-2.5">
         <div className="space-y-1">
           <button
             type="button"
@@ -110,12 +112,23 @@ export const Sidebar: React.FC = () => {
               <span className="truncate">协同总控台</span>
             </span>
           </button>
+
+          <button
+            type="button"
+            onClick={() => setPairModalOpen(true)}
+            className={navBtn(false)}
+          >
+            <span className="flex min-w-0 items-center gap-2.5">
+              <Server className="h-4 w-4 shrink-0 text-[#2563EB] dark:text-[#60A5FA]" />
+              <span className="truncate">中央组网 / 直连</span>
+            </span>
+          </button>
         </div>
 
-        {/* 我的电脑（本机 + 常用电脑列表） */}
+        {/* 我的设备 */}
         <div className="space-y-1">
-          <div className="px-2.5 pb-1 text-[11px] font-semibold text-[#6B7280] dark:text-[#7D8596]">
-            我的电脑
+          <div className="px-2.5 pb-1 text-[11px] font-semibold tracking-wide text-[#6B7280] dark:text-[#7D8596]">
+            我的设备
           </div>
 
           <button
@@ -132,13 +145,13 @@ export const Sidebar: React.FC = () => {
               <div className="min-w-0 text-left">
                 <div className="truncate leading-tight">{localName}</div>
                 {localIp && (
-                  <div className="truncate font-mono text-[10px] font-normal text-[#6B7280] dark:text-[#9CA3AF]">
+                  <div className="truncate font-mono text-[10px] font-normal tabular-nums text-[#6B7280] dark:text-[#9CA3AF]">
                     {localIp}
                   </div>
                 )}
               </div>
             </div>
-            <span className="shrink-0 rounded bg-[#E5E7EB]/80 px-1.5 py-0.5 text-[10px] font-medium text-[#4B5563] dark:bg-[#2A2D36] dark:text-[#9CA3AF]">
+            <span className="shrink-0 rounded-md bg-[#E5E7EB]/80 px-1.5 py-0.5 text-[10px] font-medium text-[#4B5563] dark:bg-[#2A2D36] dark:text-[#9CA3AF]">
               本机
             </span>
           </button>
@@ -159,22 +172,22 @@ export const Sidebar: React.FC = () => {
                 <div className="min-w-0 text-left">
                   <div className="truncate leading-tight">{p.name}</div>
                   {p.ip && (
-                    <div className="truncate font-mono text-[10px] font-normal text-[#6B7280] dark:text-[#9CA3AF]">
+                    <div className="truncate font-mono text-[10px] font-normal tabular-nums text-[#6B7280] dark:text-[#9CA3AF]">
                       {p.ip}
                     </div>
                   )}
                 </div>
               </div>
               {p.controlling ? (
-                <span className="shrink-0 rounded bg-[#EFF6FF] px-1.5 py-0.5 text-[10px] font-semibold text-[#2563EB] dark:bg-blue-500/20 dark:text-[#60A5FA]">
+                <span className="shrink-0 rounded-md bg-[#EFF6FF] px-1.5 py-0.5 text-[10px] font-semibold text-[#2563EB] dark:bg-blue-500/20 dark:text-[#60A5FA]">
                   控制中
                 </span>
               ) : p.online ? (
-                <span className="shrink-0 rounded bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-400">
+                <span className="shrink-0 rounded-md bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-400">
                   在线
                 </span>
               ) : (
-                <span className="shrink-0 rounded bg-[#E5E7EB]/70 px-1.5 py-0.5 text-[10px] font-medium text-[#6B7280] dark:bg-[#2A2D36] dark:text-[#9CA3AF]">
+                <span className="shrink-0 rounded-md bg-[#E5E7EB]/70 px-1.5 py-0.5 text-[10px] font-medium text-[#6B7280] dark:bg-[#2A2D36] dark:text-[#9CA3AF]">
                   离线
                 </span>
               )}
@@ -184,16 +197,16 @@ export const Sidebar: React.FC = () => {
           <button
             type="button"
             onClick={() => setPairModalOpen(true)}
-            className="flex w-full min-w-0 items-center gap-2 rounded-lg border border-dashed border-[#D1D5DB] px-2.5 py-1.5 text-xs font-medium text-[#6B7280] transition-colors hover:border-[#2563EB] hover:bg-[#EFF6FF]/60 hover:text-[#2563EB] dark:border-[#343844] dark:text-[#9CA3AF] dark:hover:border-[#3B82F6] dark:hover:bg-blue-500/10 dark:hover:text-[#60A5FA]"
+            className="mt-1 flex w-full min-w-0 items-center gap-2 rounded-lg border border-dashed border-[#D1D5DB] px-2.5 py-1.5 text-xs font-medium text-[#6B7280] transition-colors hover:border-[#2563EB] hover:bg-[#EFF6FF]/60 hover:text-[#2563EB] dark:border-[#343844] dark:text-[#9CA3AF] dark:hover:border-[#3B82F6] dark:hover:bg-blue-500/10 dark:hover:text-[#60A5FA]"
           >
             <Plus className="h-3.5 w-3.5 shrink-0" />
-            <span className="truncate">添加常用电脑</span>
+            <span className="truncate">连接新设备</span>
           </button>
         </div>
 
         {/* 共享与权限 */}
         <div className="space-y-1">
-          <div className="px-2.5 pb-1 text-[11px] font-semibold text-[#6B7280] dark:text-[#7D8596]">
+          <div className="px-2.5 pb-1 text-[11px] font-semibold tracking-wide text-[#6B7280] dark:text-[#7D8596]">
             共享与权限
           </div>
 
@@ -221,8 +234,8 @@ export const Sidebar: React.FC = () => {
         </div>
       </div>
 
-      {/* 底部设置入口 */}
-      <div className="shrink-0 border-t border-[#E5E7EB] p-3 dark:border-[#2A2D35]">
+      {/* 底部设置入口（macOS 原生 ⌘, 提示） */}
+      <div className="shrink-0 border-t border-[#E6E8EE] p-3 dark:border-[#262933]">
         <button
           type="button"
           onClick={() => setTab('settings')}
@@ -232,6 +245,11 @@ export const Sidebar: React.FC = () => {
             <Sliders className="h-4 w-4 shrink-0" />
             <span className="truncate">设置</span>
           </span>
+          {isMac && (
+            <kbd className="rounded bg-[#E5E7EB]/70 px-1.5 py-0.5 font-sans text-[10px] font-medium text-[#6B7280] dark:bg-[#2A2D36] dark:text-[#9CA3AF]">
+              ⌘,
+            </kbd>
+          )}
         </button>
       </div>
     </aside>

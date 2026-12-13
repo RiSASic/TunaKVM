@@ -15,6 +15,7 @@ import { useTunaKvmStore } from '@/store/useTunaKvmStore';
 import { client } from '@/lib/client';
 import { UpdateCheckCard } from '@/components/UpdateCheckCard';
 import { shortFp } from '@/lib/i18n';
+import { isMacOsPlatform } from '@/lib/platform';
 import type { KeyboardMappingMode, ThemeMode } from '@/types/rpc';
 
 export const SettingsView: React.FC = () => {
@@ -118,7 +119,9 @@ export const SettingsView: React.FC = () => {
           <div>
             <div className="text-xs font-medium text-[#111827] dark:text-[#F3F4F6]">外观主题</div>
             <div className="mt-0.5 text-[11px] text-[#6B7280] dark:text-[#9CA3AF]">
-              默认自动跟随 Windows 系统深浅色
+              {isMacOsPlatform()
+                ? '默认自动跟随 macOS 系统深浅色（快捷键 ⌘, 打开设置 · ⌘W 隐藏窗口）'
+                : '默认自动跟随系统深浅色'}
             </div>
           </div>
           <SegmentedControl<ThemeMode>
@@ -157,10 +160,13 @@ export const SettingsView: React.FC = () => {
               开机自动静默运行
             </div>
             <div className="mt-0.5 text-[11px] text-[#6B7280] dark:text-[#9CA3AF]">
-              通过系统最高权限计划任务开机自启，无 UAC 弹窗、无黑框自动驻留托盘并重连常用电脑
+              {autostart?.supported
+                ? autostart.command ?? '登录后以普通用户身份启动托盘'
+                : '此平台暂不支持在应用内设置自启'}
             </div>
           </div>
           <Switch
+            disabled={!autostart?.supported}
             checked={Boolean(autostart?.enabled)}
             onChange={(enabled) => void handleAutostart(enabled, autostart?.minimized ?? true)}
           />
@@ -237,7 +243,7 @@ export const SettingsView: React.FC = () => {
                 macOS 系统权限向导（TCC）
               </div>
               <div className="mt-0.5 text-xs text-[#6B7280] dark:text-[#9CA3AF]">
-                请在「系统设置 → 隐私与安全性」中为 TunaKVMBridge.app 勾选以下三项权限
+                请在「系统设置 → 隐私与安全性」中仅需为单一 <strong className="font-semibold text-[#111827] dark:text-[#F3F4F6]">TunaKVM.app</strong> 勾选以下三项权限
               </div>
             </div>
             <button
@@ -298,7 +304,7 @@ export const SettingsView: React.FC = () => {
             <div className="mt-0.5 text-xs text-[#6B7280] dark:text-[#9CA3AF]">
               {firewall?.allowed
                 ? '已放行局域网通信，两台电脑可正常直连与密钥互信配对'
-                : '尚未放行入站连接，在公用网络下可能会被 Windows 防火墙拦截'}
+                : '未确认当前服务的专用和域网络入站规则'}
             </div>
           </div>
         </div>
@@ -318,7 +324,7 @@ export const SettingsView: React.FC = () => {
               className="inline-flex items-center gap-1.5 rounded-lg bg-[#10B981] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-emerald-600"
             >
               <Shield className="h-3.5 w-3.5" />
-              一键放行防火墙
+              授权专用和域网络（UAC）
             </button>
           )}
         </div>
@@ -420,7 +426,9 @@ export const SettingsView: React.FC = () => {
               <div className="rounded-lg bg-[#F9FAFB] p-2.5 dark:bg-[#1A1C22]">
                 <div className="text-[10px] text-[#6B7280]">QUIC RTT</div>
                 <div className="mt-0.5 font-mono font-semibold tabular-nums text-[#111827] dark:text-[#F3F4F6]">
-                  {status?.peers[0] ? `${status.peers[0].rtt_ms.toFixed(2)} ms` : '—'}
+                  {status?.peers.length
+                    ? status.peers.map((p) => `${p.address.split(':')[0]}: ${p.rtt_ms.toFixed(2)}ms`).join(' · ')
+                    : '—'}
                 </div>
               </div>
               <div className="rounded-lg bg-[#F9FAFB] p-2.5 dark:bg-[#1A1C22]">

@@ -52,6 +52,10 @@ async fn dispatch(v: Value, app: &Arc<App>) -> Option<Value> {
             | "discovery.list"
             | "discovery.diagnose"
             | "group.status"
+            | "group.server.join" | "group.server.status" | "group.server.disconnect"
+            | "group.request_join"
+            | "group.approve_join"
+            | "group.rotate_key"
             | "group.create"
             | "group.invite"
             | "group.import_roster"
@@ -125,7 +129,24 @@ async fn dispatch(v: Value, app: &Arc<App>) -> Option<Value> {
             )
         });
     }
-    let result = app.rpc(method, params).await;
+    let result = if matches!(method, "audio.set_transceiver" | "audio.configure" | "audio.route" | "audio.set-peer") {
+        let app = app.clone();
+        let name = method.to_owned();
+        tokio::task::spawn_blocking(move || app.audio_request(&name, params, true))
+            .await.unwrap_or_else(|err| Err(err.into()))
+    } else if method == "group.request_join" && params["admin_device_id"].is_string() {
+        // Only local IPC may choose a destination. Remote requests terminate here.
+        let admin = params["admin_device_id"].as_str().unwrap().to_owned();
+        if admin == app.node_id {
+            app.rpc(method, params).await
+        } else if params["device_id"] == app.node_id {
+            app.module_call(&admin, method, params).await
+        } else {
+            Err(anyhow::anyhow!("join identity mismatch"))
+        }
+    } else {
+        app.rpc(method, params).await
+    };
     id.map(|id| match result {
         Ok(result) => json!({"jsonrpc":"2.0","id":id,"result":result}),
         Err(e) => {
@@ -142,6 +163,13 @@ async fn request(mut io: Box<dyn LocalIo>, app: Arc<App>) -> Result<()> {
             return Err(e);
         }
     };
+    // Strictly local, never forwarded through the peer RPC dispatcher.
+    if valid_request(&raw) && raw["method"] == "daemon.shutdown"
+        && !raw["id"].is_null() && raw["params"] == json!({}) {
+        write_frame(&mut io, &json!({"jsonrpc":"2.0","id":raw["id"],"result":{"stopping":true}})).await?;
+        let _ = app.shutdown.send(true);
+        return Ok(());
+    }
     let response = if let Value::Array(items) = raw {
         if items.is_empty() {
             Some(error(Value::Null, -32600, "Invalid Request"))

@@ -9,13 +9,6 @@ pub const ALPN: &[u8] = b"tunakvm/2";
 pub fn fingerprint(cert: &[u8]) -> String {
     hex::encode(Sha256::digest(cert))
 }
-pub fn pairing_code(cert: &[u8]) -> String {
-    let h = Sha256::digest(cert);
-    format!(
-        "{:06}",
-        u32::from_be_bytes(h[..4].try_into().unwrap()) % 1_000_000
-    )
-}
 pub fn generate_identity() -> Result<(Vec<u8>, Vec<u8>)> {
     let rcgen::CertifiedKey { cert, signing_key } =
         rcgen::generate_simple_self_signed(vec!["tunakvm".into()])?;
@@ -192,10 +185,11 @@ mod tests {
         assert!(read_frame::<_, serde_json::Value>(&mut b).await.is_err());
     }
     #[test]
-    fn pair_code_is_six_digits_and_identity_stable() {
+    fn identity_fingerprint_is_stable_sha256() {
         let (c, _) = generate_identity().unwrap();
-        assert_eq!(pairing_code(&c).len(), 6);
-        assert_eq!(fingerprint(&c), fingerprint(&c));
+        let fp = fingerprint(&c);
+        assert_eq!(fp.len(), 64);
+        assert_eq!(fp, fingerprint(&c));
     }
 }
 

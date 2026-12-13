@@ -26,7 +26,9 @@ if args.contains("--probe") {output(["permissions":permissions,"pid":ProcessInfo
 if args.contains("--serve") {
     let app=NSApplication.shared;app.setActivationPolicy(.accessory)
     guard let path=option("--socket"),let seconds=Double(option("--auto-exit-secs") ?? "86400"),seconds>0,seconds<=86400 else{fatalError("invalid server arguments")}
-    let server=NativeServer(path:path,seconds:seconds,owner:option("--owner-pid").flatMap(Int32.init) ?? 0)
+    let owner = option("--owner-pid").flatMap(Int32.init) ?? 0
+    let followOwner = args.contains("--follow-owner") && owner > 1
+    let server = NativeServer(path: path, seconds: followOwner ? nil : seconds, owner: owner)
     do {try server.serve();app.run()}catch{output(["error":String(describing:error)]);exit(1)}
     exit(0)
 }

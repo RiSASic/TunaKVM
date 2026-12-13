@@ -3,6 +3,7 @@ import {
   ArrowDownLeft,
   ArrowUpRight,
   Loader2,
+  Mic,
   RefreshCw,
   Usb,
   Volume2,
@@ -64,7 +65,11 @@ export const MediaView: React.FC = () => {
   };
 
   const renderDevices = audioDevices.filter((dev) => dev.flow === 'render');
-  const peer0 = status?.peers[0];
+  const captureDevices = audioDevices.filter((dev) => dev.flow === 'capture');
+  const selectedPeerId = useTunaKvmStore((s) => s.selectedPeerId);
+  const peer0 =
+    (selectedPeerId ? status?.peers.find((p) => p.id === selectedPeerId) : undefined) ??
+    status?.peers[0];
   const localIp = status?.listen?.split(':')[0] ?? localHost?.local_ip;
   const localName = friendlyDeviceName(
     status?.node_id ?? 'local',
@@ -188,6 +193,66 @@ export const MediaView: React.FC = () => {
                   </option>
                 ))}
               </select>
+            </div>
+          </div>
+        </div>
+
+        {/* 3. 麦克风与移动端媒体桥接状态 */}
+        <div className="rounded-xl border border-[#E5E7EB] bg-[#F9FAFB] p-4 dark:border-[#343844] dark:bg-[#1A1C22]">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5">
+              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-violet-50 text-violet-600 dark:bg-violet-500/15 dark:text-violet-300">
+                <Mic className="h-4 w-4" />
+              </div>
+              <div>
+                <div className="flex items-center gap-2 text-sm font-semibold text-[#111827] dark:text-[#F3F4F6]">
+                  <span>麦克风与移动端媒体桥接</span>
+                  <Badge tone={settings.microphone ? 'green' : 'neutral'}>
+                    {settings.microphone ? '采集开启' : '待机'}
+                  </Badge>
+                </div>
+                <div className="text-[11px] text-[#6B7280] dark:text-[#9CA3AF]">
+                  支持双向 PCM 语音桥接（桌面/Android 触控板麦克风）；采集帧 {audio?.captured_frames ?? 0} · 播放帧{' '}
+                  {audio?.rendered_frames ?? 0}
+                </div>
+              </div>
+            </div>
+            <div className="flex items-center gap-3">
+              {captureDevices.length > 0 && (
+                <select
+                  value={settings.input ?? ''}
+                  onChange={(e) =>
+                    void configureAudio({
+                      ...settings,
+                      input: e.target.value || null,
+                      send_enabled: sendEnabled,
+                      receive_enabled: receiveEnabled,
+                      mute_local_on_send: muteLocalOnSend,
+                    })
+                  }
+                  className="min-w-0 max-w-[180px] truncate rounded-md border border-[#E5E7EB] bg-[#FFFFFF] px-2.5 py-1 text-xs text-[#111827] outline-none focus:border-[#2563EB] dark:border-[#343844] dark:bg-[#23262D] dark:text-[#F3F4F6]"
+                >
+                  <option value="">默认麦克风</option>
+                  {captureDevices.map((dev) => (
+                    <option key={dev.id} value={dev.id}>
+                      {dev.name}
+                    </option>
+                  ))}
+                </select>
+              )}
+              <Switch
+                checked={Boolean(settings.microphone)}
+                disabled={!status?.listening}
+                onChange={(v) =>
+                  void configureAudio({
+                    ...settings,
+                    microphone: v,
+                    send_enabled: sendEnabled,
+                    receive_enabled: receiveEnabled,
+                    mute_local_on_send: muteLocalOnSend,
+                  })
+                }
+              />
             </div>
           </div>
         </div>

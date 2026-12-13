@@ -1,10 +1,17 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
   <uses-permission android:name="android.permission.INTERNET"/>
+  <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+  <uses-permission android:name="android.permission.CAMERA"/>
+  <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+  <uses-feature android:name="android.hardware.microphone" android:required="false"/>
+  <uses-feature android:name="android.hardware.camera" android:required="false"/>
   <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
   <uses-permission android:name="android.permission.ACCESS_WIFI_STATE"/>
   <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE"/>
   <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
   <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC"/>
+  <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK"/>
+  <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE"/>
   <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
   <application
       android:label="TunaKVM"
@@ -30,12 +37,39 @@
         android:exported="false"
         android:configChanges="orientation|screenSize|keyboardHidden"/>
     <activity
+        android:name=".EntityTargetActivity"
+        android:exported="false"
+        android:configChanges="orientation|screenSize|keyboardHidden"/>
+    <activity
+        android:name=".CameraBridgeActivity"
+        android:exported="false"
+        android:configChanges="orientation|screenSize|keyboardHidden"/>
+    <activity
+        android:name=".PenSettingsActivity"
+        android:exported="false"
+        android:configChanges="orientation|screenSize|keyboardHidden"/>
+    <activity
+        android:name=".ScreenAnnotationActivity"
+        android:exported="false"
+        android:configChanges="orientation|screenSize|keyboardHidden"/>
+    <activity
         android:name=".BridgeActivity"
         android:exported="true"
         android:configChanges="orientation|screenSize|keyboardHidden"/>
     <service
         android:name=".TunaKvmForegroundService"
         android:exported="false"
-        android:foregroundServiceType="dataSync"/>
+        android:foregroundServiceType="dataSync|mediaPlayback|microphone"/>
+    <service
+        android:name=".TunaKvmAccessibilityService"
+        android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE"
+        android:exported="false">
+      <intent-filter>
+        <action android:name="android.accessibilityservice.AccessibilityService"/>
+      </intent-filter>
+      <meta-data
+          android:name="android.accessibilityservice"
+          android:resource="@xml/tunakvm_accessibility_config"/>
+    </service>
   </application>
 </manifest>

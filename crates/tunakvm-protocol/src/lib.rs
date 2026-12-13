@@ -16,10 +16,12 @@ pub mod pairing;
 #[cfg(feature = "network")]
 pub mod transport;
 
+pub mod annotation;
 pub mod capability;
 pub mod display;
 pub mod input;
 pub mod media;
+pub mod temp_p2p;
 
 #[cfg(feature = "network")]
 pub mod discovery;

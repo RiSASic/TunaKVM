@@ -274,9 +274,9 @@ impl VideoService for NativeVideo {
         }
     }
     fn readiness(&self) -> Result<Value> {
-        let adapter = unsafe { managed_display() };
+        let adapter = unsafe { unused_managed_display() };
         let mut modes = std::collections::BTreeSet::new();
-        if let Ok(display) = unsafe { managed_display() } {
+        if let Ok(display) = &adapter {
             unsafe {
                 for index in 0..1024 {
                     let mut mode = DEVMODEW {
@@ -457,7 +457,31 @@ impl VideoService for NativeVideo {
                     std::thread::sleep(Duration::from_millis(1));
                 }
             }
-            let mut non_keyframes = 0u32;
+            let mut submitted_frames = 0u64;
+            let reusable_nv12: Option<ID3D11Texture2D> = if gpu_input && encoder.is_some() {
+                let mut nv12 = None;
+                device.CreateTexture2D(
+                    &D3D11_TEXTURE2D_DESC {
+                        Width: spec.width,
+                        Height: spec.height,
+                        MipLevels: 1,
+                        ArraySize: 1,
+                        Format: DXGI_FORMAT_NV12,
+                        SampleDesc: DXGI_SAMPLE_DESC {
+                            Count: 1,
+                            Quality: 0,
+                        },
+                        Usage: D3D11_USAGE_DEFAULT,
+                        BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+                        ..Default::default()
+                    },
+                    None,
+                    Some(&mut nv12),
+                ).ok();
+                nv12
+            } else {
+                None
+            };
             if let Some(dup)=dup.as_ref() {
                 let desc=dup.GetDesc();
                 if desc.ModeDesc.Width!=spec.width||desc.ModeDesc.Height!=spec.height {bail!("DXGI size differs from negotiated screen");}
@@ -522,12 +546,7 @@ impl VideoService for NativeVideo {
                         let mut output=Vec::new();encoder.poll(&mut output).context("hardware idle poll")?;
                         for sample in output {
                             if sample.pts_100ns==0 {continue;}
-                            if !sample.keyframe {
-                                non_keyframes+=1;
-                                anyhow::ensure!(non_keyframes<=4,"hardware encoder ignored repeated IDR requests");
-                                continue;
-                            }
-                            non_keyframes=0;hardware.store(true,Ordering::Release);
+                            hardware.store(true,Ordering::Release);
                             let mut packet=vec![if spec.codec=="hevc"{5}else{4}];
                             packet.extend(sample.pts_100ns.to_le_bytes());packet.extend(sample.bytes);
                             encoded_bytes.store(packet.len() as u64,Ordering::Relaxed);
@@ -579,30 +598,37 @@ impl VideoService for NativeVideo {
                 }
                 let mut pending;
                 if let Some(encoder) = encoder.as_mut() {
-                    // Independent IDRs allow bounded latest-frame delivery without a
-                    // missing-reference chain when a congested sink drops old frames.
-                    encoder.force_keyframe().context("request encoder IDR")?;
+                    // Request periodic IDR keyframes (every 60 frames = 1s GOP) instead of all-IDR
+                    // so 1440p/4K text stays razor-sharp at high bitrate with low encode latency.
+                    if submitted_frames % 60 == 0 {
+                        let _ = encoder.force_keyframe();
+                    }
+                    submitted_frames = submitted_frames.wrapping_add(1);
                     if gpu_input {
-                        let mut nv12 = None;
-                        device.CreateTexture2D(
-                            &D3D11_TEXTURE2D_DESC {
-                                Width: spec.width,
-                                Height: spec.height,
-                                MipLevels: 1,
-                                ArraySize: 1,
-                                Format: DXGI_FORMAT_NV12,
-                                SampleDesc: DXGI_SAMPLE_DESC {
-                                    Count: 1,
-                                    Quality: 0,
+                        let nv12 = if let Some(tex) = reusable_nv12.as_ref() {
+                            tex.clone()
+                        } else {
+                            let mut tmp = None;
+                            device.CreateTexture2D(
+                                &D3D11_TEXTURE2D_DESC {
+                                    Width: spec.width,
+                                    Height: spec.height,
+                                    MipLevels: 1,
+                                    ArraySize: 1,
+                                    Format: DXGI_FORMAT_NV12,
+                                    SampleDesc: DXGI_SAMPLE_DESC {
+                                        Count: 1,
+                                        Quality: 0,
+                                    },
+                                    Usage: D3D11_USAGE_DEFAULT,
+                                    BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+                                    ..Default::default()
                                 },
-                                Usage: D3D11_USAGE_DEFAULT,
-                                BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
-                                ..Default::default()
-                            },
-                            None,
-                            Some(&mut nv12),
-                        ).context("allocate NV12 hardware encoder texture")?;
-                        let nv12 = nv12.context("NV12 texture missing")?;
+                                None,
+                                Some(&mut tmp),
+                            ).context("allocate NV12 hardware encoder texture")?;
+                            tmp.context("NV12 texture missing")?
+                        };
                         converter
                             .as_ref()
                             .unwrap()
@@ -639,15 +665,6 @@ impl VideoService for NativeVideo {
                         if sample.pts_100ns == 0 {
                             continue;
                         }
-                        if !sample.keyframe {
-                            non_keyframes += 1;
-                            anyhow::ensure!(
-                                non_keyframes <= 4,
-                                "hardware encoder ignored repeated IDR requests"
-                            );
-                            continue;
-                        }
-                        non_keyframes = 0;
                         hardware.store(true, Ordering::Release);
                         let mut packet = vec![if spec.codec == "hevc" { 5 } else { 4 }];
                         packet.extend(sample.pts_100ns.to_le_bytes());
@@ -1017,7 +1034,7 @@ impl VideoService for NativeVideo {
         } else {
             json!({"samples":n,"min":latencies[0],"p50":latencies[n/2],"p95":latencies[(95*n).div_ceil(100)-1],"max":latencies[n-1],"definition":definition})
         };
-        json!({"capture_backend":backend,"hardware_encoder":*self.encoder_name.lock().unwrap(),"encoder_input_memory":if !self.hardware.load(Ordering::Acquire){Value::Null}else if self.gpu_input.load(Ordering::Acquire){json!("gpu_nv12_texture")}else{json!("cpu_nv12_upload")},"capture_to_present_ack_us":latency,"running":self.running.load(Ordering::Acquire),"frames":self.frames.load(Ordering::Relaxed),"overlay":OVERLAY.load(Ordering::Acquire)!=0,"last_error":*self.error.lock().unwrap(),"codec":*self.codec.lock().unwrap(),"hardware_encoding":self.hardware.load(Ordering::Acquire),"hardware_decoding":self.hardware_decode.load(Ordering::Acquire),"intra_only":true,"last_frame_hash":*self.last_frame_hash.lock().unwrap(),"frame_work_us":self.frame_work_us.load(Ordering::Relaxed),"encoded_bytes":self.encoded_bytes.load(Ordering::Relaxed)})
+        json!({"capture_backend":backend,"hardware_encoder":*self.encoder_name.lock().unwrap(),"encoder_input_memory":if !self.hardware.load(Ordering::Acquire){Value::Null}else if self.gpu_input.load(Ordering::Acquire){json!("gpu_nv12_texture")}else{json!("cpu_nv12_upload")},"capture_to_present_ack_us":latency,"running":self.running.load(Ordering::Acquire),"frames":self.frames.load(Ordering::Relaxed),"overlay":OVERLAY.load(Ordering::Acquire)!=0,"last_error":*self.error.lock().unwrap(),"codec":*self.codec.lock().unwrap(),"hardware_encoding":self.hardware.load(Ordering::Acquire),"hardware_decoding":self.hardware_decode.load(Ordering::Acquire),"intra_only":false,"last_frame_hash":*self.last_frame_hash.lock().unwrap(),"frame_work_us":self.frame_work_us.load(Ordering::Relaxed),"encoded_bytes":self.encoded_bytes.load(Ordering::Relaxed)})
     }
 }
 impl Drop for NativeVideo {
@@ -1289,42 +1306,50 @@ unsafe fn duplication(
 fn text(wide: &[u16]) -> String {
     String::from_utf16_lossy(&wide[..wide.iter().position(|c| *c == 0).unwrap_or(wide.len())])
 }
-unsafe fn managed_display() -> Result<DISPLAY_DEVICEW> {
+fn managed_outputs() -> Vec<DISPLAY_DEVICEW> {
+    let mut outputs = Vec::new();
     for i in 0..64 {
         let mut display = DISPLAY_DEVICEW {
             cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32,
             ..Default::default()
         };
-        if !EnumDisplayDevicesW(None, i, &mut display, 0).as_bool() {
+        if !unsafe { EnumDisplayDevicesW(None, i, &mut display, 0) }.as_bool() {
             break;
         }
         if text(&display.DeviceString) == "Virtual Display Driver" {
-            return Ok(display);
+            outputs.push(display);
         }
     }
-    bail!("compatible signed MttVDD IddCx driver missing; run docs/install_virtual_display.ps1 as administrator; coop remains available")
+    outputs
 }
+
 unsafe fn unused_managed_display() -> Result<DISPLAY_DEVICEW> {
-    for i in 0..64 {
-        let mut d = DISPLAY_DEVICEW {
-            cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32,
-            ..Default::default()
-        };
-        if !EnumDisplayDevicesW(None, i, &mut d, 0).as_bool() {
-            break;
-        }
-        if text(&d.DeviceString) == "Virtual Display Driver"
-            && (d.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP).0 == 0
-        {
-            return Ok(d);
-        }
+    let outputs = managed_outputs();
+    if outputs.is_empty() {
+        bail!("MttVDD adapter not detected; verify compatibility and driver signature before installation");
     }
-    bail!("no unoccupied MttVDD output available")
+    outputs.into_iter()
+        .find(|d| (d.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP).0 == 0)
+        .context("no unoccupied MttVDD output available")
 }
+
+// A display name can be reused after a hotplug. Verify the adapter key too.
+pub(super) fn idle_outputs() -> Vec<(String, String)> {
+    managed_outputs().into_iter()
+        .filter(|d| (d.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP).0 == 0)
+        .map(|d| (text(&d.DeviceName), text(&d.DeviceKey)))
+        .collect()
+}
+
+pub(super) fn lease_path(audio: &std::path::Path, name: &str) -> std::path::PathBuf {
+    let suffix: String = name.chars().filter(char::is_ascii_alphanumeric).collect();
+    audio.with_extension(format!("{suffix}.lease"))
+}
+
 struct Extension {
     name: Vec<u16>,
-    old: DEVMODEW,
-    attached: bool,
+    adapter_key: String,
+    lease: Option<std::path::PathBuf>,
 }
 impl Extension {
     unsafe fn activate(spec: &VideoSpec) -> Result<Self> {
@@ -1334,19 +1359,7 @@ impl Extension {
         if (display.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP).0 != 0 {
             bail!("managed virtual display is already in use; detach it before takeover");
         }
-        let mut old = DEVMODEW {
-            dmSize: std::mem::size_of::<DEVMODEW>() as u16,
-            ..Default::default()
-        };
-        if !EnumDisplaySettingsW(PCWSTR(name.as_ptr()), ENUM_REGISTRY_SETTINGS, &mut old).as_bool()
-        {
-            bail!("virtual display mode unavailable");
-        }
-        let extension = Self {
-            name,
-            old,
-            attached: false,
-        };
+        let adapter_key = text(&display.DeviceKey);
         let screens = super::input::topology()?;
         let left = screens.iter().map(|s| s.rect[0]).min().unwrap_or(0);
         let top = screens.iter().map(|s| s.rect[1]).min().unwrap_or(0);
@@ -1359,7 +1372,7 @@ impl Extension {
         let mut found = false;
         for index in 0..1024 {
             if !EnumDisplaySettingsW(
-                PCWSTR(extension.name.as_ptr()),
+                PCWSTR(name.as_ptr()),
                 ENUM_DISPLAY_SETTINGS_MODE(index),
                 &mut mode,
             )
@@ -1396,43 +1409,52 @@ impl Extension {
         };
         mode.dmFields =
             DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY | DM_BITSPERPEL;
+        // The watchdog must see a claim before the first topology mutation.
+        let lease = std::env::var_os("TUNAKVM_AUDIO_RECOVERY")
+            .map(|audio| lease_path(std::path::Path::new(&audio), &text(&name)));
+        if let Some(path) = &lease {
+            use std::io::Write;
+            let mut marker = std::fs::OpenOptions::new().create_new(true).write(true).open(path)?;
+            marker.write_all(adapter_key.as_bytes())?;
+            marker.sync_all()?;
+        }
         let code = ChangeDisplaySettingsExW(
-            PCWSTR(extension.name.as_ptr()),
+            PCWSTR(name.as_ptr()),
             Some(&mode),
             None,
             CDS_UPDATEREGISTRY | CDS_NORESET,
             None,
         );
         if code != DISP_CHANGE_SUCCESSFUL {
+            if let Some(path) = &lease {
+                let _ = std::fs::remove_file(path);
+            }
             bail!("virtual display activation failed: {}", code.0);
         }
+        let extension = Self { name, adapter_key, lease };
         let committed = ChangeDisplaySettingsExW(None, None, None, CDS_TYPE(0), None);
         if committed != DISP_CHANGE_SUCCESSFUL {
             bail!("virtual display topology commit failed: {}", committed.0);
         }
-        Ok(extension)
+        let expected = text(&extension.name);
+        for _ in 0..20 {
+            if super::input::topology()?.iter().any(|m| {
+                m.name == expected && !m.primary && m.physical == [spec.width, spec.height]
+                    && screens.iter().all(|before| before.name != m.name && before.rect != m.rect)
+            }) {
+                return Ok(extension);
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        bail!("independent extended desktop not confirmed")
     }
 }
 impl Drop for Extension {
     fn drop(&mut self) {
-        unsafe {
-            let mut mode = self.old;
-            if !self.attached {
-                mode.dmPelsWidth = 0;
-                mode.dmPelsHeight = 0;
-                mode.dmFields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT;
-            }
-            let code = ChangeDisplaySettingsExW(
-                PCWSTR(self.name.as_ptr()),
-                Some(&mode),
-                None,
-                CDS_UPDATEREGISTRY | CDS_NORESET,
-                None,
-            );
-            let committed = ChangeDisplaySettingsExW(None, None, None, CDS_TYPE(0), None);
-            if code != DISP_CHANGE_SUCCESSFUL || committed != DISP_CHANGE_SUCCESSFUL {
-                tracing::error!(event = "restore_virtual_display", code = code.0);
-            }
+        if let Err(error) = detach_managed_display(&text(&self.name), &self.adapter_key) {
+            tracing::error!(event = "restore_virtual_display", %error);
+        } else if let Some(path) = &self.lease {
+            let _ = std::fs::remove_file(path);
         }
     }
 }
@@ -1526,21 +1548,16 @@ mod compression_tests {
     }
 }
 
-/// Watchdog snapshots an inactive output before allowing the daemon to acquire it.
-pub fn idle_managed_display_name() -> Result<String> {
+pub(super) fn detach_managed_display(name: &str, key: &str) -> Result<()> {
     unsafe {
-        let d = managed_display()?;
-        if (d.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP).0 != 0 {
-            bail!("virtual display already active");
+        let d = managed_outputs().into_iter()
+            .find(|d| text(&d.DeviceName) == name && text(&d.DeviceKey) == key)
+            .context("managed display identity changed")?;
+        if (d.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP).0 == 0 {
+            return Ok(());
         }
-        Ok(text(&d.DeviceName))
-    }
-}
-pub fn detach_managed_display(name: &str) -> Result<()> {
-    unsafe {
-        let d = managed_display()?;
-        if text(&d.DeviceName) != name {
-            bail!("managed display identity changed");
+        if (d.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE).0 != 0 {
+            bail!("refusing to detach primary display");
         }
         let mut mode = DEVMODEW {
             dmSize: std::mem::size_of::<DEVMODEW>() as u16,

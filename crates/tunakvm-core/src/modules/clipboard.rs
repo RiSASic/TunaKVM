@@ -179,6 +179,8 @@ impl App {
     pub async fn file_streams(self: Arc<Self>, connection: quinn::Connection) -> Result<()> {
         loop {
             let (mut tx, mut rx) = connection.accept_bi().await?;
+            let id = tunakvm_protocol::transport::peer_fingerprint(&connection)?;
+            if !self.server_allows(&id, "allow_file") { continue; }
             let a = self.clone();
             let c = connection.clone();
             tokio::spawn(async move {
@@ -190,6 +192,7 @@ impl App {
                     )
                     .await??;
                     if value["channel"] == "usb" {
+                        anyhow::ensure!(a.server_allows(&id, "local_only"), "USB unavailable");
                         let _permit = a.usb.tunnels.clone().acquire_owned().await?;
                         return a
                             .serve_usb_tunnel(

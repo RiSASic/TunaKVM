@@ -6,13 +6,14 @@ plugins {
 android {
     namespace = "org.tunakvm.bridge"
     compileSdk = 35
+    buildFeatures { buildConfig = true }
 
     defaultConfig {
         applicationId = "org.tunakvm.bridge"
         minSdk = 26
         targetSdk = 35
-        versionCode = 202
-        versionName = "0.0.2"
+        versionCode = 208
+        versionName = "0.0.3-dev-alpha3"
     }
 
     signingConfigs {

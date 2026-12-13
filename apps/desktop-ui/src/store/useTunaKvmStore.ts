@@ -79,6 +79,7 @@ interface TunaKvmStore {
   pairModalOpen: boolean;
 
   stitchSide: StitchSide;
+  selectedPeerId: string | null;
   autoEdgeSwitch: boolean;
   permissions: LocalPermissions;
   deviceAliases: Record<string, string>;
@@ -114,6 +115,7 @@ interface TunaKvmStore {
   setTheme: (theme: ThemeMode) => void;
   setTransferPopoverOpen: (open: boolean) => void;
   setPairModalOpen: (open: boolean) => void;
+  setSelectedPeerId: (id: string | null) => void;
 
   setPeerEdge: (peerId: string | null, side: StitchSide) => Promise<void>;
   setAutoEdgeSwitch: (auto: boolean) => void;
@@ -210,6 +212,7 @@ export const useTunaKvmStore = create<TunaKvmStore>((set, get) => ({
   pairModalOpen: false,
 
   stitchSide: loadJson<StitchSide>('tunakvm_stitch_side', 'right'),
+  selectedPeerId: loadJson<string | null>('tunakvm_selected_peer', null),
   autoEdgeSwitch: loadJson<boolean>('tunakvm_auto_edge', true),
   permissions: loadJson<LocalPermissions>('tunakvm_permissions', DEFAULT_PERMS),
   deviceAliases: loadJson<Record<string, string>>('tunakvm_device_aliases', {}),
@@ -251,6 +254,12 @@ export const useTunaKvmStore = create<TunaKvmStore>((set, get) => ({
 
   setTransferPopoverOpen: (open) => set({ transferPopoverOpen: open }),
   setPairModalOpen: (open) => set({ pairModalOpen: open }),
+  setSelectedPeerId: (id) => {
+    saveJson('tunakvm_selected_peer', id);
+    const topo = get().topology;
+    const edge = id ? topo?.peers.find((p) => p.node_id === id)?.edge : undefined;
+    set(edge ? { selectedPeerId: id, stitchSide: edge } : { selectedPeerId: id });
+  },
 
   setPeerEdge: async (peerId, side) => {
     const curMode = get().modeStatus?.mode ?? get().status?.mode?.mode ?? 'coop';
@@ -269,7 +278,7 @@ export const useTunaKvmStore = create<TunaKvmStore>((set, get) => ({
       bottom: '下方',
     };
 
-    const targetPeerId = peerId ?? get().status?.peers[0]?.id ?? null;
+    const targetPeerId = peerId ?? get().selectedPeerId ?? get().status?.peers[0]?.id ?? null;
     if (targetPeerId) {
       try {
         await client.rpc('topology.set_peer_edge', {
@@ -419,7 +428,15 @@ export const useTunaKvmStore = create<TunaKvmStore>((set, get) => ({
       const aliases = get().deviceAliases;
       const localHost = get().localHost;
       const localIp = status.listen?.split(':')[0] ?? localHost?.local_ip;
-      const peer0 = status.peers[0];
+      const curSelected = get().selectedPeerId;
+      const peer0 =
+        (curSelected ? status.peers.find((p) => p.id === curSelected) : undefined) ??
+        (status.focus !== 'local' ? status.peers.find((p) => p.id === status.focus) : undefined) ??
+        status.peers[0];
+      if (peer0 && peer0.id !== curSelected) {
+        saveJson('tunakvm_selected_peer', peer0.id);
+        set({ selectedPeerId: peer0.id });
+      }
       const peer0Ip = peer0?.address.split(':')[0];
       const localName = friendlyDeviceName(
         status.node_id,
@@ -538,7 +555,10 @@ export const useTunaKvmStore = create<TunaKvmStore>((set, get) => ({
         client.rpc<{ mode: KeyboardMappingMode }>('keyboard.mapping.get').catch(() => null),
       ]);
 
-      const peerEdge = topology.peers[0]?.edge;
+      const curSel = get().selectedPeerId;
+      const activeTopoPeer =
+        (curSel ? topology.peers.find((p) => p.node_id === curSel) : undefined) ?? topology.peers[0];
+      const peerEdge = activeTopoPeer?.edge;
       set({
         status,
         modeStatus: modeStatus ?? status.mode ?? null,
@@ -679,6 +699,7 @@ export const useTunaKvmStore = create<TunaKvmStore>((set, get) => ({
       await get().pollFast();
       get().pushToast('info', '已停止该屏幕推流');
     } catch (e) {
+      await get().refreshDisplayMatrix().catch(() => {});
       get().pushToast('error', '停止屏幕推流失败', String(e));
     }
   },

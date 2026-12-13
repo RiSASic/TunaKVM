@@ -372,7 +372,10 @@ impl Native {
             {
                 hooks.scene_hotkeys.push(id);
             } else {
-                eprintln!("warning: scene hotkey {} already registered; skipping", key.name);
+                eprintln!(
+                    "warning: scene hotkey {} already registered; skipping",
+                    key.name
+                );
             }
         }
         WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION)
@@ -494,6 +497,9 @@ impl Desktop for Native {
         if unsafe { GetCurrentThreadId() } != self.thread_id.load(Ordering::SeqCst) {
             return self.invoke(NativeAction::Focus(active));
         }
+        // Dwell belongs to one focus lease. Never carry a pending crossing
+        // through ClipCursor capture or release on this hook thread.
+        EDGE.with(|edge| *edge.borrow_mut() = None);
         if active && self.latched.load(Ordering::SeqCst) {
             bail!("emergency latch active; restart daemon to re-enable capture");
         }
@@ -543,6 +549,21 @@ impl Desktop for Native {
             }
         }
         Ok(())
+    }
+    fn inject_mapped(
+        &self,
+        frame: &tunakvm_protocol::input::InputFrame,
+        bounds: Option<[i32; 4]>,
+    ) -> Result<()> {
+        if matches!(frame, tunakvm_protocol::input::InputFrame::InputPen { .. }) {
+            frame.validate()?;
+            let mut pen = PEN.lock().unwrap();
+            anyhow::ensure!(!self.latched.load(Ordering::SeqCst), "emergency latch");
+            pen.send(frame, bounds)?;
+            self.count.fetch_add(1, Ordering::Relaxed);
+            return Ok(());
+        }
+        self.inject_unified(frame)
     }
     fn inject_unified(&self, frame: &tunakvm_protocol::input::InputFrame) -> Result<()> {
         use tunakvm_protocol::input::InputFrame;
@@ -698,6 +719,7 @@ impl Desktop for Native {
         if unsafe { GetCurrentThreadId() } != self.thread_id.load(Ordering::SeqCst) {
             return self.invoke(NativeAction::Release);
         }
+        PEN.lock().unwrap().reset();
         self.forwarding.store(false, Ordering::SeqCst);
         let mut held = self.held.lock().unwrap();
         let mut errors = Vec::new();
@@ -1065,10 +1087,10 @@ unsafe fn edge_check(n: &Native, p: POINT) {
         .unwrap()
         .iter()
         .find(|edge| match edge.as_str() {
-            "left" => p.x <= left,
-            "right" => p.x >= right - 1,
-            "top" => p.y <= top,
-            "bottom" => p.y >= bottom - 1,
+            "left" => p.x <= left + 1,
+            "right" => p.x >= right - 2,
+            "top" => p.y <= top + 1,
+            "bottom" => p.y >= bottom - 2,
             _ => false,
         })
         .cloned();
@@ -1381,4 +1403,115 @@ fn disable_thread_ime() -> Result<()> {
         }
         Ok(())
     })
+}
+
+// Only one pen is active. Destroying the synthetic device also ends any
+// outstanding contact on focus loss or emergency release.
+struct PenDevice {
+    handle: usize,
+    contact: bool,
+}
+static PEN: Mutex<PenDevice> = Mutex::new(PenDevice {
+    handle: 0,
+    contact: false,
+});
+impl PenDevice {
+    fn reset(&mut self) {
+        use windows::Win32::UI::Controls::*;
+        if self.handle != 0 {
+            unsafe {
+                DestroySyntheticPointerDevice(HSYNTHETICPOINTERDEVICE(self.handle as _));
+            }
+            self.handle = 0;
+        }
+        self.contact = false;
+    }
+    fn send(
+        &mut self,
+        frame: &tunakvm_protocol::input::InputFrame,
+        bounds: Option<[i32; 4]>,
+    ) -> Result<()> {
+        use windows::Win32::UI::{Controls::*, Input::Pointer::*};
+        let tunakvm_protocol::input::InputFrame::InputPen {
+            x,
+            y,
+            pressure,
+            tilt_x,
+            tilt_y,
+            hover,
+            tip_down,
+            rotation,
+            buttons,
+            eraser,
+            ..
+        } = *frame
+        else {
+            bail!("expected pen")
+        };
+        let [l, t, r, b] = bounds.unwrap_or_else(|| unsafe {
+            [
+                0,
+                0,
+                GetSystemMetrics(SM_CXSCREEN),
+                GetSystemMetrics(SM_CYSCREEN),
+            ]
+        });
+        anyhow::ensure!(r > l && b > t, "invalid pen bounds");
+        let down = tip_down.unwrap_or(!hover && pressure > 0.);
+        if !down && !hover && !self.contact {
+            self.reset();
+            return Ok(());
+        }
+        if self.handle == 0 {
+            self.handle = unsafe { CreateSyntheticPointerDevice(PT_PEN, 1, POINTER_FEEDBACK_NONE)? }
+                .0 as usize;
+        }
+        let mut pen = POINTER_PEN_INFO::default();
+        let pi = &mut pen.pointerInfo;
+        pi.pointerType = PT_PEN;
+        pi.pointerId = 1;
+        pi.ptPixelLocation = POINT {
+            x: l + ((r - l - 1) as f64 * x).round() as i32,
+            y: t + ((b - t - 1) as f64 * y).round() as i32,
+        };
+        pi.pointerFlags = match (self.contact, down) {
+            (true, false) => POINTER_FLAG_UP,
+            (false, false) => POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE,
+            (prev, true) => {
+                (if prev {
+                    POINTER_FLAG_UPDATE
+                } else {
+                    POINTER_FLAG_DOWN
+                }) | POINTER_FLAG_INRANGE
+                    | POINTER_FLAG_INCONTACT
+            }
+        };
+        pen.penMask = PEN_MASK_PRESSURE | PEN_MASK_TILT_X | PEN_MASK_TILT_Y;
+        pen.pressure = if down {
+            (pressure * 1024.).round() as u32
+        } else {
+            0
+        };
+        if let Some(angle) = rotation {
+            pen.penMask |= PEN_MASK_ROTATION;
+            pen.rotation = angle.round().rem_euclid(360.) as u32;
+        }
+        pen.tiltX = tilt_x.round() as i32;
+        pen.tiltY = tilt_y.round() as i32;
+        if eraser {
+            pen.penFlags |= PEN_FLAG_ERASER | PEN_FLAG_INVERTED;
+        }
+        if buttons & 32 != 0 {
+            pen.penFlags |= PEN_FLAG_BARREL;
+        }
+        let info = POINTER_TYPE_INFO {
+            r#type: PT_PEN,
+            Anonymous: POINTER_TYPE_INFO_0 { penInfo: pen },
+        };
+        unsafe {
+            InjectSyntheticPointerInput(HSYNTHETICPOINTERDEVICE(self.handle as _), &[info])?;
+        }
+        self.contact = down;
+        Ok(())
+    }
 }

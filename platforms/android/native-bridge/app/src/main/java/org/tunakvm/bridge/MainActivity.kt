@@ -1,752 +1,890 @@
 package org.tunakvm.bridge
 
+import android.Manifest
 import android.app.Activity
+import android.app.AlertDialog
+import android.app.NotificationManager
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
-import android.os.Handler
-import android.os.Looper
-import android.text.InputType
-import android.util.Log
+import android.os.PowerManager
+import android.provider.Settings
 import android.view.Gravity
 import android.view.View
 import android.widget.*
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
-import java.net.HttpURLConnection
-import java.net.URL
 
+/**
+ * TunaKVM v0.0.3-dev-alpha2 Android 产品级主界面：
+ * - 极简中性灰/石墨色/纯白深浅自适应设计，仅主操作使用统一蓝 (#2563EB)
+ * - 平板横屏自动切换双栏导航（左导航栏 + 右主内容区），手机自动切换紧凑底部标签栏
+ * - 五大清晰模块：设备 · 工作空间 · 媒体 · 文件 · 权限与设置
+ */
 class MainActivity : Activity() {
-    private lateinit var ipInput: EditText
-    private lateinit var portInput: EditText
-    private lateinit var keyInput: EditText
-    private lateinit var aliasInput: EditText
-    private lateinit var pairBtn: Button
-    private lateinit var scanBtn: Button
-    private lateinit var diagToggleBtn: Button
-    private lateinit var diagText: TextView
-    private lateinit var statusBanner: TextView
-    private lateinit var identityLabel: TextView
-    private lateinit var discoveredBox: LinearLayout
-    private lateinit var savedHostsBox: LinearLayout
-    private lateinit var groupCardBox: LinearLayout
-    private lateinit var updateBannerBtn: Button
-    private var preferredMode: String = "tablet"
-    private var lastDiagSummary: String = ""
-    private val updateHandler = Handler(Looper.getMainLooper())
-    private val periodicUpdateTask = object : Runnable {
-        override fun run() {
-            checkGithubUpdate(manual = false)
-            updateHandler.postDelayed(this, 6L * 60L * 60L * 1000L)
-        }
+    private enum class Tab(val label: String) {
+        DEVICES("设备"),
+        WORKSPACES("工作空间"),
+        MEDIA("媒体"),
+        FILES("文件"),
+        SETTINGS("权限与设置")
     }
+
+    private var activeTab = Tab.DEVICES
+    private var selectedHostFp: String = ""
+    private var statusMessage: String = "就绪"
+    private lateinit var contentContainer: FrameLayout
+    private lateinit var navButtons: MutableMap<Tab, Button>
+
+    private var isDark = false
+    private val bgMain get() = if (isDark) Color.parseColor("#111318") else Color.parseColor("#F5F6F8")
+    private val bgNav get() = if (isDark) Color.parseColor("#161920") else Color.parseColor("#FFFFFF")
+    private val bgCard get() = if (isDark) Color.parseColor("#1C2029") else Color.parseColor("#FFFFFF")
+    private val bgSub get() = if (isDark) Color.parseColor("#232834") else Color.parseColor("#F1F3F6")
+    private val borderCol get() = if (isDark) Color.parseColor("#2A303D") else Color.parseColor("#E2E6EC")
+    private val textPrimary get() = if (isDark) Color.parseColor("#F3F4F6") else Color.parseColor("#111827")
+    private val textMuted get() = if (isDark) Color.parseColor("#9CA3AF") else Color.parseColor("#6B7280")
+    private val accentBlue = Color.parseColor("#2563EB")
+    private val statusGreen = Color.parseColor("#10B981")
+    private val statusAmber = Color.parseColor("#D97706")
+    private val statusRed = Color.parseColor("#EF4444")
+
+    private val stateListener: () -> Unit = { renderActiveTab() }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-
-        // 自动检测屏幕最小宽度：>= 600dp 默认推荐平板显示终端，否则推荐手机遥控终端
-        preferredMode = if (resources.configuration.smallestScreenWidthDp >= 600) "tablet" else "phone"
-
-        setContentView(buildRootView())
-
-        // 幂等初始化本机身份并显示本机指纹
-        Thread {
-            runCatching {
-                HostStore.identityDir(this)
-                val fp = HostStore.localFingerprint(this)
-                Log.i("TunaKVM", "ANDROID_IDENTITY_AND_JNI_READY fp=${fp.take(12)}")
-                runOnUiThread {
-                    if (fp.isNotEmpty()) {
-                        identityLabel.text = "本机指纹：${fp.take(16)}…（独立设备证书）"
-                    }
-                }
-            }.onFailure {
-                Log.e("TunaKVM", "JNI init failed", it)
-                runOnUiThread {
-                    statusBanner.text = "原生组件初始化失败：${it.message}"
-                }
-            }
-        }.start()
-
-        refreshSavedHosts()
-        refreshGroupPanel()
-        updateHandler.postDelayed(periodicUpdateTask, 3000L)
-    }
-
-    override fun onDestroy() {
-        updateHandler.removeCallbacks(periodicUpdateTask)
-        super.onDestroy()
+        isDark = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+        HostStore.identityDir(this)
+        val saved = HostStore.list(this)
+        selectedHostFp = HostStore.getLastConnected(this)?.fingerprint.orEmpty().ifBlank { saved.firstOrNull()?.fingerprint.orEmpty() }
+        navButtons = mutableMapOf()
+        setContentView(buildShell())
+        renderActiveTab()
     }
 
     override fun onResume() {
         super.onResume()
-        refreshSavedHosts()
-        refreshGroupPanel()
+        EntityControlManager.addListener(stateListener)
+        MediaBridgeManager.addListener(stateListener)
+        renderActiveTab()
+    }
+
+    override fun onPause() {
+        EntityControlManager.removeListener(stateListener)
+        MediaBridgeManager.removeListener(stateListener)
+        super.onPause()
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        isDark = (newConfig.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+        navButtons = mutableMapOf()
+        setContentView(buildShell())
+        renderActiveTab()
     }
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
-    private fun roundedBg(fill: Int, stroke: Int = Color.TRANSPARENT, radiusDp: Int = 12): GradientDrawable {
-        return GradientDrawable().apply {
+    private fun boxDrawable(fill: Int, stroke: Int = Color.TRANSPARENT, r: Int = 12): GradientDrawable =
+        GradientDrawable().apply {
             setColor(fill)
-            cornerRadius = dp(radiusDp).toFloat()
+            cornerRadius = dp(r).toFloat()
             if (stroke != Color.TRANSPARENT) setStroke(dp(1), stroke)
         }
+
+    private fun currentHost(): SavedHost? {
+        val all = HostStore.list(this)
+        if (all.isEmpty()) return null
+        return all.firstOrNull { it.fingerprint == selectedHostFp } ?: all.first().also {
+            selectedHostFp = it.fingerprint
+        }
     }
 
-    private fun buildRootView(): View {
-        val scroll = ScrollView(this).apply {
-            setBackgroundColor(Color.parseColor("#F5F7FA"))
-            isFillViewport = true
-        }
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(20), dp(16), dp(28))
-        }
-        scroll.addView(root)
+    private fun buildShell(): View {
+        val widthDp = resources.configuration.screenWidthDp
+        val wideLayout = widthDp >= 680
 
-        // 顶部标题栏
-        val header = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = roundedBg(Color.parseColor("#2563EB"), radiusDp = 16)
-            setPadding(dp(18), dp(18), dp(18), dp(18))
-        }
-        header.addView(TextView(this).apply {
-            text = "TunaKVM"
-            setTextColor(Color.WHITE)
-            textSize = 22f
-            typeface = Typeface.DEFAULT_BOLD
-        })
-        header.addView(TextView(this).apply {
-            text = if (preferredMode == "tablet") {
-                "当前设备适配：平板显示终端（无线扩展屏 / 全屏接管 / 手写笔）"
-            } else {
-                "当前设备适配：手机遥控终端（远程触控板 / 组合键 / 文本直传）"
+        return if (wideLayout) {
+            LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                setBackgroundColor(bgMain)
+
+                val rail = LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setBackgroundColor(bgNav)
+                    setPadding(dp(14), dp(20), dp(14), dp(16))
+                }
+                rail.addView(TextView(this@MainActivity).apply {
+                    text = "TunaKVM"
+                    textSize = 18f
+                    typeface = Typeface.DEFAULT_BOLD
+                    setTextColor(textPrimary)
+                    setPadding(dp(8), 0, 0, dp(2))
+                })
+                rail.addView(TextView(this@MainActivity).apply {
+                    text = "v0.0.3-dev-alpha2"
+                    textSize = 11f
+                    setTextColor(textMuted)
+                    setPadding(dp(8), 0, 0, dp(18))
+                })
+                Tab.entries.forEach { tab ->
+                    val btn = makeNavBtn(tab, true)
+                    navButtons[tab] = btn
+                    rail.addView(btn, LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply { bottomMargin = dp(6) })
+                }
+
+                addView(rail, LinearLayout.LayoutParams(dp(208), LinearLayout.LayoutParams.MATCH_PARENT))
+                addView(View(this@MainActivity).apply { setBackgroundColor(borderCol) }, LinearLayout.LayoutParams(dp(1), LinearLayout.LayoutParams.MATCH_PARENT))
+
+                contentContainer = FrameLayout(this@MainActivity).apply { setBackgroundColor(bgMain) }
+                addView(contentContainer, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
             }
-            setTextColor(Color.parseColor("#DBEAFE"))
-            textSize = 12f
-            setPadding(0, dp(4), 0, 0)
+        } else {
+            LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setBackgroundColor(bgMain)
+
+                val header = LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setBackgroundColor(bgNav)
+                    setPadding(dp(16), dp(14), dp(16), dp(12))
+                }
+                header.addView(TextView(this@MainActivity).apply {
+                    text = "TunaKVM"
+                    textSize = 17f
+                    typeface = Typeface.DEFAULT_BOLD
+                    setTextColor(textPrimary)
+                }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                header.addView(TextView(this@MainActivity).apply {
+                    text = "alpha2"
+                    textSize = 11f
+                    setTextColor(textMuted)
+                })
+                addView(header)
+                addView(View(this@MainActivity).apply { setBackgroundColor(borderCol) }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(1)))
+
+                contentContainer = FrameLayout(this@MainActivity).apply { setBackgroundColor(bgMain) }
+                addView(contentContainer, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+
+                addView(View(this@MainActivity).apply { setBackgroundColor(borderCol) }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(1)))
+                val bottomBar = LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    setBackgroundColor(bgNav)
+                    setPadding(dp(6), dp(6), dp(6), dp(8))
+                }
+                Tab.entries.forEach { tab ->
+                    val btn = makeNavBtn(tab, false)
+                    navButtons[tab] = btn
+                    bottomBar.addView(btn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                }
+                addView(bottomBar)
+            }
+        }
+    }
+
+    private fun makeNavBtn(tab: Tab, isRail: Boolean): Button = Button(this).apply {
+        text = tab.label
+        isAllCaps = false
+        textSize = if (isRail) 13f else 11f
+        gravity = if (isRail) (Gravity.START or Gravity.CENTER_VERTICAL) else Gravity.CENTER
+        setPadding(dp(if (isRail) 14 else 4), dp(10), dp(if (isRail) 14 else 4), dp(10))
+        setOnClickListener {
+            activeTab = tab
+            renderActiveTab()
+        }
+    }
+
+    private fun refreshNavHighlight() {
+        navButtons.forEach { (tab, btn) ->
+            val selected = tab == activeTab
+            btn.background = boxDrawable(
+                if (selected) (if (isDark) Color.parseColor("#1D3557") else Color.parseColor("#EFF6FF")) else Color.TRANSPARENT,
+                r = 10
+            )
+            btn.setTextColor(if (selected) accentBlue else textMuted)
+            btn.typeface = if (selected) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+        }
+    }
+
+    private fun renderActiveTab() {
+        refreshNavHighlight()
+        contentContainer.removeAllViews()
+        val scroll = ScrollView(this).apply { isFillViewport = true }
+        val page = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(18), dp(20), dp(24))
+        }
+        when (activeTab) {
+            Tab.DEVICES -> renderDevicesTab(page)
+            Tab.WORKSPACES -> renderWorkspacesTab(page)
+            Tab.MEDIA -> renderMediaTab(page)
+            Tab.FILES -> renderFilesTab(page)
+            Tab.SETTINGS -> renderSettingsTab(page)
+        }
+        scroll.addView(page)
+        contentContainer.addView(scroll, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.MATCH_PARENT
+        ))
+    }
+
+    private fun sectionTitle(title: String, subtitle: String? = null): View = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(0, 0, 0, dp(12))
+        addView(TextView(this@MainActivity).apply {
+            text = title
+            textSize = 18f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(textPrimary)
         })
-        identityLabel = TextView(this).apply {
-            text = "本机指纹：初始化中…"
-            setTextColor(Color.parseColor("#BFDBFE"))
-            textSize = 11f
-            setPadding(0, dp(4), 0, 0)
+        if (!subtitle.isNullOrBlank()) {
+            addView(TextView(this@MainActivity).apply {
+                text = subtitle
+                textSize = 12f
+                setTextColor(textMuted)
+                setPadding(0, dp(3), 0, 0)
+            })
         }
-        header.addView(identityLabel)
-        updateBannerBtn = Button(this).apply {
-            text = "v0.0.2 · 检查 GitHub 更新"
-            isAllCaps = false
-            textSize = 11f
-            setTextColor(Color.WHITE)
-            background = roundedBg(Color.parseColor("#1D4ED8"), Color.parseColor("#60A5FA"), 8)
-            setOnClickListener { checkGithubUpdate(manual = true) }
-        }
-        header.addView(updateBannerBtn, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.WRAP_CONTENT,
-            dp(32)
-        ).apply { topMargin = dp(8) })
-        root.addView(header, LinearLayout.LayoutParams(
+    }
+
+    private fun card(content: LinearLayout.() -> Unit): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        background = boxDrawable(bgCard, borderCol, 12)
+        setPadding(dp(16), dp(14), dp(16), dp(14))
+        layoutParams = LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT,
             LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply { bottomMargin = dp(14) })
+        ).apply { bottomMargin = dp(12) }
+        content()
+    }
 
-        // 状态提示条
-        statusBanner = TextView(this).apply {
-            text = "就绪：点击「扫描局域网」或输入任意电脑 IP 与连接密钥进行 SPAKE2 配对"
-            textSize = 12f
-            setTextColor(Color.parseColor("#1E40AF"))
-            background = roundedBg(Color.parseColor("#EFF6FF"), Color.parseColor("#BFDBFE"), 10)
-            setPadding(dp(12), dp(10), dp(12), dp(10))
-        }
-        root.addView(statusBanner, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply { bottomMargin = dp(14) })
+    private fun primaryBtn(label: String, onClick: () -> Unit): Button = Button(this).apply {
+        text = label
+        isAllCaps = false
+        textSize = 12f
+        setTextColor(Color.WHITE)
+        background = boxDrawable(accentBlue, r = 8)
+        setPadding(dp(14), dp(8), dp(14), dp(8))
+        setOnClickListener { onClick() }
+    }
 
-        // 局域网自动发现卡片
-        val scanCard = makeCard("局域网自动发现（多路径子网广播 + 已知地址缓存）")
-        val scanRow = LinearLayout(this).apply {
+    private fun secondaryBtn(label: String, onClick: () -> Unit): Button = Button(this).apply {
+        text = label
+        isAllCaps = false
+        textSize = 12f
+        setTextColor(textPrimary)
+        background = boxDrawable(bgSub, borderCol, 8)
+        setPadding(dp(14), dp(8), dp(14), dp(8))
+        setOnClickListener { onClick() }
+    }
+
+    private fun pill(text: String, color: Int): TextView = TextView(this).apply {
+        this.text = text
+        textSize = 11f
+        setTextColor(color)
+        background = boxDrawable(Color.argb(28, Color.red(color), Color.green(color), Color.blue(color)), r = 6)
+        setPadding(dp(8), dp(3), dp(8), dp(3))
+    }
+
+    // ==================== 1. 设备页 ====================
+    private fun renderDevicesTab(page: LinearLayout) {
+        val hosts = HostStore.list(this)
+        val group = HostStore.signedGroup(this)
+        val groupLabel = group?.let { "${it.optString("group_name", "Home Studio")} · v${it.optInt("roster_version", 1)}" }
+            ?: "未加入设备组"
+
+        val topRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, dp(12))
         }
-        scanBtn = Button(this).apply {
-            text = "扫描局域网 TunaKVM 主机"
-            isAllCaps = false
-            setTextColor(Color.WHITE)
-            background = roundedBg(Color.parseColor("#2563EB"), radiusDp = 10)
-            setOnClickListener { runDiscovery() }
-        }
-        diagToggleBtn = Button(this).apply {
-            text = "诊断"
-            isAllCaps = false
-            textSize = 12f
-            setTextColor(Color.parseColor("#374151"))
-            background = roundedBg(Color.parseColor("#F3F4F6"), Color.parseColor("#D1D5DB"), 10)
-            setOnClickListener {
-                diagText.visibility = if (diagText.visibility == View.VISIBLE) View.GONE else View.VISIBLE
-            }
-        }
-        scanRow.addView(scanBtn, LinearLayout.LayoutParams(0, dp(42), 1f).apply { marginEnd = dp(8) })
-        scanRow.addView(diagToggleBtn, LinearLayout.LayoutParams(dp(64), dp(42)))
-        scanCard.addView(scanRow, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply { topMargin = dp(8) })
+        topRow.addView(sectionTitle("设备", "$groupLabel · $statusMessage"), LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        topRow.addView(primaryBtn("配对新电脑") { showPairDialog() })
+        page.addView(topRow)
 
-        discoveredBox = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(0, dp(8), 0, 0)
-        }
-        scanCard.addView(discoveredBox)
-
-        diagText = TextView(this).apply {
-            visibility = View.GONE
-            text = "点击「扫描局域网」后将显示各网卡发现诊断日志。"
-            textSize = 11f
-            typeface = Typeface.MONOSPACE
-            setTextColor(Color.parseColor("#374151"))
-            background = roundedBg(Color.parseColor("#F9FAFB"), Color.parseColor("#E5E7EB"), 8)
-            setPadding(dp(10), dp(8), dp(10), dp(8))
-        }
-        scanCard.addView(diagText, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply { topMargin = dp(8) })
-        root.addView(scanCard, cardParams())
-
-        // 配对连接卡片
-        val pairCard = makeCard("添加常用主机（自动填充或手动 IP + 密钥配对）")
-        val addrRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        ipInput = makeInput("对方电脑局域网 IP（如 10.50.10.101）", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
-        portInput = makeInput("端口 24872", InputType.TYPE_CLASS_NUMBER).apply {
-            setText("24872")
-        }
-        addrRow.addView(ipInput, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) })
-        addrRow.addView(portInput, LinearLayout.LayoutParams(dp(96), LinearLayout.LayoutParams.WRAP_CONTENT))
-
-        keyInput = makeInput("连接密钥（6位配对码或 8~128 位自定义密钥）", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
-        aliasInput = makeInput("主机备注名（选填，例如 书房主力机）", InputType.TYPE_CLASS_TEXT)
-        pairBtn = Button(this).apply {
-            text = "SPAKE2 配对并固定证书"
-            isAllCaps = false
-            setTextColor(Color.WHITE)
-            background = roundedBg(Color.parseColor("#10B981"), radiusDp = 10)
-            setOnClickListener { runPairing() }
-        }
-        pairCard.addView(addrRow, inputParams())
-        pairCard.addView(keyInput, inputParams())
-        pairCard.addView(aliasInput, inputParams())
-        pairCard.addView(pairBtn, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            dp(44)
-        ).apply { topMargin = dp(10) })
-        root.addView(pairCard, cardParams())
-
-        // 设备组管理卡片
-        val groupCard = makeCard("TunaKVM 设备组（加入一次，组内直连）")
-        groupCardBox = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(0, dp(6), 0, 0)
-        }
-        groupCard.addView(groupCardBox)
-        root.addView(groupCard, cardParams())
-
-        // 已保存常用主机列表
-        val hostsCard = makeCard("已配对主机（独立证书固定 · 点击直连）")
-        savedHostsBox = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(0, dp(6), 0, 0)
-        }
-        hostsCard.addView(savedHostsBox)
-        root.addView(hostsCard, cardParams())
-
-        return scroll
-    }
-
-    private fun makeCard(title: String): LinearLayout {
-        return LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = roundedBg(Color.WHITE, Color.parseColor("#E5E7EB"), 14)
-            setPadding(dp(14), dp(14), dp(14), dp(14))
-            addView(TextView(this@MainActivity).apply {
-                text = title
-                setTextColor(Color.parseColor("#111827"))
-                textSize = 15f
-                typeface = Typeface.DEFAULT_BOLD
-            })
-        }
-    }
-
-    private fun cardParams() = LinearLayout.LayoutParams(
-        LinearLayout.LayoutParams.MATCH_PARENT,
-        LinearLayout.LayoutParams.WRAP_CONTENT
-    ).apply { bottomMargin = dp(14) }
-
-    private fun makeInput(hintText: String, type: Int): EditText {
-        return EditText(this).apply {
-            hint = hintText
-            inputType = type
-            textSize = 14f
-            setTextColor(Color.parseColor("#111827"))
-            setHintTextColor(Color.parseColor("#9CA3AF"))
-            background = roundedBg(Color.parseColor("#F9FAFB"), Color.parseColor("#D1D5DB"), 8)
-            setPadding(dp(12), dp(10), dp(12), dp(10))
-        }
-    }
-
-    private fun inputParams() = LinearLayout.LayoutParams(
-        LinearLayout.LayoutParams.MATCH_PARENT,
-        LinearLayout.LayoutParams.WRAP_CONTENT
-    ).apply { topMargin = dp(8) }
-
-    private fun runDiscovery() {
-        scanBtn.isEnabled = false
-        scanBtn.text = "正在多路径扫描局域网…"
-        discoveredBox.removeAllViews()
-        Thread {
-            val saved = HostStore.list(this)
-            val knownArr = JSONArray()
-            saved.forEach { h -> h.addresses.forEach { knownArr.put(it) } }
-            val ifacesArr = NetworkDiscoveryHelper.enumerateInterfacesJson()
-            val req = JSONObject()
-                .put("interfaces", ifacesArr)
-                .put("known_addresses", knownArr)
-                .put("timeout_ms", 1500)
-
-            val result = runCatching {
-                NetworkDiscoveryHelper.withMulticastLock(this) {
-                    NativeBridge.discoverDetailed(req.toString())
-                }
-            }
-            val report = result.getOrNull()?.let { runCatching { JSONObject(it) }.getOrNull() }
-            val devices = report?.optJSONArray("devices") ?: JSONArray()
-            val probes = report?.optJSONArray("probes") ?: JSONArray()
-
-            // DHCP 地址缓存刷新：若发现的 node_id 匹配已保存可信设备，仅更新可达地址
-            val savedByFp = saved.associateBy { it.fingerprint }
-            var updatedKnown = 0
-            for (i in 0 until devices.length()) {
-                val item = devices.optJSONObject(i) ?: continue
-                val fp = item.optString("node_id")
-                val ip = item.optString("address")
-                val port = item.optInt("port", 24872)
-                if (fp in savedByFp && ip.isNotBlank()) {
-                    HostStore.updateAddress(this, fp, "$ip:$port")
-                    updatedKnown++
-                }
-            }
-
-            val diagBuilder = StringBuilder()
-            if (result.isFailure) {
-                diagBuilder.append("发现调用异常: ${result.exceptionOrNull()?.message}\n")
-            }
-            diagBuilder.append("活动接口数: ${ifacesArr.length()} | 探测路径: ${probes.length()} | 发现设备: ${devices.length()}\n")
-            for (i in 0 until probes.length()) {
-                val p = probes.optJSONObject(i) ?: continue
-                val err = p.optString("error")
-                val ok = if (p.optBoolean("sent_ok")) "OK" else "FAIL"
-                diagBuilder.append(
-                    "[${p.optString("interface")}] ${p.optString("local_ip")} -> ${p.optString("target")} " +
-                        "send=$ok resp=${p.optInt("responses")}" +
-                        if (err.isNotBlank() && err != "null") " err=$err" else ""
-                ).append('\n')
-            }
-            lastDiagSummary = diagBuilder.toString().trim()
-
-            runOnUiThread {
-                scanBtn.isEnabled = true
-                scanBtn.text = "扫描局域网 TunaKVM 主机"
-                diagText.text = lastDiagSummary
-                discoveredBox.removeAllViews()
-                if (updatedKnown > 0) {
-                    refreshSavedHosts()
-                }
-                if (devices.length() == 0) {
-                    discoveredBox.addView(TextView(this).apply {
-                        text = "未扫描到同子网广播主机（跨子网请手动输入对方 IP；点击右侧「诊断」可查看网卡详情）"
-                        textSize = 12f
-                        setTextColor(Color.parseColor("#6B7280"))
-                    })
-                    return@runOnUiThread
-                }
-                for (i in 0 until devices.length()) {
-                    val item = devices.optJSONObject(i) ?: continue
-                    val ip = item.optString("address").substringBefore(':')
-                    val port = item.optInt("port", 24872)
-                    val hostname = item.optString("hostname")
-                    val fp = item.optString("node_id")
-                    val platform = item.optJSONObject("capabilities")?.optString("platform").orEmpty()
-                    val isPaired = savedByFp.containsKey(fp)
-                    val title = buildString {
-                        if (hostname.isNotBlank()) append("$hostname · ")
-                        append("$ip:$port")
-                        if (platform.isNotBlank()) append(" ($platform)")
-                        append(if (isPaired) " · 已配对" else " · 未认证提示")
-                    }
-                    val btn = Button(this).apply {
-                        text = title
-                        isAllCaps = false
-                        setTextColor(Color.parseColor(if (isPaired) "#065F46" else "#1D4ED8"))
-                        background = roundedBg(
-                            Color.parseColor(if (isPaired) "#ECFDF5" else "#EFF6FF"),
-                            Color.parseColor(if (isPaired) "#6EE7B7" else "#93C5FD"),
-                            8
-                        )
-                        setOnClickListener {
-                            ipInput.setText(ip)
-                            portInput.setText(port.toString())
-                            if (hostname.isNotBlank() && aliasInput.text.isBlank()) {
-                                aliasInput.setText(hostname)
-                            }
-                            statusBanner.text = if (isPaired) {
-                                "已定位已配对主机 $ip:$port，可直接从下方列表连接"
-                            } else {
-                                "已填入未认证主机提示 $ip:$port，请输入一致密钥完成 SPAKE2 配对"
-                            }
-                        }
-                    }
-                    discoveredBox.addView(btn, LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.MATCH_PARENT,
-                        dp(40)
-                    ).apply { topMargin = dp(6) })
-                }
-            }
-        }.start()
-    }
-
-    private fun runPairing() {
-        val rawIp = ipInput.text.toString()
-            .trim()
-            .replace('。', '.')
-            .replace('．', '.')
-            .replace('：', ':')
-            .replace(" ", "")
-        val rawPort = portInput.text.toString().trim().toIntOrNull() ?: 24872
-        val secret = keyInput.text.toString().trim()
-        val alias = aliasInput.text.toString().trim()
-        if (rawIp.isEmpty() || secret.isEmpty()) {
-            statusBanner.text = "请先填写对方电脑局域网 IP 和连接密钥"
-            return
-        }
-        val hostIp = rawIp.substringBefore(':')
-        val pairAddr = if (rawIp.contains(':')) rawIp else "$hostIp:24873"
-        val quicAddr = "$hostIp:$rawPort"
-
-        pairBtn.isEnabled = false
-        pairBtn.text = "正在与 $pairAddr 进行 SPAKE2 配对…"
-        statusBanner.text = "请在对方电脑进入配对监听（端口 24873/UDP）并使用相同密钥，等待证书绑定…"
-
-        Thread {
-            val result = runCatching {
-                val idDir = HostStore.identityDir(this)
-                val peersDir = HostStore.peersDir(this)
-                val req = JSONObject()
-                    .put("identity_dir", idDir.absolutePath)
-                    .put("peers_dir", peersDir.absolutePath)
-                    .put("address", pairAddr)
-                    .put("key", secret)
-                val reply = JSONObject(NativeBridge.pairWithKey(req.toString()))
-                val fp = reply.getString("fingerprint")
-                val certPath = reply.optString("certificate_path").ifBlank { reply.getString("certificate") }
-                val certFile = File(certPath)
-                if (!certFile.isFile || certFile.length() == 0L) {
-                    throw IllegalStateException("[tls_cert_failed] 对端证书文件未成功写入: $certPath")
-                }
-                val peerName = reply.optString("peer_name")
-                val host = SavedHost(
-                    fingerprint = fp,
-                    alias = alias.ifBlank { peerName.ifBlank { hostIp } },
-                    address = quicAddr,
-                    certPath = certFile.absolutePath
-                )
-                HostStore.save(this, host)
-                host
-            }
-            runOnUiThread {
-                pairBtn.isEnabled = true
-                pairBtn.text = "SPAKE2 配对并固定证书"
-                result.onSuccess { host ->
-                    ipInput.setText("")
-                    keyInput.setText("")
-                    aliasInput.setText("")
-                    statusBanner.text = "配对成功并已固定证书！「${host.alias}」(${host.address}) 指纹 ${host.fingerprint.take(12)}…"
-                    refreshSavedHosts()
-                }.onFailure { err ->
-                    statusBanner.text = "配对失败：${err.message ?: "请检查网络与密钥是否一致"}"
-                }
-            }
-        }.start()
-    }
-
-    private fun refreshGroupPanel() {
-        groupCardBox.removeAllViews()
-        val raw = HostStore.loadGroupJson(this)
-        val groupObj = raw?.let { runCatching { JSONObject(it) }.getOrNull() }
-        if (groupObj == null) {
-            groupCardBox.addView(TextView(this).apply {
-                text = "当前未加入设备组。可创建新设备组，或在配对任意组成员后通过组同步自动获取其他成员直连信息。"
-                textSize = 12f
-                setTextColor(Color.parseColor("#6B7280"))
-                setPadding(0, dp(4), 0, dp(8))
-            })
-            val nameInput = makeInput("设备组名称（例如 Home Studio）", InputType.TYPE_CLASS_TEXT)
-            val createBtn = Button(this).apply {
-                text = "创建本机为管理员的设备组"
-                isAllCaps = false
-                textSize = 12f
-                setTextColor(Color.WHITE)
-                background = roundedBg(Color.parseColor("#4F46E5"), radiusDp = 8)
-                setOnClickListener {
-                    val gName = nameInput.text.toString().trim().ifBlank { "My TunaKVM Group" }
-                    val fp = HostStore.localFingerprint(this@MainActivity)
-                    val gid = "grp-${System.currentTimeMillis().toString(16)}"
-                    val obj = JSONObject()
-                        .put("group_id", gid)
-                        .put("group_name", gName)
-                        .put("roster_version", 1)
-                        .put("admin_device_id", fp)
-                        .put("local_role", "admin")
-                    HostStore.saveGroupJson(this@MainActivity, obj.toString())
-                    statusBanner.text = "已创建设备组「$gName」($gid)，本机为组管理员"
-                    refreshGroupPanel()
-                }
-            }
-            groupCardBox.addView(nameInput, inputParams())
-            groupCardBox.addView(createBtn, LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                dp(38)
-            ).apply { topMargin = dp(8) })
-            return
-        }
-
-        val gName = groupObj.optString("group_name", "TunaKVM Group")
-        val gId = groupObj.optString("group_id", "")
-        val role = groupObj.optString("local_role", "member")
-        val ver = groupObj.optInt("roster_version", 1)
-        groupCardBox.addView(TextView(this).apply {
-            text = "$gName  ·  角色: $role  ·  目录版本 v$ver\nGroupID: $gId"
-            textSize = 12f
-            setTextColor(Color.parseColor("#1E3A8A"))
-            background = roundedBg(Color.parseColor("#EEF2FF"), Color.parseColor("#C7D2FE"), 8)
-            setPadding(dp(10), dp(8), dp(10), dp(8))
-        })
-        val leaveBtn = Button(this).apply {
-            text = "退出当前设备组"
-            isAllCaps = false
-            textSize = 12f
-            setTextColor(Color.parseColor("#DC2626"))
-            background = roundedBg(Color.parseColor("#FEF2F2"), Color.parseColor("#FECACA"), 8)
-            setOnClickListener {
-                getSharedPreferences("tunakvm_hosts_v2", MODE_PRIVATE).edit().remove("active_group_v1").apply()
-                statusBanner.text = "已退出设备组「$gName」"
-                refreshGroupPanel()
-            }
-        }
-        groupCardBox.addView(leaveBtn, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.WRAP_CONTENT,
-            dp(34)
-        ).apply { topMargin = dp(8) })
-    }
-
-    private fun refreshSavedHosts() {
-        savedHostsBox.removeAllViews()
-        val list = HostStore.list(this)
-        if (list.isEmpty()) {
-            savedHostsBox.addView(TextView(this).apply {
-                text = "暂无已配对主机。完成一次 SPAKE2 配对后将固定对端证书，随时一键直连。"
-                textSize = 12f
-                setTextColor(Color.parseColor("#6B7280"))
-                setPadding(0, dp(6), 0, dp(6))
-            })
-            return
-        }
-        val lastHost = HostStore.getLastConnected(this)
-        if (lastHost != null) {
-            val quickBtn = Button(this).apply {
-                text = "快速重连上次主机：${lastHost.alias} (${lastHost.address})"
-                isAllCaps = false
-                textSize = 12f
-                setTextColor(Color.WHITE)
-                background = roundedBg(Color.parseColor("#059669"), radiusDp = 8)
-                setOnClickListener {
-                    if (preferredMode == "tablet") openDisplaySession(lastHost) else openRemoteSession(lastHost)
-                }
-            }
-            savedHostsBox.addView(quickBtn, LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                dp(38)
-            ).apply { bottomMargin = dp(8) })
-        }
-
-        for (host in list) {
-            val row = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                background = roundedBg(Color.parseColor("#F9FAFB"), Color.parseColor("#E5E7EB"), 10)
-                setPadding(dp(12), dp(10), dp(12), dp(10))
-            }
-            row.addView(TextView(this).apply {
-                text = "${host.alias}  (${host.address})"
-                textSize = 14f
-                typeface = Typeface.DEFAULT_BOLD
-                setTextColor(Color.parseColor("#111827"))
-            })
-            row.addView(TextView(this).apply {
-                text = "指纹: ${host.fingerprint.take(16)}… · 已知地址: ${host.addresses.size} 个"
-                textSize = 11f
-                setTextColor(Color.parseColor("#6B7280"))
-                setPadding(0, dp(2), 0, 0)
-            })
-            val actions = LinearLayout(this).apply {
+        // 电脑控制本机 —— 独立开关卡片（不是整页锁定）
+        val host = currentHost()
+        page.addView(card {
+            val row = LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                setPadding(0, dp(8), 0, 0)
             }
-            val displayBtn = Button(this).apply {
-                text = "平板扩展屏/接管"
-                isAllCaps = false
-                textSize = 12f
-                setTextColor(Color.WHITE)
-                background = roundedBg(Color.parseColor("#2563EB"), radiusDp = 8)
-                setOnClickListener { openDisplaySession(host) }
+            val info = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.VERTICAL }
+            info.addView(TextView(this@MainActivity).apply {
+                text = "电脑控制本机"
+                textSize = 14f
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(textPrimary)
+            })
+            val accOk = TunaKvmAccessibilityService.isRunning()
+            val detail = when {
+                !accOk -> "需要开启无障碍服务后才能接收电脑键鼠控制"
+                EntityControlManager.enabled && EntityControlManager.connected ->
+                    "运行中 · ${EntityControlManager.hostAlias} 可直接操控本机（已接收 ${EntityControlManager.injectedEvents} 事件，可退回桌面）"
+                EntityControlManager.enabled -> EntityControlManager.statusMessage
+                else -> "开启后允许已授权电脑在后台直接控制本平板"
             }
-            val remoteBtn = Button(this).apply {
-                text = "手机遥控触控板"
-                isAllCaps = false
+            info.addView(TextView(this@MainActivity).apply {
+                text = detail
                 textSize = 12f
-                setTextColor(Color.WHITE)
-                background = roundedBg(Color.parseColor("#0EA5E9"), radiusDp = 8)
-                setOnClickListener { openRemoteSession(host) }
-            }
-            val delBtn = Button(this).apply {
-                text = "移除"
-                isAllCaps = false
-                textSize = 12f
-                setTextColor(Color.parseColor("#EF4444"))
-                background = roundedBg(Color.parseColor("#FEF2F2"), Color.parseColor("#FECACA"), 8)
-                setOnClickListener {
-                    HostStore.remove(this@MainActivity, host.fingerprint)
-                    refreshSavedHosts()
+                setTextColor(if (EntityControlManager.connected) statusGreen else textMuted)
+                setPadding(0, dp(3), dp(12), 0)
+            })
+            row.addView(info, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+
+            val toggle = Switch(this@MainActivity).apply {
+                isChecked = EntityControlManager.enabled
+                setOnCheckedChangeListener { _, checked ->
+                    if (checked) {
+                        if (!TunaKvmAccessibilityService.isRunning()) {
+                            isChecked = false
+                            statusMessage = "请先在「权限与设置」中开启无障碍服务"
+                            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                            return@setOnCheckedChangeListener
+                        }
+                        if (host == null) {
+                            isChecked = false
+                            statusMessage = "请先配对一台电脑"
+                            renderActiveTab()
+                            return@setOnCheckedChangeListener
+                        }
+                        EntityControlManager.start(this@MainActivity, host)
+                    } else {
+                        EntityControlManager.stop(this@MainActivity)
+                    }
                 }
             }
-            actions.addView(displayBtn, LinearLayout.LayoutParams(0, dp(36), 1f).apply { marginEnd = dp(6) })
-            actions.addView(remoteBtn, LinearLayout.LayoutParams(0, dp(36), 1f).apply { marginEnd = dp(6) })
-            actions.addView(delBtn, LinearLayout.LayoutParams(dp(58), dp(36)))
-            row.addView(actions)
-            savedHostsBox.addView(row, LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(8) })
+            row.addView(toggle)
+            addView(row)
+        })
+
+        // 设备列表（紧凑信息卡片）
+        if (hosts.isEmpty()) {
+            page.addView(card {
+                addView(TextView(this@MainActivity).apply {
+                    text = "暂无已配对电脑，请点击右上角「配对新电脑」输入局域网 IP 和配对密钥。"
+                    textSize = 13f
+                    setTextColor(textMuted)
+                })
+            })
+            return
+        }
+
+        hosts.forEach { h ->
+            val isSelected = h.fingerprint == selectedHostFp
+            page.addView(card {
+                if (isSelected) background = boxDrawable(bgCard, accentBlue, 12)
+                val row = LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                }
+                val meta = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.VERTICAL }
+                val titleRow = LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                }
+                titleRow.addView(TextView(this@MainActivity).apply {
+                    text = h.alias
+                    textSize = 15f
+                    typeface = Typeface.DEFAULT_BOLD
+                    setTextColor(textPrimary)
+                })
+                if (isSelected) {
+                    titleRow.addView(pill("当前目标", accentBlue).apply {
+                        layoutParams = LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.WRAP_CONTENT,
+                            LinearLayout.LayoutParams.WRAP_CONTENT
+                        ).apply { marginStart = dp(8) }
+                    })
+                }
+                meta.addView(titleRow)
+                meta.addView(TextView(this@MainActivity).apply {
+                    text = "${h.address} · 指纹 ${h.fingerprint.take(12)}…"
+                    textSize = 11f
+                    setTextColor(textMuted)
+                    setPadding(0, dp(3), 0, 0)
+                })
+                row.addView(meta, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+
+                if (!isSelected) {
+                    row.addView(secondaryBtn("设为目标") {
+                        selectedHostFp = h.fingerprint
+                        HostStore.setLastConnected(this@MainActivity, h.fingerprint)
+                        renderActiveTab()
+                    })
+                } else {
+                    row.addView(primaryBtn("进入工作空间") {
+                        activeTab = Tab.WORKSPACES
+                        renderActiveTab()
+                    })
+                }
+                addView(row)
+            })
         }
     }
 
-    private fun openDisplaySession(host: SavedHost) {
-        HostStore.setLastConnected(this, host.fingerprint)
-        TunaKvmForegroundService.start(this, host.alias)
-        startActivity(Intent(this, DisplaySessionActivity::class.java).apply {
-            putExtra("host_alias", host.alias)
-            putExtra("host_address", host.address)
-            putExtra("host_cert", host.certPath)
+    // ==================== 2. 工作空间页（Alpha 3 UU 风格重构） ====================
+    private fun renderWorkspacesTab(page: LinearLayout) {
+        val host = currentHost()
+        page.addView(sectionTitle(
+            "工作空间",
+            if (host != null) "当前目标：${host.alias} (${host.address}) · 四大独立工作空间，退出自动释放显示与输入资源"
+            else "请先在「设备」页选择或加入组网目标电脑"
+        ))
+
+        // 1. 远程屏幕（合并原镜像屏与虚拟扩展屏，统一管理目标显示器、分辨率、刷新率与画质）
+        page.addView(card {
+            val col = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.VERTICAL }
+            col.addView(TextView(this@MainActivity).apply {
+                text = "1. 远程屏幕（镜像 / 虚拟扩展显示器）"
+                textSize = 15f
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(textPrimary)
+            })
+            col.addView(TextView(this@MainActivity).apply {
+                text = "统一远控显示：支持镜像本机显示器或创建独立虚拟扩展屏，支持 30/60/90/120/144 FPS、自定义码率、画面缩放与右侧悬浮操作面板"
+                textSize = 12f
+                setTextColor(textMuted)
+                setPadding(0, dp(4), 0, dp(10))
+            })
+            val btnRow = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.HORIZONTAL }
+            btnRow.addView(primaryBtn("镜像主屏") { launchWorkspace(host, "mirror") }, LinearLayout.LayoutParams(0, dp(38), 1f).apply { rightMargin = dp(8) })
+            btnRow.addView(secondaryBtn("虚拟扩展屏") { launchWorkspace(host, "extend") }, LinearLayout.LayoutParams(0, dp(38), 1f))
+            col.addView(btnRow)
+            addView(col)
+        })
+
+        // 2. 数位屏 · 3. 数位板 · 4. 屏幕批注
+        val items = listOf(
+            Triple("2. 数位屏", "远程画面 + 全链路手写笔压感、倾斜、悬停与坐标映射（左侧工具栏默认收起）", "stylus"),
+            Triple("3. 数位板", "不传输远程画面、纯黑省电工作区映射到目标显示器，专注原生压感笔输入", "pad"),
+            Triple("4. 屏幕批注", "独立透明覆盖层批注工作空间（画笔/荧光笔/激光/箭头/图形/文字/截图，支持批注优先与操作优先）", "annotate")
+        )
+
+        items.forEach { (title, desc, mode) ->
+            page.addView(card {
+                val row = LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                }
+                val col = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.VERTICAL }
+                col.addView(TextView(this@MainActivity).apply {
+                    text = title
+                    textSize = 15f
+                    typeface = Typeface.DEFAULT_BOLD
+                    setTextColor(textPrimary)
+                })
+                col.addView(TextView(this@MainActivity).apply {
+                    text = desc
+                    textSize = 12f
+                    setTextColor(textMuted)
+                    setPadding(0, dp(3), dp(12), 0)
+                })
+                row.addView(col, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                row.addView(primaryBtn("进入") {
+                    if (mode == "annotate") {
+                        startActivity(Intent(this@MainActivity, ScreenAnnotationActivity::class.java)
+                            .putExtra("host_alias", host?.alias.orEmpty())
+                            .putExtra("host_address", host?.address.orEmpty())
+                            .putExtra("host_cert", host?.certPath.orEmpty()))
+                    } else {
+                        launchWorkspace(host, mode)
+                    }
+                })
+                addView(row)
+            })
+        }
+
+        // 独立 macOS 逻辑无线触控板 + 独立数位笔设置中心
+        page.addView(card {
+            val row = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            val col = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.VERTICAL }
+            col.addView(TextView(this@MainActivity).apply {
+                text = "macOS 逻辑无线触控板"
+                textSize = 15f
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(textPrimary)
+            })
+            col.addView(TextView(this@MainActivity).apply {
+                text = "独立左右键区 + 单/双/三/四指手势 + 自然惯性滚动 + 低延迟后台队列（不含媒体控件）"
+                textSize = 12f
+                setTextColor(textMuted)
+                setPadding(0, dp(3), dp(12), 0)
+            })
+            row.addView(col, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            row.addView(secondaryBtn("打开") {
+                if (host == null) {
+                    statusMessage = "请先选择目标电脑"
+                    activeTab = Tab.DEVICES
+                    renderActiveTab()
+                } else {
+                    startActivity(Intent(this@MainActivity, RemoteTouchpadActivity::class.java)
+                        .putExtra("host_alias", host.alias)
+                        .putExtra("host_address", host.address)
+                        .putExtra("host_cert", host.certPath))
+                }
+            })
+            addView(row)
+        })
+
+        page.addView(card {
+            val row = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            val col = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.VERTICAL }
+            col.addView(TextView(this@MainActivity).apply {
+                text = "数位笔设置中心（压感曲线与测试区）"
+                textSize = 15f
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(textPrimary)
+            })
+            col.addView(TextView(this@MainActivity).apply {
+                text = "可拖动贝塞尔压感曲线、实时压力/倾斜/悬停测试画布、Windows Ink 与工作区域映射"
+                textSize = 12f
+                setTextColor(textMuted)
+                setPadding(0, dp(3), dp(12), 0)
+            })
+            row.addView(col, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            row.addView(secondaryBtn("配置") {
+                startActivity(Intent(this@MainActivity, PenSettingsActivity::class.java))
+            })
+            addView(row)
         })
     }
 
-    private fun openRemoteSession(host: SavedHost) {
-        HostStore.setLastConnected(this, host.fingerprint)
-        TunaKvmForegroundService.start(this, host.alias)
-        startActivity(Intent(this, RemoteTouchpadActivity::class.java).apply {
-            putExtra("host_alias", host.alias)
-            putExtra("host_address", host.address)
-            putExtra("host_cert", host.certPath)
-        })
-    }
-
-    private fun parseSemver(v: String): Triple<Int, Int, Int> {
-        val clean = v.trim().removePrefix("v").removePrefix("V").substringBefore('-')
-        val parts = clean.split('.')
-        return Triple(
-            parts.getOrNull(0)?.toIntOrNull() ?: 0,
-            parts.getOrNull(1)?.toIntOrNull() ?: 0,
-            parts.getOrNull(2)?.toIntOrNull() ?: 0
+    private fun launchWorkspace(host: SavedHost?, mode: String) {
+        if (host == null) {
+            statusMessage = "请先配对并选择一台电脑"
+            activeTab = Tab.DEVICES
+            renderActiveTab()
+            return
+        }
+        startActivity(
+            Intent(this, DisplaySessionActivity::class.java)
+                .putExtra("host_alias", host.alias)
+                .putExtra("host_address", host.address)
+                .putExtra("host_cert", host.certPath)
+                .putExtra("initial_mode", mode)
         )
     }
 
-    private fun isNewer(latest: String, current: String): Boolean {
-        val a = parseSemver(latest)
-        val b = parseSemver(current)
-        if (a.first != b.first) return a.first > b.first
-        if (a.second != b.second) return a.second > b.second
-        return a.third > b.third
+    // ==================== 3. 媒体页 ====================
+    private fun renderMediaTab(page: LinearLayout) {
+        val host = currentHost()
+        val targetName = host?.alias ?: "未选择电脑"
+        page.addView(sectionTitle("媒体管理", "独立控制麦克风、扬声器与摄像头方向；已启动的音频服务支持退到后台保活运行"))
+
+        // 1. 麦克风：平板 -> 电脑
+        page.addView(card {
+            val row = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            val col = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.VERTICAL }
+            col.addView(TextView(this@MainActivity).apply {
+                text = "麦克风共享（荣耀平板 → $targetName）"
+                textSize = 14f
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(textPrimary)
+            })
+            val micGranted = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+            col.addView(TextView(this@MainActivity).apply {
+                text = if (MediaBridgeManager.micActive)
+                    "发送中 · 48kHz 双声道 PCM → $targetName（注：主机端需安装虚拟麦克风设备才能被系统录音应用识别）"
+                else if (!micGranted)
+                    "未授予麦克风权限 · 开启时将触发系统授权"
+                else
+                    "待机 · 仅传输 48kHz PCM 音频流至目标电脑"
+                textSize = 12f
+                setTextColor(if (MediaBridgeManager.micActive) statusGreen else textMuted)
+                setPadding(0, dp(4), dp(12), 0)
+            })
+            row.addView(col, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            row.addView(Switch(this@MainActivity).apply {
+                isChecked = MediaBridgeManager.micActive
+                setOnCheckedChangeListener { _, checked ->
+                    if (checked) {
+                        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                            isChecked = false
+                            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 74)
+                            return@setOnCheckedChangeListener
+                        }
+                        if (host == null) { isChecked = false; return@setOnCheckedChangeListener }
+                        MediaBridgeManager.setMic(this@MainActivity, host, true)
+                    } else if (host != null) {
+                        MediaBridgeManager.setMic(this@MainActivity, host, false)
+                    }
+                }
+            })
+            addView(row)
+        })
+
+        // 2. 扬声器：电脑 -> 平板
+        page.addView(card {
+            val row = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            val col = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.VERTICAL }
+            col.addView(TextView(this@MainActivity).apply {
+                text = "扬声器接收（$targetName → 荣耀平板扬声器）"
+                textSize = 14f
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(textPrimary)
+            })
+            col.addView(TextView(this@MainActivity).apply {
+                text = if (MediaBridgeManager.speakerActive)
+                    "播放中 · 已接收 ${MediaBridgeManager.receivedFrames} 音频块（${if (MediaBridgeManager.speakerMuted) "已静音" else "正常输出"}）"
+                else
+                    "待机 · 开启后可接收目标电脑系统声音并在后台持续播放"
+                textSize = 12f
+                setTextColor(if (MediaBridgeManager.speakerActive) statusGreen else textMuted)
+                setPadding(0, dp(4), dp(12), 0)
+            })
+            row.addView(col, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            row.addView(Switch(this@MainActivity).apply {
+                isChecked = MediaBridgeManager.speakerActive
+                setOnCheckedChangeListener { _, checked ->
+                    if (host == null) { isChecked = false; return@setOnCheckedChangeListener }
+                    MediaBridgeManager.setSpeaker(this@MainActivity, host, checked)
+                }
+            })
+            addView(row)
+            if (MediaBridgeManager.speakerActive) {
+                val actions = LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    setPadding(0, dp(10), 0, 0)
+                }
+                actions.addView(secondaryBtn(if (MediaBridgeManager.speakerMuted) "取消静音" else "静音") {
+                    MediaBridgeManager.toggleMute()
+                })
+                addView(actions)
+            }
+        })
+
+        // 3. 摄像头共享：平板 -> 电脑
+        page.addView(card {
+            val row = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            val col = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.VERTICAL }
+            col.addView(TextView(this@MainActivity).apply {
+                text = "摄像头共享（荣耀平板摄像头 → $targetName）"
+                textSize = 14f
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(textPrimary)
+            })
+            val camGranted = checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+            col.addView(TextView(this@MainActivity).apply {
+                text = if (camGranted)
+                    "摄像头权限已授权 · 支持前置/后置 Camera2 采集预览（主机端虚拟摄像头需独立系统驱动）"
+                else
+                    "未授予摄像头权限 · 点击右侧进入摄像头页并触发系统授权"
+                textSize = 12f
+                setTextColor(textMuted)
+                setPadding(0, dp(4), dp(12), 0)
+            })
+            row.addView(col, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            row.addView(primaryBtn("打开摄像头") {
+                startActivity(
+                    Intent(this@MainActivity, CameraBridgeActivity::class.java)
+                        .putExtra("host_alias", targetName)
+                )
+            })
+            addView(row)
+        })
     }
 
-    private fun checkGithubUpdate(manual: Boolean) {
-        val currentVersion = runCatching {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "0.0.2"
-        }.getOrDefault("0.0.2")
-        if (manual) {
-            updateBannerBtn.text = "正在从 GitHub 检查更新…"
+    // ==================== 4. 文件与剪贴板页 ====================
+    private fun renderFilesTab(page: LinearLayout) {
+        val host = currentHost()
+        page.addView(sectionTitle("文件与剪贴板", "支持跨机文本与文件剪贴板互通，大文件按需直传"))
+        page.addView(card {
+            addView(TextView(this@MainActivity).apply {
+                text = "当前目标：${host?.alias ?: "未选择电脑"}"
+                textSize = 14f
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(textPrimary)
+            })
+            addView(TextView(this@MainActivity).apply {
+                text = "进入工作空间或开启「电脑控制本机」后，剪贴板文本自动双向同步。也可直接发送当前平板剪贴板文本："
+                textSize = 12f
+                setTextColor(textMuted)
+                setPadding(0, dp(6), 0, dp(10))
+            })
+            val clip = (getSystemService(CLIPBOARD_SERVICE) as ClipboardManager).primaryClip
+            val preview = clip?.getItemAt(0)?.coerceToText(this@MainActivity)?.toString().orEmpty()
+            addView(TextView(this@MainActivity).apply {
+                text = if (preview.isBlank()) "（本机剪贴板暂无文本）" else "本机剪贴板预览：${preview.take(120)}"
+                textSize = 12f
+                setTextColor(textPrimary)
+                background = boxDrawable(bgSub, r = 8)
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+            })
+        })
+    }
+
+    // ==================== 5. 权限与设置页 ====================
+    private fun renderSettingsTab(page: LinearLayout) {
+        page.addView(sectionTitle("权限与设置", "所有权限均读取自系统真实状态，点击未授权项直接跳转对应系统授权页"))
+
+        val accOk = TunaKvmAccessibilityService.isRunning()
+        val overlayOk = Settings.canDrawOverlays(this)
+        val micOk = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        val camOk = checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+        val notifOk = getSystemService(NotificationManager::class.java).areNotificationsEnabled()
+        val batteryOk = getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(packageName)
+        val adbOk = Settings.Global.getInt(contentResolver, Settings.Global.ADB_ENABLED, 0) == 1
+
+        data class PermItem(val name: String, val desc: String, val ok: Boolean, val stateText: String, val onClick: () -> Unit)
+        val perms = listOf(
+            PermItem("无障碍服务", "用于「电脑控制本机」模式注入键鼠点击、滑动与返回", accOk, if (accOk) "已授权" else "需要用户操作") {
+                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+            },
+            PermItem("悬浮窗权限", "用于在被控模式下渲染远程鼠标光标叠加层", overlayOk, if (overlayOk) "已授权" else "需要用户操作") {
+                startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+            },
+            PermItem("麦克风权限", "用于将平板麦克风音频发送给电脑", micOk, if (micOk) "已授权" else "未授权") {
+                if (!micOk) requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 74)
+            },
+            PermItem("摄像头权限", "用于前置/后置摄像头采集预览与共享", camOk, if (camOk) "已授权" else "未授权") {
+                if (!camOk) requestPermissions(arrayOf(Manifest.permission.CAMERA), 88)
+            },
+            PermItem("通知与前台保活", "用于在应用退到后台时保持连接与音频媒体运行", notifOk, if (notifOk) "已授权" else "未授权") {
+                if (!notifOk && Build.VERSION.SDK_INT >= 33) {
+                    requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 75)
+                } else {
+                    startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, packageName))
+                }
+            },
+            PermItem("忽略电池优化", "防止平板息屏或退到后台后断开 QUIC 连接", batteryOk, if (batteryOk) "已授权" else "需要用户操作") {
+                startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+            },
+            PermItem("USB 调试", "用于有线 ADB 隧道加速与低延迟直连", adbOk, if (adbOk) "已开启" else "未开启") {
+                startActivity(Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS))
+            }
+        )
+
+        perms.forEach { item ->
+            page.addView(card {
+                val row = LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                }
+                val col = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.VERTICAL }
+                col.addView(TextView(this@MainActivity).apply {
+                    text = item.name
+                    textSize = 14f
+                    typeface = Typeface.DEFAULT_BOLD
+                    setTextColor(textPrimary)
+                })
+                col.addView(TextView(this@MainActivity).apply {
+                    text = item.desc
+                    textSize = 11f
+                    setTextColor(textMuted)
+                    setPadding(0, dp(2), dp(10), 0)
+                })
+                row.addView(col, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                row.addView(pill(item.stateText, if (item.ok) statusGreen else statusAmber))
+                if (!item.ok) {
+                    row.addView(secondaryBtn("去授权") {
+                        runCatching { item.onClick() }
+                    }.apply {
+                        layoutParams = LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.WRAP_CONTENT,
+                            LinearLayout.LayoutParams.WRAP_CONTENT
+                        ).apply { marginStart = dp(8) }
+                    })
+                }
+                addView(row)
+            })
         }
-        Thread {
-            val result = runCatching {
-                val conn = (URL("https://api.github.com/repos/RiSASic/TunaKVM/releases/latest")
-                    .openConnection() as HttpURLConnection).apply {
-                    requestMethod = "GET"
-                    connectTimeout = 8000
-                    readTimeout = 8000
-                    setRequestProperty("User-Agent", "TunaKVM-Android/$currentVersion")
-                    setRequestProperty("Accept", "application/vnd.github+json")
-                }
-                val code = conn.responseCode
-                if (code !in 200..299) error("HTTP $code")
-                val body = conn.inputStream.bufferedReader().use { it.readText() }
-                conn.disconnect()
-                val obj = JSONObject(body)
-                val tag = obj.optString("tag_name")
-                val htmlUrl = obj.optString("html_url", "https://github.com/RiSASic/TunaKVM/releases")
-                var downloadUrl = htmlUrl
-                val assets = obj.optJSONArray("assets")
-                if (assets != null) {
-                    for (i in 0 until assets.length()) {
-                        val a = assets.optJSONObject(i) ?: continue
-                        val name = a.optString("name")
-                        val url = a.optString("browser_download_url")
-                        if (name.endsWith(".apk") && url.isNotEmpty()) {
-                            downloadUrl = url
-                            break
+
+        page.addView(card {
+            val fp = HostStore.localFingerprint(this@MainActivity)
+            addView(TextView(this@MainActivity).apply {
+                text = "本机身份与版本"
+                textSize = 13f
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(textPrimary)
+            })
+            addView(TextView(this@MainActivity).apply {
+                text = "版本：v0.0.3-dev-alpha2 (versionCode 207)\n证书指纹：${fp.take(32)}…"
+                textSize = 11f
+                setTextColor(textMuted)
+                setPadding(0, dp(4), 0, 0)
+            })
+        })
+    }
+
+    private fun showPairDialog() {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(12), dp(20), dp(8))
+        }
+        val ipInput = EditText(this).apply { hint = "对方局域网 IP（例如 10.50.10.101）" }
+        val keyInput = EditText(this).apply { hint = "双方一致的连接密钥" }
+        val aliasInput = EditText(this).apply { hint = "备注名称（可选，如 PC1）" }
+        box.addView(ipInput)
+        box.addView(keyInput)
+        box.addView(aliasInput)
+        AlertDialog.Builder(this)
+            .setTitle("SPAKE2 安全配对新电脑")
+            .setView(box)
+            .setPositiveButton("开始配对") { _, _ ->
+                val ip = ipInput.text.toString().trim()
+                val key = keyInput.text.toString().trim()
+                val alias = aliasInput.text.toString().trim().ifBlank { ip }
+                if (ip.isBlank() || key.isBlank()) return@setPositiveButton
+                statusMessage = "正在与 $ip 进行 SPAKE2 双向互验…"
+                renderActiveTab()
+                Thread {
+                    val certFile = File(HostStore.peersDir(this), "pair_${System.currentTimeMillis()}.der")
+                    val req = JSONObject()
+                        .put("identity_dir", HostStore.identityDir(this).absolutePath)
+                        .put("address", if (ip.contains(':')) ip else "$ip:24872")
+                        .put("secret_key", key)
+                        .put("cert_out", certFile.absolutePath)
+                    val res = runCatching { JSONObject(NativeBridge.pairWithKey(req.toString())) }.getOrNull()
+                    runOnUiThread {
+                        val fp = res?.optString("fingerprint").orEmpty()
+                        if (fp.isNotBlank() && certFile.isFile) {
+                            val addr = if (ip.contains(':')) ip else "$ip:24872"
+                            HostStore.save(this, SavedHost(fp, alias, addr, certFile.absolutePath))
+                            selectedHostFp = fp
+                            HostStore.setLastConnected(this, fp)
+                            statusMessage = "已成功配对 $alias"
+                        } else {
+                            statusMessage = "配对失败：${res?.optString("error") ?: "请确认对方已开启配对"}"
                         }
+                        renderActiveTab()
                     }
-                }
-                Triple(tag, isNewer(tag, currentVersion), downloadUrl)
+                }.start()
             }
-            runOnUiThread {
-                result.onSuccess { (tag, hasUpdate, downloadUrl) ->
-                    if (hasUpdate && tag.isNotBlank()) {
-                        updateBannerBtn.text = "发现新版本 $tag · 点击下载更新"
-                        updateBannerBtn.background = roundedBg(Color.parseColor("#059669"), Color.parseColor("#6EE7B7"), 8)
-                        updateBannerBtn.setOnClickListener {
-                            runCatching {
-                                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(downloadUrl)))
-                            }
-                        }
-                        if (manual) {
-                            statusBanner.text = "检测到 GitHub 新版本 $tag（当前 v$currentVersion），点击顶部按钮即可下载"
-                        }
-                    } else {
-                        updateBannerBtn.text = "v$currentVersion 已是最新 · 点击检查更新"
-                        if (manual) {
-                            statusBanner.text = "当前已是最新版本 v$currentVersion（GitHub 最新：$tag）"
-                        }
-                    }
-                }.onFailure { err ->
-                    updateBannerBtn.text = "v$currentVersion · 检查 GitHub 更新"
-                    if (manual) {
-                        statusBanner.text = "检查更新失败（离线或网络受限）：${err.message}"
-                    }
-                }
-            }
-        }.start()
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        renderActiveTab()
     }
 }

@@ -40,6 +40,7 @@ export const DisplayMatrixPanel: React.FC = () => {
 
   const [presetIdx, setPresetIdx] = useState(0);
   const [codec, setCodec] = useState<VideoCodecChoice>('auto');
+  const [qualityPreset, setQualityPreset] = useState<'low_latency' | 'balanced' | 'crisp_text'>('balanced');
   const [busyId, setBusyId] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
 
@@ -122,6 +123,17 @@ export const DisplayMatrixPanel: React.FC = () => {
 
         <div className="flex flex-wrap items-center gap-2">
           <select
+            value={qualityPreset}
+            onChange={(e) => setQualityPreset(e.target.value as 'low_latency' | 'balanced' | 'crisp_text')}
+            title="画质与延迟预设"
+            className="rounded-lg border border-[#E5E7EB] bg-[#FFFFFF] px-2.5 py-1.5 text-xs text-[#111827] outline-none focus:border-[#2563EB] dark:border-[#343844] dark:bg-[#23262D] dark:text-[#F3F4F6]"
+          >
+            <option value="low_latency">低延迟优先 (60FPS)</option>
+            <option value="balanced">均衡清晰 (推荐)</option>
+            <option value="crisp_text">高清文字 / 绘图</option>
+          </select>
+
+          <select
             value={codec}
             onChange={(e) => setCodec(e.target.value as VideoCodecChoice)}
             title="视频编码偏好"
@@ -142,6 +154,39 @@ export const DisplayMatrixPanel: React.FC = () => {
           </button>
         </div>
       </div>
+
+      {/* 实时编码器与传输延迟诊断条 */}
+      {videoStatus?.mode?.video && (
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-1 rounded-lg border border-[#E5E7EB] bg-[#F9FAFB] px-3 py-2 text-[11px] text-[#4B5563] dark:border-[#343844] dark:bg-[#1A1C22] dark:text-[#9CA3AF]">
+          <span>
+            编码器:{' '}
+            <strong className="font-mono text-[#111827] dark:text-[#F3F4F6]">
+              {videoStatus.mode.video.hardware_encoder || videoStatus.driver?.encoder || '待推流'}
+            </strong>
+          </span>
+          <span>
+            硬件加速:{' '}
+            <strong className={videoStatus.mode.video.hardware_encoding ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400'}>
+              {videoStatus.mode.video.running
+                ? videoStatus.mode.video.hardware_encoding
+                  ? '硬件编码中'
+                  : '软件回退'
+                : videoStatus.driver?.hardware_encode_available
+                  ? '已就绪'
+                  : '仅软件'}
+            </strong>
+          </span>
+          {videoStatus.mode.video.running && (
+            <>
+              <span>已编码帧: <strong className="font-mono">{videoStatus.mode.video.frames ?? 0}</strong></span>
+              <span>单帧耗时: <strong className="font-mono">{((videoStatus.mode.video.frame_work_us ?? 0) / 1000).toFixed(1)} ms</strong></span>
+              {typeof videoStatus.mode.video.capture_to_present_ack_us === 'number' && (
+                <span>端到端延迟: <strong className="font-mono">{(videoStatus.mode.video.capture_to_present_ack_us / 1000).toFixed(1)} ms</strong></span>
+              )}
+            </>
+          )}
+        </div>
+      )}
 
       {/* 创建虚拟扩展屏工具条 */}
       <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#E5E7EB] bg-[#F9FAFB] px-3.5 py-2.5 dark:border-[#343844] dark:bg-[#1A1C22]">

@@ -93,7 +93,7 @@ pub fn subnet_broadcast(ip: Ipv4Addr, mask: Ipv4Addr) -> Option<Ipv4Addr> {
 pub fn enumerate_lan_interfaces() -> Vec<InterfaceTarget> {
     #[cfg(unix)]
     {
-        enumerate_lan_interfaces_unix()
+        enumerate_lan_interfaces_unix(&mut Vec::new())
     }
     #[cfg(not(unix))]
     {
@@ -101,8 +101,29 @@ pub fn enumerate_lan_interfaces() -> Vec<InterfaceTarget> {
     }
 }
 
+/// Include point-to-point VPN addresses without sending broadcast probes to them.
+pub fn diagnostic_addresses() -> Vec<Ipv4Addr> {
+    let mut ips = Vec::new();
+    #[cfg(unix)]
+    let interfaces = enumerate_lan_interfaces_unix(&mut ips);
+    #[cfg(not(unix))]
+    let interfaces = enumerate_lan_interfaces_fallback();
+    ips.extend(interfaces.into_iter().map(|i| i.local_ip));
+    #[cfg(not(unix))]
+    if let Ok(socket) = std::net::UdpSocket::bind("0.0.0.0:0") {
+        if socket.connect("100.100.100.100:80").is_ok() {
+            if let Ok(SocketAddr::V4(addr)) = socket.local_addr() {
+                ips.push(*addr.ip());
+            }
+        }
+    }
+    ips.sort_unstable();
+    ips.dedup();
+    ips
+}
+
 #[cfg(unix)]
-fn enumerate_lan_interfaces_unix() -> Vec<InterfaceTarget> {
+fn enumerate_lan_interfaces_unix(shared: &mut Vec<Ipv4Addr>) -> Vec<InterfaceTarget> {
     use std::ffi::CStr;
     let mut result = Vec::new();
     let mut seen = BTreeSet::new();
@@ -128,11 +149,14 @@ fn enumerate_lan_interfaces_unix() -> Vec<InterfaceTarget> {
                 continue;
             }
             let name = CStr::from_ptr(ifa.ifa_name).to_string_lossy().into_owned();
+            let addr_in = &*(ifa.ifa_addr as *const libc::sockaddr_in);
+            let local_ip = Ipv4Addr::from(u32::from_be(addr_in.sin_addr.s_addr));
+            if let [100, 64..=127, _, _] = local_ip.octets() {
+                shared.push(local_ip);
+            }
             if is_excluded_interface(&name) {
                 continue;
             }
-            let addr_in = &*(ifa.ifa_addr as *const libc::sockaddr_in);
-            let local_ip = Ipv4Addr::from(u32::from_be(addr_in.sin_addr.s_addr));
             if local_ip.is_loopback() || local_ip.is_unspecified() || local_ip.is_link_local() {
                 continue;
             }

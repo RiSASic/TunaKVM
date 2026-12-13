@@ -1,7 +1,7 @@
 //! Windows system integration helpers:
 //! - Default elevation detection (`TokenElevation`)
-//! - Elevated silent autostart via Windows Task Scheduler (`schtasks /RL HIGHEST /SC ONLOGON`)
-//! - Silent Windows Defender Firewall rule auto-provisioning for current install paths (Inbound + Outbound, Private + Public)
+//! - User-session autostart via Windows Task Scheduler
+//! - Explicit firewall provisioning for the bundled daemon (Private and Domain)
 //! - SPAKE2 pairing bridge via co-located `tunakvm-cli.exe`
 
 use anyhow::{bail, Context, Result};
@@ -33,14 +33,6 @@ pub struct FirewallStatus {
     pub allowed: bool,
     pub rule_name: Option<String>,
     pub detail: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PairingResult {
-    pub code: Option<String>,
-    pub fingerprint: Option<String>,
-    pub certificate: Option<String>,
-    pub output: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -174,13 +166,20 @@ pub fn get_autostart_status() -> AutostartStatus {
             .output();
         if let Ok(o) = out {
             if o.status.success() {
-                let xml = String::from_utf8_lossy(&o.stdout);
+                let xml = if o.stdout.starts_with(&[0xff, 0xfe]) || o.stdout.get(1) == Some(&0) {
+                    let units: Vec<_> = o.stdout.chunks_exact(2)
+                        .map(|pair| u16::from_le_bytes([pair[0], pair[1]])).collect();
+                    String::from_utf16_lossy(&units)
+                } else {
+                    String::from_utf8_lossy(&o.stdout).into_owned()
+                };
+                let level = if xml.contains("HighestAvailable") { "旧版高权限任务" } else { "登录任务" };
                 let minimized = xml.contains("--minimized");
                 return AutostartStatus {
                     supported: true,
-                    enabled: true,
+                    enabled: !xml.contains("<Enabled>false</Enabled>"),
                     minimized,
-                    command: Some(format!("计划任务 {AUTOSTART_TASK_NAME} (最高权限登录自启)")),
+                    command: Some(format!("{level} {AUTOSTART_TASK_NAME}")),
                 };
             }
         }
@@ -202,19 +201,11 @@ pub fn get_autostart_status() -> AutostartStatus {
     }
 }
 
-/// 通过 Windows 计划任务（`/RL HIGHEST` 登录触发）设置无 UAC 弹窗、无黑框管理员开机自启
+/// 以普通用户身份在登录时启动托盘。
 pub fn set_autostart(enabled: bool, minimized: bool) -> Result<AutostartStatus> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        // 清理旧版 HKCU Run 项，防止重复拉起
-        let _ = Command::new("reg")
-            .args(["delete", LEGACY_RUN_KEY, "/v", LEGACY_RUN_VALUE, "/f"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-
         if enabled {
             let exe = std::env::current_exe().context("cannot determine current executable")?;
             let exe_esc = exe.to_string_lossy().replace('\'', "''");
@@ -228,10 +219,10 @@ pub fn set_autostart(enabled: bool, minimized: bool) -> Result<AutostartStatus> 
                 ""
             };
             let ps = format!(
-                "$sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value; \
+                "$ErrorActionPreference = 'Stop'; $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value; \
                  $act = New-ScheduledTaskAction -Execute '{exe_esc}'{arg_clause} -WorkingDirectory '{work_dir}'; \
                  $trg = New-ScheduledTaskTrigger -AtLogOn -User $sid; \
-                 $pri = New-ScheduledTaskPrincipal -UserId $sid -LogonType Interactive -RunLevel Highest; \
+                 $pri = New-ScheduledTaskPrincipal -UserId $sid -LogonType Interactive -RunLevel Limited; \
                  $set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero); \
                  Register-ScheduledTask -TaskName '{AUTOSTART_TASK_NAME}' -Action $act -Trigger $trg -Principal $pri -Settings $set -Force | Out-Null"
             );
@@ -241,11 +232,11 @@ pub fn set_autostart(enabled: bool, minimized: bool) -> Result<AutostartStatus> 
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .output()
-                .context("failed to register elevated autostart task")?;
+                .context("failed to register user autostart task")?;
             if !output.status.success() {
                 let err = String::from_utf8_lossy(&output.stderr);
                 bail!(
-                    "创建管理员开机自启计划任务失败 (exit {:?}): {}",
+                    "创建登录自启计划任务失败 (exit {:?}): {}",
                     output.status.code(),
                     err.trim()
                 );
@@ -258,7 +249,17 @@ pub fn set_autostart(enabled: bool, minimized: bool) -> Result<AutostartStatus> 
                 .stderr(Stdio::null())
                 .status();
         }
-        Ok(get_autostart_status())
+        let current = get_autostart_status();
+        anyhow::ensure!(current.enabled == enabled, "无法确认自启计划任务状态");
+        // 清理旧版 HKCU Run 项，防止重复拉起
+        let _ = Command::new("reg")
+            .args(["delete", LEGACY_RUN_KEY, "/v", LEGACY_RUN_VALUE, "/f"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+
+        Ok(current)
     }
     #[cfg(not(windows))]
     {
@@ -267,6 +268,7 @@ pub fn set_autostart(enabled: bool, minimized: bool) -> Result<AutostartStatus> 
     }
 }
 
+#[cfg(windows)]
 fn strip_win_extended_prefix(p: &str) -> String {
     p.strip_prefix(r"\\?\").unwrap_or(p).to_string()
 }
@@ -281,23 +283,17 @@ pub fn check_firewall_status(daemon_exe: &str) -> FirewallStatus {
             "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
              $target = '{normalized}'; \
              try {{ $target = [System.IO.Path]::GetFullPath([Environment]::ExpandEnvironmentVariables($target)) }} catch {{}}; \
-             $matched = @(); \
-             $hasUdp24872 = $false; $hasTcp24873 = $false; $hasUdp24874 = $false; \
-             $rules = Get-NetFirewallRule -DisplayName 'TunaKVM*' -Action Allow -Enabled True -ErrorAction SilentlyContinue; \
-             if ($rules) {{ \
-               foreach ($r in $rules) {{ \
-                 if ($r.DisplayName -eq 'TunaKVM QUIC UDP 24872') {{ $hasUdp24872 = $true }} \
-                 if ($r.DisplayName -eq 'TunaKVM Pairing TCP 24873') {{ $hasTcp24873 = $true }} \
-                 if ($r.DisplayName -eq 'TunaKVM Discovery UDP 24874') {{ $hasUdp24874 = $true }} \
-                 $af = $r | Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue; \
-                 if ($af -and $af.Program -and $af.Program -ne 'Any') {{ \
-                   $p = $af.Program; \
-                   try {{ $p = [System.IO.Path]::GetFullPath([Environment]::ExpandEnvironmentVariables($p)) }} catch {{}}; \
-                   if ($p.Equals($target, [System.StringComparison]::OrdinalIgnoreCase)) {{ $matched += $r.DisplayName }} \
+             $cli = Join-Path (Split-Path $target) 'tunakvm-cli.exe'; \
+             $ports = @(); \
+             foreach ($app in @($target,$cli)) {{ \
+               Get-NetFirewallApplicationFilter -Program $app -ErrorAction SilentlyContinue | Get-NetFirewallRule | ForEach-Object {{ \
+                 if ($_.Direction -eq 'Inbound' -and $_.Action -eq 'Allow' -and $_.Enabled -eq 'True' -and $_.Profile -match 'Private' -and $_.Profile -match 'Domain') {{ \
+                   $f = $_ | Get-NetFirewallPortFilter; \
+                   foreach ($port in $f.LocalPort) {{ if (($app -eq $cli) -eq ($port -eq 24873)) {{ $ports += (''+$f.Protocol+$port) }} }} \
                  }} \
                }} \
              }}; \
-             if ($matched.Count -gt 0) {{ $matched[0] }} elseif ($hasUdp24872 -and $hasTcp24873 -and $hasUdp24874) {{ 'TunaKVM Port Rules (24872-24874)' }} else {{ '' }}"
+             if (!(@('UDP24872','UDP24873','UDP24874','TCP24873') | Where-Object {{ $_ -notin $ports }})) {{ 'TunaKVM (Private / Domain)' }}"
         );
         let out = Command::new("powershell")
             .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
@@ -350,148 +346,44 @@ pub fn check_firewall_status(daemon_exe: &str) -> FirewallStatus {
     }
 }
 
-/// 启动时静默为当前安装路径下的 `tunakvm-daemon.exe` 与 `TunaKVM.exe` 写入入站/出站全放行规则（覆盖专用与公用网络）。
-/// 因程序默认以管理员权限运行，全程无 UAC 弹窗、无黑框。
-pub fn ensure_firewall_rules_silent(daemon_exe: &str, ui_exe: &str) -> Result<FirewallStatus> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        let d_clean = strip_win_extended_prefix(daemon_exe);
-        let u_clean = strip_win_extended_prefix(ui_exe);
-        let d_esc = d_clean.replace('\'', "''");
-        let u_esc = u_clean.replace('\'', "''");
-
-        // 若规则已完全匹配当前路径且包含 24873 UDP 规则则跳过重建
-        let ps = format!(
-            "$ErrorActionPreference = 'SilentlyContinue'; \
-             [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
-             $dPath = '{d_esc}'; \
-             $uPath = '{u_esc}'; \
-             try {{ if ($dPath) {{ $dPath = [System.IO.Path]::GetFullPath($dPath) }} }} catch {{}}; \
-             try {{ if ($uPath) {{ $uPath = [System.IO.Path]::GetFullPath($uPath) }} }} catch {{}}; \
-             $hasDaemonIn = $false; $hasUiIn = $false; $hasPairUdp = $false; \
-             $existing = Get-NetFirewallRule -DisplayName 'TunaKVM*' -ErrorAction SilentlyContinue; \
-             foreach ($r in $existing) {{ \
-               if ($r.DisplayName -eq 'TunaKVM Pairing UDP 24873' -and $r.Enabled -eq 'True') {{ $hasPairUdp = $true }} \
-               $af = $r | Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue; \
-               $p = if ($af -and $af.Program -and $af.Program -ne 'Any') {{ try {{ [System.IO.Path]::GetFullPath([Environment]::ExpandEnvironmentVariables($af.Program)) }} catch {{ $af.Program }} }} else {{ '' }}; \
-               if ($r.DisplayName -eq 'TunaKVM Daemon Inbound' -and $r.Enabled -eq 'True' -and $p.Equals($dPath, [System.StringComparison]::OrdinalIgnoreCase)) {{ $hasDaemonIn = $true }} \
-               if ($r.DisplayName -eq 'TunaKVM UI Inbound' -and $r.Enabled -eq 'True' -and $p.Equals($uPath, [System.StringComparison]::OrdinalIgnoreCase)) {{ $hasUiIn = $true }} \
-             }}; \
-             if (-not ($hasDaemonIn -and $hasUiIn -and $hasPairUdp)) {{ \
-               if ($existing) {{ $existing | Remove-NetFirewallRule -ErrorAction SilentlyContinue }}; \
-               if ($dPath -and (Test-Path $dPath)) {{ \
-                 New-NetFirewallRule -DisplayName 'TunaKVM Daemon Inbound' -Direction Inbound -Action Allow -Program $dPath -Profile Private,Public -Protocol Any | Out-Null; \
-                 New-NetFirewallRule -DisplayName 'TunaKVM Daemon Outbound' -Direction Outbound -Action Allow -Program $dPath -Profile Private,Public -Protocol Any | Out-Null; \
-               }}; \
-               if ($uPath -and (Test-Path $uPath)) {{ \
-                 New-NetFirewallRule -DisplayName 'TunaKVM UI Inbound' -Direction Inbound -Action Allow -Program $uPath -Profile Private,Public -Protocol Any | Out-Null; \
-                 New-NetFirewallRule -DisplayName 'TunaKVM UI Outbound' -Direction Outbound -Action Allow -Program $uPath -Profile Private,Public -Protocol Any | Out-Null; \
-               }}; \
-               New-NetFirewallRule -DisplayName 'TunaKVM QUIC UDP 24872' -Direction Inbound -Action Allow -Protocol UDP -LocalPort 24872 -Profile Private,Public | Out-Null; \
-               New-NetFirewallRule -DisplayName 'TunaKVM Pairing UDP 24873' -Direction Inbound -Action Allow -Protocol UDP -LocalPort 24873 -Profile Private,Public | Out-Null; \
-               New-NetFirewallRule -DisplayName 'TunaKVM Pairing TCP 24873' -Direction Inbound -Action Allow -Protocol TCP -LocalPort 24873 -Profile Private,Public | Out-Null; \
-               New-NetFirewallRule -DisplayName 'TunaKVM Discovery UDP 24874' -Direction Inbound -Action Allow -Protocol UDP -LocalPort 24874 -Profile Private,Public | Out-Null; \
-             }}"
-        );
-
-        let output = Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
-            .creation_flags(CREATE_NO_WINDOW)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output()
-            .context("failed to apply Windows Firewall rules")?;
-
-        if !output.status.success() {
-            let err = String::from_utf8_lossy(&output.stderr);
-            bail!(
-                "写入防火墙规则失败 (exit {:?}): {}",
-                output.status.code(),
-                err.trim()
-            );
-        }
-        Ok(check_firewall_status(daemon_exe))
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (daemon_exe, ui_exe);
-        Ok(check_firewall_status(daemon_exe))
-    }
-}
-
 pub fn allow_firewall_rule(daemon_exe: &str) -> Result<FirewallStatus> {
     #[cfg(windows)]
     {
-        let ui_exe = std::env::current_exe()
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        ensure_firewall_rules_silent(daemon_exe, &ui_exe)
+        use std::os::windows::process::CommandExt;
+        let path = std::env::current_exe()?.with_file_name("tunakvm-daemon.exe");
+        if !path.is_file() || path.canonicalize()? != Path::new(daemon_exe).canonicalize()? {
+            bail!("只允许为当前安装目录的后台服务授权");
+        }
+        let target = strip_win_extended_prefix(&path.to_string_lossy()).replace('\'', "''");
+        let ps = format!(r#"
+$script = {{
+    $ErrorActionPreference = 'Stop'
+    $path = '{target}'
+    foreach ($spec in 'UDP24872','UDP24873','UDP24874','TCP24873') {{
+        $program = if ($spec.EndsWith("24873")) {{ Join-Path (Split-Path $path) 'tunakvm-cli.exe' }} else {{ $path }}
+        $name = "TunaKVM local $spec"
+        $rules = Get-NetFirewallRule -DisplayName $name -ErrorAction SilentlyContinue
+        if ($rules) {{
+            $rules | Set-NetFirewallRule -Program $program -Profile Private,Domain -Enabled True -Direction Inbound -Action Allow -Protocol $spec.Substring(0,3) -LocalPort $spec.Substring(3)
+        }} else {{
+            New-NetFirewallRule -DisplayName $name -Program $program -Profile Private,Domain -Direction Inbound -Action Allow -Protocol $spec.Substring(0,3) -LocalPort $spec.Substring(3)
+        }}
+    }}
+}}
+$encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($script.ToString()))
+$p = Start-Process -FilePath "$PSHOME\powershell.exe" -Verb RunAs -ArgumentList "-NoProfile -EncodedCommand $encoded" -Wait -PassThru -ErrorAction Stop
+exit $p.ExitCode
+"#);
+        let status = Command::new("powershell").args(["-NoProfile", "-NonInteractive", "-Command", &ps])
+            .creation_flags(CREATE_NO_WINDOW).status()?;
+        if !status.success() { bail!("未完成防火墙授权 ({status})"); }
+        Ok(check_firewall_status(daemon_exe))
     }
     #[cfg(not(windows))]
     {
         let _ = daemon_exe;
         bail!("Windows Firewall rule helper is only supported on Windows")
     }
-}
-
-pub fn run_pairing_cli(
-    daemon_exe: &str,
-    mode: &str,
-    identity_dir: &str,
-    address: &str,
-    peer_cert_out: &str,
-    code: Option<String>,
-) -> Result<PairingResult> {
-    let cli_path = locate_cli(daemon_exe);
-    if !cli_path.exists() {
-        bail!("tunakvm-cli executable not found near {}", daemon_exe);
-    }
-    let sub = match mode {
-        "listen" => "pair-listen",
-        "connect" => "pair-connect",
-        _ => bail!("invalid pairing mode: {mode}"),
-    };
-    let mut cmd = Command::new(&cli_path);
-    cmd.args([sub, identity_dir, address, peer_cert_out])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-
-    let mut child = cmd.spawn().context("failed to spawn tunakvm-cli")?;
-    if sub == "pair-connect" {
-        if let Some(c) = code {
-            if let Some(mut stdin) = child.stdin.take() {
-                use std::io::Write;
-                let _ = writeln!(stdin, "{}", c.trim());
-            }
-        }
-    }
-    let output = child.wait_with_output()?;
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-    let parsed_code = stderr
-        .lines()
-        .find_map(|l| l.strip_prefix("Pairing code: "))
-        .and_then(|rest| rest.split_whitespace().next())
-        .map(str::to_string);
-
-    if !output.status.success() {
-        bail!("pairing failed: {stderr}");
-    }
-    let parsed: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_default();
-    Ok(PairingResult {
-        code: parsed_code,
-        fingerprint: parsed["fingerprint"].as_str().map(str::to_string),
-        certificate: parsed["certificate"].as_str().map(str::to_string),
-        output: if stdout.is_empty() { stderr } else { stdout },
-    })
 }
 
 fn locate_cli(daemon_exe: &str) -> PathBuf {
@@ -505,7 +397,7 @@ fn locate_cli(daemon_exe: &str) -> PathBuf {
     base.join(name)
 }
 
-pub const CURRENT_APP_VERSION: &str = "0.0.2";
+pub const CURRENT_APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const GITHUB_LATEST_RELEASE_API: &str =
     "https://api.github.com/repos/RiSASic/TunaKVM/releases/latest";
 

@@ -1,7 +1,7 @@
 {
   "name": "tunakvm-desktop-ui",
   "private": true,
-  "version": "0.0.2",
+  "version": "0.0.3-dev-alpha3",
   "description": "TunaKVM Modern Flat Desktop UI & Zero-RAM Tray App (Tauri v2 + React)",
   "type": "module",
   "scripts": {

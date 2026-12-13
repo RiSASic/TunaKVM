@@ -21,6 +21,10 @@ pub struct ClientConfig {
     pub width: u32,
     pub height: u32,
     pub auto_exit_secs: u64,
+    #[serde(default)]
+    pub receive_input_only: bool,
+    #[serde(default)]
+    pub alternatives: Vec<std::net::SocketAddr>,
 }
 
 pub type MediaCallback = Arc<dyn Fn(VideoUnit, Vec<u8>, u64) -> Result<()> + Send + Sync>;
@@ -31,6 +35,7 @@ pub enum Command {
     Audio { send: bool, receive: bool },
     Pcm(Vec<u8>),
     Clipboard { mime: String, bytes: Vec<u8> },
+    RequestHostStream { mode: String, width: u32, height: u32 },
 }
 
 pub type DataCallback = Arc<dyn Fn(&str, Vec<u8>) -> Result<()> + Send + Sync>;
@@ -146,13 +151,23 @@ impl Client {
                     None => std::future::pending::<()>().await,
                 }
             };
+            let mut c = c;
+            let mut routes = vec![c.address];
+            for addr in c.alternatives.iter().take(12) {
+                if !routes.contains(addr) && !addr.ip().is_unspecified() && !addr.ip().is_multicast() {
+                    routes.push(*addr);
+                }
+            }
+            let mut index = 0;
             loop {
+                c.address = routes[index];
                 state(json!({"state":"connecting","address":c.address.to_string()}));
                 let result = tokio::select! {
                     _ = stopped.changed() => break,
                     _ = wait_deadline(deadline) => break,
                     r = session(&c,&cert,&key,&trusted,&mut rx,&mut commands,media.clone(),state.clone(),data.clone(),gate.clone()) => r,
                 };
+                index = (index + 1) % routes.len();
                 // Always release input state on disconnect so no keys remain stuck.
                 gate.store(false, std::sync::atomic::Ordering::Release);
                 while rx.try_recv().is_ok() {}
@@ -200,7 +215,8 @@ async fn session(
     data: DataCallback,
     input_gate: Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<()> {
-    let endpoint = endpoint("0.0.0.0:0".parse()?, cert, key, &[trusted.to_vec()])
+    let bind = if c.address.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
+    let endpoint = endpoint(bind.parse()?, cert, key, &[trusted.to_vec()])
         .context("tls_cert_failed: failed to build mTLS QUIC endpoint")?;
     let connection = tokio::time::timeout(Duration::from_secs(5), connect_device(&endpoint, c.address))
         .await
@@ -260,7 +276,7 @@ async fn session(
     let host: Capabilities = serde_json::from_value(hello["capabilities"].clone())
         .context("protocol_incompatible: invalid host capabilities")?;
     host.validate()?;
-    input_gate.store(true, std::sync::atomic::Ordering::Release);
+    input_gate.store(!c.receive_input_only, std::sync::atomic::Ordering::Release);
     state(json!({"state":"connected","host":host,"peer_node_id":fingerprint(trusted)}));
 
     let video_connection = connection.clone();
@@ -371,34 +387,58 @@ async fn session(
     let receive_enabled = audio_receive.clone();
     let datagram_connection = connection.clone();
     let audio_callback = data.clone();
+    let datagram_state = state.clone();
     let datagrams = async move {
         loop {
             let packet = datagram_connection.read_datagram().await?;
-            if receive_enabled.load(std::sync::atomic::Ordering::Acquire)
-                && packet.len() >= 25
+            if packet.len() >= 25
                 && packet.len() <= 1200
                 && &packet[..4] == b"LKA1"
-                && packet[24] == 0
-                && (packet.len() - 25) % 4 == 0
             {
-                let callback = audio_callback.clone();
-                let bytes = packet[25..].to_vec();
-                tokio::task::spawn_blocking(move || {
-                    callback("audio/pcm-s16le-48000-stereo", bytes)
-                })
-                .await??;
+                if receive_enabled.load(std::sync::atomic::Ordering::Acquire)
+                    && packet[24] == 0
+                    && (packet.len() - 25) % 4 == 0
+                {
+                    let callback = audio_callback.clone();
+                    let bytes = packet[25..].to_vec();
+                    if !matches!(tokio::task::spawn_blocking(move || {
+                        callback("audio/pcm-s16le-48000-stereo", bytes)
+                    }).await, Ok(Ok(()))) {
+                        datagram_state(json!({"event":"audio.error","error":"PCM callback failed"}));
+                    }
+                }
+            } else if packet.first() == Some(&b'{') {
+                // Mode 4 (Entity Device): host forwards real-time pointer motion/button/wheel datagrams.
+                if let Ok(v) = serde_json::from_slice::<Value>(&packet) {
+                    if let Some(pkt) = v.get("packet") {
+                        datagram_state(json!({
+                            "event": "remote.input",
+                            "packet": pkt, "epoch":v["epoch"], "seq":v["seq"],
+                        }));
+                    }
+                }
             }
         }
         #[allow(unreachable_code)]
         Ok::<(), anyhow::Error>(())
     };
 
+    // Never cancel a partial length-prefixed read when a heartbeat or input wins select.
+    let (frames, mut incoming) = mpsc::channel::<Value>(32);
+    let read_control = async move {
+        loop {
+            frames.send(read_frame(&mut reader).await?).await.context("control receiver stopped")?;
+        }
+        #[allow(unreachable_code)]
+        Ok::<(), anyhow::Error>(())
+    };
     let control = async {
         let mut tick = tokio::time::interval(Duration::from_millis(500));
         let mut last = tokio::time::Instant::now();
         let mut sequence = 1u64;
         let mut epoch = 1;
         let mut video_session = 0u64;
+        let mut allow_video = !c.receive_input_only;
         let mut audio_seq = 0u64;
         let audio_clock = std::time::Instant::now();
         if input_gate.load(std::sync::atomic::Ordering::Acquire) {
@@ -415,26 +455,57 @@ async fn session(
                     write_frame(&mut writer,&json!({"type":"heartbeat","seq":sequence})).await?;sequence+=1;
                 },
                 command=commands.recv()=>{match command.context("client command channel closed")?{
-                    Command::Focus(active)=>{input_gate.store(active,std::sync::atomic::Ordering::Release);while rx.try_recv().is_ok(){}epoch+=1;write_frame(&mut writer,&json!({"type":"focus","epoch":epoch,"active":active})).await?;state(json!({"event":"input.focus","requested":active}));},
+                    Command::Focus(active)=>{allow_video = active && !c.receive_input_only; input_gate.store(active,std::sync::atomic::Ordering::Release);while rx.try_recv().is_ok(){}epoch+=1;write_frame(&mut writer,&json!({"type":"focus","epoch":epoch,"active":active})).await?;state(json!({"event":"input.focus","requested":active}));},
                     Command::Audio{send,receive}=>{audio_send.store(send,std::sync::atomic::Ordering::Release);audio_receive.store(receive,std::sync::atomic::Ordering::Release);state(json!({"event":"audio.settings","send_enabled":send,"receive_enabled":receive}));},
-                    Command::Pcm(bytes)=>{if !audio_send.load(std::sync::atomic::Ordering::Acquire){state(json!({"event":"audio.rejected","reason":"sending disabled"}));continue;}ensure!(!bytes.is_empty()&&bytes.len()%4==0&&bytes.len()<=1152,"PCM datagram size/alignment");audio_seq+=1;let mut packet=b"LKA1".to_vec();packet.extend(1u32.to_le_bytes());packet.extend(audio_seq.to_le_bytes());packet.extend((audio_clock.elapsed().as_micros()as u64).to_le_bytes());packet.push(0);packet.extend(bytes);connection.send_datagram(packet.into())?;},
-                    Command::Clipboard{mime,bytes}=>{ensure!(bytes.len()<=16*1024*1024,"clipboard byte limit");let(name,bytes)=if mime=="text/plain"{let text=String::from_utf8(bytes)?;("CF_UNICODETEXT",text.encode_utf16().chain(Some(0)).flat_map(u16::to_le_bytes).collect::<Vec<_>>())}else{ensure!(mime=="image/png","unsupported clipboard MIME");("PNG",bytes)};let generation=format!("{}-{}",fingerprint(cert),sequence);sequence+=1;let end=bytes.iter().rposition(|b|*b!=0).map(|i|i+1).unwrap_or(0);let hash=blake3::hash(&bytes[..end]).to_hex().to_string();let size=bytes.len();{let mut sources=sources.lock().unwrap();sources.clear();sources.insert(generation.clone(),bytes);}write_frame(&mut writer,&json!({"type":"clipboard_offer","offer":{"generation":generation,"files":[],"formats":[{"id":0,"name":name,"size":size,"hash":hash}]}})).await?;}
+                    Command::Pcm(bytes)=>{if !audio_send.load(std::sync::atomic::Ordering::Acquire){state(json!({"event":"audio.rejected","reason":"sending disabled"}));continue;}ensure!(!bytes.is_empty()&&bytes.len()%4==0&&bytes.len()<=1152,"PCM datagram size/alignment");audio_seq+=1;let mut packet=b"LKA1".to_vec();packet.extend(2u32.to_le_bytes());packet.extend(audio_seq.to_le_bytes());packet.extend((audio_clock.elapsed().as_micros()as u64).to_le_bytes());packet.push(0);packet.extend(bytes);if let Err(e)=connection.send_datagram(packet.into()){state(json!({"event":"audio.error","error":e.to_string()}));}},
+                    Command::Clipboard{mime,bytes}=>{ensure!(bytes.len()<=16*1024*1024,"clipboard byte limit");let(name,bytes)=if mime=="text/plain"{let text=String::from_utf8(bytes)?;("CF_UNICODETEXT",text.encode_utf16().chain(Some(0)).flat_map(u16::to_le_bytes).collect::<Vec<_>>())}else{ensure!(mime=="image/png","unsupported clipboard MIME");("PNG",bytes)};let generation=format!("{}-{}",fingerprint(cert),sequence);sequence+=1;let end=bytes.iter().rposition(|b|*b!=0).map(|i|i+1).unwrap_or(0);let hash=blake3::hash(&bytes[..end]).to_hex().to_string();let size=bytes.len();{let mut sources=sources.lock().unwrap();sources.clear();sources.insert(generation.clone(),bytes);}write_frame(&mut writer,&json!({"type":"clipboard_offer","offer":{"generation":generation,"files":[],"formats":[{"id":0,"name":name,"size":size,"hash":hash}]}})).await?;},
+                    Command::RequestHostStream{mode,width,height}=>{
+                        allow_video = matches!(mode.as_str(), "extend" | "mirror") && !c.receive_input_only;
+                        let method = match mode.as_str() {
+                            "extend" => "display.quick_extend",
+                            "mirror" => "display.quick_mirror",
+                            _ => "display.quick_stop",
+                        };
+                        let req_id = sequence;
+                        sequence += 1;
+                        write_frame(&mut writer, &json!({
+                            "type": "module_request",
+                            "id": req_id,
+                            "method": method,
+                            "params": {
+                                "width": width,
+                                "height": height,
+                                "codec": "h264"
+                            }
+                        })).await?;
+                        state(json!({"event":"stream.requested","mode":mode}));
+                    }
                 }},
                 input=rx.recv()=>{
-                    let input=input.context("input channel closed")?;if !input_gate.load(std::sync::atomic::Ordering::Acquire){continue;}input.validate()?;
+                    let input=input.context("input channel closed")?;if !input_gate.load(std::sync::atomic::Ordering::Acquire){continue;}if input.validate().is_err(){state(json!({"event":"input.invalid"}));continue;}
                     write_frame(&mut writer,&json!({"type":"unified_input","epoch":epoch,"frame":input})).await?;
                 },
-                value=read_frame::<_,Value>(&mut reader)=>{
-                    let v=value?;
+                value=incoming.recv()=>{
+                    let v=value.context("control stream stopped")?;
                     match v["type"].as_str(){
                         Some("clipboard_offer")=>{let offer=v["offer"].clone();let c=connection.clone();let callback=data.clone();let report=state.clone();tokio::spawn(async move{let result:Result<()>=async{let generation=offer["generation"].as_str().context("clipboard generation")?;for format in offer["formats"].as_array().context("clipboard formats")?.iter().take(16){let name=format["name"].as_str().unwrap_or("");if !["CF_UNICODETEXT","PNG","TunaKVM.DibPng"].contains(&name){continue}let size=format["size"].as_u64().context("clipboard size")?as usize;ensure!(size<=16*1024*1024,"clipboard size limit");let mut out=Vec::with_capacity(size);while out.len()<size{let(mut w,mut r)=c.open_bi().await?;write_frame(&mut w,&json!({"channel":"file","request":{"generation":generation,"id":format["id"],"offset":out.len(),"length":262144}})).await?;w.finish()?;let reply:Value=read_frame(&mut r).await?;ensure!(reply["error"].is_null(),"clipboard read rejected");let n=reply["length"].as_u64().context("clipboard block length")?as usize;ensure!(n>0&&n<=262144&&n<=size-out.len(),"clipboard block size");let mut block=vec![0;n];r.read_exact(&mut block).await?;ensure!(reply["hash"]==blake3::hash(&block).to_hex().as_str(),"clipboard block integrity");out.extend(block);}if name=="CF_UNICODETEXT"{ensure!(out.len()%2==0,"UTF16 alignment");let units:Vec<_>=out.chunks_exact(2).map(|b|u16::from_le_bytes(b.try_into().unwrap())).take_while(|u|*u!=0).collect();callback("text/plain",String::from_utf16(&units)?.into_bytes())?;}else{callback("image/png",out)?;}}Ok(())}.await;if let Err(e)=result{report(json!({"event":"clipboard.error","error":e.to_string()}));}});},
                         Some("module_reply")=>state(v.clone()),
                         Some("heartbeat")=>last=tokio::time::Instant::now(),
+                        Some("focus") | Some("place") | Some("key") | Some("unified_input") => {
+                            state(json!({"event":"remote.control","payload":v}));
+                        }
                         Some("force_release_all_keys")=>{input_gate.store(false,std::sync::atomic::Ordering::Release);while rx.try_recv().is_ok(){}state(json!({"event":"input.released"}));},
                         Some("exit_takeover")=>{if v["session"].as_u64()==Some(video_session){input_gate.store(false,std::sync::atomic::Ordering::Release);while rx.try_recv().is_ok(){}state(json!({"event":"video.stopped","session":v["session"]}));}},
                         Some("module_request")=>{
+                            if v["method"]=="group.roster.sync" {
+                                let result = cache_roster(&c.identity_dir, cert, trusted, v["params"]["roster"].clone());
+                                let error = result.err().map(|e| e.to_string());
+                                state(json!({"event":"group.sync","error":error}));
+                                write_frame(&mut writer,&json!({"type":"module_reply","id":v["id"],"result":{},"error":error})).await?;
+                                continue;
+                            }
                             let requested=match v["params"]["spec"]["codec"].as_str(){Some("h264")=>Some(Codec::H264),Some("hevc")=>Some(Codec::Hevc),_=>None};
-                            let supported=v["method"]=="video.enter"&&v["params"]["owner"]==fingerprint(trusted)&&requested.is_some_and(|codec|c.codecs.contains(&codec)&&host.codecs.contains(&codec));
+                            let supported=allow_video&&v["method"]=="video.enter"&&v["params"]["owner"]==fingerprint(trusted)&&requested.is_some_and(|codec|c.codecs.contains(&codec)&&host.codecs.contains(&codec));
                             if supported{video_session=v["params"]["session"].as_u64().context("video session missing")?;state(json!({"event":"video.spec","session":video_session,"spec":v["params"]["spec"]}));input_gate.store(true,std::sync::atomic::Ordering::Release);while rx.try_recv().is_ok(){}epoch+=1;write_frame(&mut writer,&json!({"type":"focus","epoch":epoch,"active":true})).await?;}
                             write_frame(&mut writer,&json!({"type":"module_reply","id":v["id"],"result":if supported{json!({"ready":true})}else{Value::Null},"error":if supported{Value::Null}else{json!("host codec or method unsupported")}})).await?;
                         },
@@ -446,8 +517,32 @@ async fn session(
         #[allow(unreachable_code)]
         Ok::<(), anyhow::Error>(())
     };
-    let result = tokio::select! {r=video=>r,r=control=>r,r=datagrams=>r,r=files=>r};
+    let result = tokio::select! {r=read_control=>r,r=video=>r,r=control=>r,r=datagrams=>r,r=files=>r};
     connection.close(0u32.into(), b"client session end");
     endpoint.close(0u32.into(), b"client exit");
     result
+}
+
+// Bootstrap only over the directly paired administrator's pinned QUIC session.
+fn cache_roster(dir: &std::path::Path, local: &[u8], remote: &[u8], payload: Value) -> Result<()> {
+    use tunakvm_protocol::group::{GroupRoster,accept_updated_roster};
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard=LOCK.lock().unwrap();
+    let next:GroupRoster=serde_json::from_value(payload)?;
+    ensure!(next.admin_device_id==fingerprint(remote),"only paired administrator can update directory");
+    let path=dir.join("signed-roster.json");
+    let current:Option<GroupRoster>=if path.try_exists()? {Some(serde_json::from_slice(&std::fs::read(&path)?)?)} else {None};
+    let next=accept_updated_roster(current.as_ref(),next)?;
+    if let Some(old)=current.as_ref(){
+        ensure!(old.roster_version < next.roster_version || old == &next, "conflicting directory");
+    }
+    let local=fingerprint(local);
+    ensure!(current.is_some() || next.members.iter().any(|m| m.device_id==local && !m.revoked && !next.revoked_device_ids.contains(&local)), "missing local membership");
+    for m in &next.members {
+        ensure!(m.device_certificate_hex==m.membership.device_certificate_hex && m.permissions==m.membership.permissions && m.role==m.membership.role,"membership mismatch");
+    }
+    let tmp=path.with_extension("tmp");
+    std::fs::write(&tmp,serde_json::to_vec(&next)?)?;
+    std::fs::rename(tmp,path)?;
+    Ok(())
 }

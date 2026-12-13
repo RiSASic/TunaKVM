@@ -16,7 +16,7 @@ use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
 pub const MAIN_WINDOW_LABEL: &str = "main";
 pub const TRAY_ID: &str = "tunakvm-tray";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TraySnapshot {
     pub online: bool,
     pub focus_label: String,
@@ -57,8 +57,95 @@ impl TrayState {
     }
 }
 
-/// 按需创建或唤出主窗口
+/// 清理 Windows 下 tao 事件循环在 (0,0) 创建的可见 14x14 `Tao Thread Event Target` 辅助窗口，
+/// 彻底消除桌面左上角残留的异常小窗口，同时保留该 HWND 接收 PostMessage/SendMessage 的能力。
+#[cfg(windows)]
+pub fn sanitize_windows_event_target_window() {
+    use std::ffi::c_void;
+
+    type Hwnd = *mut c_void;
+    const SW_HIDE: i32 = 0;
+    const GWL_STYLE: i32 = -16;
+    const WS_VISIBLE: i32 = 0x1000_0000_u32 as i32;
+    const SWP_NOSIZE: u32 = 0x0001;
+    const SWP_NOMOVE: u32 = 0x0002;
+    const SWP_NOZORDER: u32 = 0x0004;
+    const SWP_NOACTIVATE: u32 = 0x0010;
+    const SWP_FRAMECHANGED: u32 = 0x0020;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn EnumWindows(
+            lp_enum_func: extern "system" fn(Hwnd, isize) -> i32,
+            l_param: isize,
+        ) -> i32;
+        fn GetWindowThreadProcessId(h_wnd: Hwnd, lpdw_process_id: *mut u32) -> u32;
+        fn GetClassNameW(h_wnd: Hwnd, lp_class_name: *mut u16, n_max_count: i32) -> i32;
+        fn IsWindowVisible(h_wnd: Hwnd) -> i32;
+        fn ShowWindow(h_wnd: Hwnd, n_cmd_show: i32) -> i32;
+        fn GetWindowLongW(h_wnd: Hwnd, n_index: i32) -> i32;
+        fn SetWindowLongW(h_wnd: Hwnd, n_index: i32, dw_new_long: i32) -> i32;
+        fn SetWindowPos(
+            h_wnd: Hwnd,
+            h_wnd_insert_after: Hwnd,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            u_flags: u32,
+        ) -> i32;
+    }
+
+    extern "system" fn enum_proc(hwnd: Hwnd, l_param: isize) -> i32 {
+        let current_pid = l_param as u32;
+        let mut pid: u32 = 0;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid != current_pid {
+                return 1;
+            }
+            let mut buf = [0u16; 128];
+            let len = GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+            if len <= 0 {
+                return 1;
+            }
+            let cls = String::from_utf16_lossy(&buf[..len as usize]);
+            if cls == "Tao Thread Event Target" && IsWindowVisible(hwnd) != 0 {
+                ShowWindow(hwnd, SW_HIDE);
+                let style = GetWindowLongW(hwnd, GWL_STYLE);
+                if (style & WS_VISIBLE) != 0 {
+                    SetWindowLongW(hwnd, GWL_STYLE, style & !WS_VISIBLE);
+                    SetWindowPos(
+                        hwnd,
+                        std::ptr::null_mut(),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                    );
+                }
+            }
+        }
+        1
+    }
+
+    let pid = std::process::id();
+    unsafe {
+        EnumWindows(enum_proc, pid as isize);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn sanitize_windows_event_target_window() {}
+
+/// 按需创建或唤出主窗口：
+/// - macOS 使用原生标题栏、交通灯、原生全屏与缩放，绝不照搬 Windows 无边框悬浮窗。
+/// - Windows/Linux 明确分离最小化、隐藏到托盘、关闭当前控制窗口与彻底退出语义，
+///   且不在 WM_SIZE/Resized 中同步调用 set_size 引发重入。
 pub fn open_or_focus_main_window(app: &AppHandle) -> tauri::Result<()> {
+    sanitize_windows_event_target_window();
+
     if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
         let _ = window.unminimize();
         let _ = window.show();
@@ -66,21 +153,45 @@ pub fn open_or_focus_main_window(app: &AppHandle) -> tauri::Result<()> {
         return Ok(());
     }
 
-    let window = WebviewWindowBuilder::new(
+    let mut builder = WebviewWindowBuilder::new(
         app,
         MAIN_WINDOW_LABEL,
         WebviewUrl::App("index.html".into()),
     )
     .title("TunaKVM")
-    .decorations(false)
-    .inner_size(940.0, 640.0)
-    .min_inner_size(880.0, 600.0)
     .resizable(true)
-    .shadow(true)
     .center()
-    .visible(true)
-    .build()?;
+    .visible(true);
 
+    #[cfg(target_os = "macos")]
+    {
+        builder = builder
+            .decorations(true)
+            .inner_size(1060.0, 700.0)
+            .min_inner_size(920.0, 620.0);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        builder = builder
+            .decorations(false)
+            .inner_size(980.0, 660.0)
+            .min_inner_size(880.0, 600.0)
+            .shadow(true);
+    }
+
+    let window = builder.build()?;
+
+    let win_clone = window.clone();
+    window.on_window_event(move |event| {
+        if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+            // 关闭当前控制窗口：隐藏到托盘，不销毁后台守护进程
+            api.prevent_close();
+            let _ = win_clone.hide();
+        }
+    });
+
+    sanitize_windows_event_target_window();
     let _ = window.set_focus();
     Ok(())
 }
@@ -227,29 +338,41 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     }
 
     builder.build(app)?;
+    sanitize_windows_event_target_window();
     Ok(())
 }
 
+/// 仅当快照字段真正发生变化时才异步重建托盘菜单，彻底杜绝每 800ms 轮询在 Windows
+/// `TrackPopupMenu` 模态右键菜单期间重建 HMENU 引发的跨进程 UI 死锁 (`AppHangXProcB1`)。
 pub fn refresh_tray(app: &AppHandle, next: TraySnapshot) -> tauri::Result<()> {
     {
         let tray_state = app.state::<Arc<TrayState>>();
-        *tray_state.snapshot.lock().unwrap() = next.clone();
+        let mut guard = tray_state.snapshot.lock().unwrap();
+        if *guard == next {
+            return Ok(());
+        }
+        *guard = next.clone();
     }
-    if let Some(tray) = app.tray_by_id(TRAY_ID) {
-        let menu = build_tray_menu(app, &next)?;
-        tray.set_menu(Some(menu))?;
-        let tip = if next.online {
-            let mode = if next.work_mode == "takeover" {
-                "全屏接管中"
+
+    let app_handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(tray) = app_handle.tray_by_id(TRAY_ID) {
+            if let Ok(menu) = build_tray_menu(&app_handle, &next) {
+                let _ = tray.set_menu(Some(menu));
+            }
+            let tip = if next.online {
+                let mode = if next.work_mode == "takeover" {
+                    "全屏接管中"
+                } else {
+                    "双机协同"
+                };
+                format!("TunaKVM · {mode} · 当前控制: {}", next.focus_label)
             } else {
-                "双机协同"
+                "TunaKVM · 服务未开启".into()
             };
-            format!("TunaKVM · {mode} · 当前控制: {}", next.focus_label)
-        } else {
-            "TunaKVM · 服务未开启".into()
-        };
-        let _ = tray.set_tooltip(Some(tip));
-    }
+            let _ = tray.set_tooltip(Some(tip));
+        }
+    });
     Ok(())
 }
 
@@ -265,11 +388,16 @@ fn handle_menu_event(app: AppHandle, id: String) {
             app.exit(0);
         }
         "quit_all" => {
-            let _ = app.state::<Arc<DaemonManager>>().stop();
-            app.state::<Arc<TrayState>>()
-                .allow_exit
-                .store(true, Ordering::SeqCst);
-            app.exit(0);
+            tauri::async_runtime::spawn(async move {
+                let manager = app.state::<Arc<DaemonManager>>().inner().clone();
+                if let Err(error) = manager.stop().await {
+                    manager.push_log("warn", format!("退出失败：{error:#}"));
+                    let _ = open_or_focus_main_window(&app);
+                    return;
+                }
+                app.state::<Arc<TrayState>>().allow_exit.store(true, Ordering::SeqCst);
+                app.exit(0);
+            });
         }
         "focus_local" => {
             spawn_tray_rpc("switch", json!({ "target": "local" }));

@@ -79,7 +79,7 @@ export const DeviceDetailView: React.FC = () => {
     : topology?.peers.find((p) => p.node_id === nodeId)?.monitors ?? [];
 
   const peerAudio = !isLocal
-    ? status?.audio?.settings.peers[nodeId] ?? { gain: 1, mute: false, output: null }
+    ? status?.audio?.settings?.peers?.[nodeId] ?? { gain: 1, mute: false, output: null }
     : null;
   const volPct = peerAudio ? Math.round(peerAudio.gain * 100) : 100;
 

@@ -11,7 +11,18 @@ use tunakvm_protocol::group::{
     sign_roster, verify_roster, DevicePermissions, GroupMember, GroupRole, GroupRoster,
 };
 
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct JoinRequest {
+    pub device_id: String,
+    pub alias: String,
+    pub platform: String,
+    pub device_certificate_hex: String,
+    #[serde(default)]
+    pub endpoints: Vec<String>,
+}
+
 pub struct GroupManager {
+    pending: Vec<JoinRequest>,
     identity_dir: PathBuf,
     roster: Option<GroupRoster>,
 }
@@ -24,6 +35,7 @@ impl GroupManager {
             .and_then(|s| serde_json::from_str::<GroupRoster>(&s).ok())
             .filter(|r| verify_roster(r).is_ok());
         Self {
+            pending: vec![],
             identity_dir: identity_dir.to_path_buf(),
             roster,
         }
@@ -38,7 +50,15 @@ impl GroupManager {
     }
 
     fn admin_key_path(&self) -> PathBuf {
+        if let Some(r) = self.roster().filter(|r| !r.admin_rotations.is_empty()) {
+            return self.rotated_key_path(&r.admin_signing_pubkey_hex);
+        }
         self.identity_dir.join("group_admin.key.sealed")
+    }
+
+    fn rotated_key_path(&self, public: &str) -> PathBuf {
+        self.identity_dir
+            .join(format!("group_admin.{public}.key.sealed"))
     }
 
     fn group_peers_dir(&self) -> PathBuf {
@@ -54,7 +74,11 @@ impl GroupManager {
         if let Some(roster) = &self.roster {
             let bytes = serde_json::to_vec_pretty(roster)?;
             let tmp = self.roster_path().with_extension("json.tmp");
-            std::fs::write(&tmp, &bytes)?;
+            use std::io::Write;
+            let mut file = std::fs::File::create(&tmp)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            drop(file);
             std::fs::rename(&tmp, self.roster_path())?;
         } else {
             let _ = std::fs::remove_file(self.roster_path());
@@ -62,9 +86,19 @@ impl GroupManager {
         Ok(())
     }
 
+    fn commit_roster(&mut self, next: &GroupRoster) -> Result<()> {
+        let previous = self.roster.replace(next.clone());
+        if let Err(err) = self.save_roster() {
+            self.roster = previous;
+            return Err(err);
+        }
+        Ok(())
+    }
+
     fn write_sealed_admin_key(
         &self,
         platform: &dyn tunakvm_platform::traits::Desktop,
+        path: &Path,
         pkcs8: &[u8],
     ) -> Result<()> {
         std::fs::create_dir_all(&self.identity_dir)?;
@@ -77,7 +111,7 @@ impl GroupManager {
             opts.mode(0o600);
         }
         use std::io::Write;
-        let mut f = opts.open(self.admin_key_path())?;
+        let mut f = opts.open(path)?;
         f.write_all(&sealed)?;
         f.sync_all()?;
         Ok(())
@@ -86,7 +120,122 @@ impl GroupManager {
     fn read_admin_key(&self, platform: &dyn tunakvm_platform::traits::Desktop) -> Result<Vec<u8>> {
         let sealed = std::fs::read(self.admin_key_path())
             .context("this device does not hold the group admin signing key")?;
-        platform.unprotect_secret(&sealed)
+        let key = platform.unprotect_secret(&sealed)?;
+        let roster = self.roster().context("no active group")?;
+        ensure!(
+            tunakvm_protocol::group::admin_public_key(&key)? == roster.admin_signing_pubkey_hex,
+            "wrong admin key"
+        );
+        Ok(key)
+    }
+
+    pub fn rotate_key(
+        &mut self,
+        desktop: &dyn tunakvm_platform::traits::Desktop,
+        local: &str,
+    ) -> Result<GroupRoster> {
+        let old = self.read_admin_key(desktop)?;
+        let mut next = self.roster().context("no active group")?.clone();
+        ensure!(
+            next.admin_device_id == local,
+            "only the group admin can rotate keys"
+        );
+        let (key, public) = generate_admin_signing_key()?;
+        next.roster_version = next
+            .roster_version
+            .checked_add(1)
+            .context("version exhausted")?;
+        tunakvm_protocol::group::authorize_rotation(&old, &mut next, &public)?;
+        for m in &mut next.members {
+            if !m.revoked && !next.revoked_device_ids.contains(&m.device_id) {
+                m.membership = sign_membership(
+                    &key,
+                    next.group_id.clone(),
+                    &hex::decode(&m.device_certificate_hex)?,
+                    m.role,
+                    m.permissions.clone(),
+                    local.into(),
+                )?;
+            }
+        }
+        sign_roster(&key, &mut next)?;
+        let next = accept_updated_roster(self.roster(), next)?;
+        // The roster rename commits the switch to the new key file.
+        let previous = self.admin_key_path();
+        let path = self.rotated_key_path(&next.admin_signing_pubkey_hex);
+        self.write_sealed_admin_key(desktop, &path, &key)?;
+        if let Err(err) = self.commit_roster(&next) {
+            let _ = std::fs::remove_file(path);
+            return Err(err);
+        }
+        if let Err(err) = std::fs::remove_file(previous) {
+            tracing::warn!(%err, "could not retire previous sealed key");
+        }
+        Ok(next)
+    }
+
+    pub fn pending_requests(&self) -> &[JoinRequest] {
+        &self.pending
+    }
+
+    pub fn request_join(&mut self, req: JoinRequest) -> Result<()> {
+        let roster = self.roster().context("no active group")?;
+        ensure!(self.has_admin_key(), "submit request to the group admin");
+        let cert = hex::decode(&req.device_certificate_hex)?;
+        ensure!(
+            !cert.is_empty() && tunakvm_protocol::transport::fingerprint(&cert) == req.device_id,
+            "certificate identity mismatch"
+        );
+        ensure!(
+            !roster
+                .members
+                .iter()
+                .any(|m| m.device_id == req.device_id && !m.revoked),
+            "already a member"
+        );
+        ensure!(
+            !self.pending.iter().any(|p| p.device_id == req.device_id),
+            "request already pending"
+        );
+        self.pending.push(req);
+        Ok(())
+    }
+
+    pub fn approve_join(
+        &mut self,
+        desktop: &dyn tunakvm_platform::traits::Desktop,
+        local: &str,
+        id: &str,
+        approve: bool,
+        role: GroupRole,
+        permissions: DevicePermissions,
+    ) -> Result<Option<GroupRoster>> {
+        ensure!(
+            self.roster().is_some_and(|r| r.admin_device_id == local),
+            "admin required"
+        );
+        let index = self
+            .pending
+            .iter()
+            .position(|p| p.device_id == id)
+            .context("no pending request")?;
+        if !approve {
+            self.read_admin_key(desktop)?;
+            self.pending.remove(index);
+            return Ok(None);
+        }
+        let req = self.pending[index].clone();
+        self.enroll_member(
+            desktop,
+            local,
+            req.alias,
+            req.platform,
+            &hex::decode(req.device_certificate_hex)?,
+            req.endpoints,
+            role,
+            permissions,
+        )
+        .map(Some)
     }
 
     /// Creates a new TunaKVM Device Group with this device as the Group Admin.
@@ -100,7 +249,12 @@ impl GroupManager {
     ) -> Result<GroupRoster> {
         ensure!(!group_name.trim().is_empty(), "group_name cannot be empty");
         let (pkcs8, pubkey) = generate_admin_signing_key()?;
-        self.write_sealed_admin_key(platform, &pkcs8)?;
+        self.write_sealed_admin_key(
+            platform,
+            &self.identity_dir.join("group_admin.key.sealed"),
+            &pkcs8,
+        )?;
+        self.pending.clear();
         let group_id = generate_group_id()?;
         let device_id = tunakvm_protocol::transport::fingerprint(local_cert_der);
         let perms = DevicePermissions::admin_default();
@@ -136,6 +290,7 @@ impl GroupManager {
                 revoked: false,
             }],
             revoked_device_ids: Vec::new(),
+            admin_rotations: vec![],
             roster_signature_hex: String::new(),
         };
         sign_roster(&pkcs8, &mut roster)?;
@@ -159,9 +314,9 @@ impl GroupManager {
         permissions: DevicePermissions,
     ) -> Result<GroupRoster> {
         let pkcs8 = self.read_admin_key(desktop)?;
-        let roster = self
+        let mut roster = self
             .roster
-            .as_mut()
+            .clone()
             .context("no active device group on this device")?;
         let device_id = tunakvm_protocol::transport::fingerprint(cert_der);
         let cred = sign_membership(
@@ -175,7 +330,7 @@ impl GroupManager {
         roster.revoked_device_ids.retain(|id| id != &device_id);
         roster.members.retain(|m| m.device_id != device_id);
         roster.members.push(GroupMember {
-            device_id,
+            device_id: device_id.clone(),
             alias,
             platform,
             device_certificate_hex: hex::encode(cert_der),
@@ -185,13 +340,16 @@ impl GroupManager {
             membership: cred,
             revoked: false,
         });
-        roster.roster_version += 1;
-        sign_roster(&pkcs8, roster)?;
-        verify_roster(roster)?;
-        let out = roster.clone();
-        self.save_roster()?;
+        roster.roster_version = roster
+            .roster_version
+            .checked_add(1)
+            .context("version exhausted")?;
+        sign_roster(&pkcs8, &mut roster)?;
+        verify_roster(&roster)?;
+        self.commit_roster(&roster)?;
+        self.pending.retain(|p| p.device_id != device_id);
         self.materialize_peer_certs()?;
-        Ok(out)
+        Ok(roster)
     }
 
     /// Removes and revokes a member from the group.
@@ -263,17 +421,24 @@ impl GroupManager {
     /// Imports a signed roster received from an authenticated group member.
     pub fn import_roster(&mut self, incoming: GroupRoster) -> Result<GroupRoster> {
         let accepted = accept_updated_roster(self.roster.as_ref(), incoming)?;
-        self.roster = Some(accepted.clone());
-        self.save_roster()?;
+        self.commit_roster(&accepted)?;
+        self.pending.retain(|p| {
+            !accepted
+                .members
+                .iter()
+                .any(|m| !m.revoked && m.device_id == p.device_id)
+        });
         self.materialize_peer_certs()?;
         Ok(accepted)
     }
 
     /// Leaves the current device group on this device and removes materialized group peer certs.
     pub fn leave_group(&mut self) -> Result<()> {
+        let key = self.admin_key_path();
+        self.pending.clear();
         self.roster = None;
         self.save_roster()?;
-        let _ = std::fs::remove_file(self.admin_key_path());
+        let _ = std::fs::remove_file(key);
         let _ = std::fs::remove_dir_all(self.group_peers_dir());
         Ok(())
     }

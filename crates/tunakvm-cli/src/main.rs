@@ -115,22 +115,20 @@ async fn main() -> Result<()> {
             },
         )?;
         let peer = if a[0] == "pair-listen" {
-            let code = match std::env::var("TUNAKVM_PAIRING_KEY") {
-                Ok(key) => key,
-                Err(_) => tunakvm_protocol::pairing::random_code()?,
-            };
-            if std::env::var_os("TUNAKVM_PAIRING_KEY").is_some() {
-                eprintln!("Custom-key pairing open for {pair_seconds} seconds");
-            } else {
-                eprintln!("Pairing code: {code} ({pair_seconds} seconds)");
-            }
+            let code = std::env::var("TUNAKVM_PAIRING_KEY")
+                .context("TUNAKVM_PAIRING_KEY is required (legacy 6-digit pairing codes are removed in alpha3)")?;
+            anyhow::ensure!(
+                code.trim().len() >= 12,
+                "temporary P2P key must be at least 12 characters"
+            );
+            eprintln!("Temporary P2P listener open for {pair_seconds} seconds");
             tokio::time::timeout(
                 std::time::Duration::from_secs(pair_seconds),
                 tunakvm_protocol::pairing::listen(addr, &c, &k, &code),
             )
             .await??
         } else {
-            eprintln!("Enter the pairing code or custom key shown on the other computer:");
+            eprintln!("Enter the one-time P2P session key:");
             let mut code = String::new();
             if let Ok(key) = std::env::var("TUNAKVM_PAIRING_KEY") {
                 code = key

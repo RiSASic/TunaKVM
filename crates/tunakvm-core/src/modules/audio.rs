@@ -11,7 +11,8 @@ pub struct AudioState {
     pub service: OnceLock<Arc<dyn AudioService>>,
     pub factory: OnceLock<CodecFactory>,
     pub settings: Mutex<AudioSettings>,
-    configure_lock: Mutex<()>,
+    // Once a live request arrives, delayed startup retries must never overwrite it.
+    live_configuration: Mutex<bool>,
     codecs: Mutex<HashMap<String, Box<dyn AudioCodec>>>,
     pub mic: tokio::sync::broadcast::Sender<Vec<u8>>,
 }
@@ -21,7 +22,7 @@ impl Default for AudioState {
             service: OnceLock::new(),
             factory: OnceLock::new(),
             settings: Mutex::new(AudioSettings::default()),
-            configure_lock: Mutex::new(()),
+            live_configuration: Mutex::new(false),
             codecs: Mutex::new(HashMap::new()),
             mic: tokio::sync::broadcast::channel(32).0,
         }
@@ -148,8 +149,40 @@ impl App {
             }
         }
     }
+    pub fn restore_audio_preferences(&self) -> Result<()> {
+        let live = self.audio.live_configuration.lock().unwrap();
+        if *live || self.stopping.load(std::sync::atomic::Ordering::Acquire) {
+            return Ok(());
+        }
+        let path = self.config.identity_dir.join("audio-preferences.json");
+        if !path.try_exists()? {
+            return Ok(());
+        }
+        let mut settings: AudioSettings = serde_json::from_slice(&std::fs::read(path)?)?;
+        // Microphone capture requires a fresh explicit action.
+        if settings.microphone {
+            settings.microphone = false;
+            settings.send_enabled = false;
+        }
+        self.audio.configure(settings)
+    }
+
     pub fn audio_rpc(&self, method: &str, p: Value) -> Result<Value> {
-        let _configuration = self.audio.configure_lock.lock().unwrap();
+        self.audio_request(method, p, false)
+    }
+
+    pub(crate) fn audio_request(&self, method: &str, p: Value, local: bool) -> Result<Value> {
+        let mut live = self.audio.live_configuration.lock().unwrap();
+        let mut apply = |settings: AudioSettings| -> Result<()> {
+            *live = true;
+            if local {
+                let path = self.config.identity_dir.join("audio-preferences.json");
+                let tmp = path.with_extension("json.tmp");
+                std::fs::write(&tmp, serde_json::to_vec_pretty(&settings)?)?;
+                std::fs::rename(tmp, path)?;
+            }
+            self.audio.configure(settings)
+        };
         let service = self.audio.service.get().context("audio disabled")?;
         match method {
             "audio.list-devices" => Ok(json!(service.devices()?)),
@@ -170,7 +203,7 @@ impl App {
                 if let Some(mute) = options.mute_local_on_send {
                     s.mute_local_on_send = mute;
                 }
-                self.audio.configure(s)?;
+                apply(s)?;
                 service.status()
             }
             "audio.route" => {
@@ -180,7 +213,7 @@ impl App {
                     bail!("invalid legacy route");
                 }
                 s.receive_enabled = mode != "local";
-                self.audio.configure(s)?;
+                apply(s)?;
                 service.status()
             }
             "audio.configure" => {
@@ -194,7 +227,7 @@ impl App {
                 if p.get("mute_local_on_send").is_none() {
                     s.mute_local_on_send = s.mute_local;
                 }
-                self.audio.configure(s)?;
+                apply(s)?;
                 service.status()
             }
             "audio.set-peer" => {
@@ -210,7 +243,7 @@ impl App {
                 if let Some(o) = p["output"].as_str() {
                     peer.output = Some(o.into())
                 };
-                self.audio.configure(s)?;
+                apply(s)?;
                 service.status()
             }
             _ => bail!("unknown audio method"),

@@ -204,7 +204,7 @@ impl DaemonManager {
         // 确保配置文件已在可写用户目录初始化
         let cfg_p = PathBuf::from(&cfg);
         if !cfg_p.exists() {
-            let _ = ensure_default_config(&cfg_p, exe_p.parent());
+            ensure_default_config(&cfg_p, exe_p.parent())?;
         }
 
         let mut guard = self.child.lock().unwrap();
@@ -253,27 +253,19 @@ impl DaemonManager {
         Ok(pid)
     }
 
-    pub fn stop(&self) -> Result<()> {
-        let mut guard = self.child.lock().unwrap();
-        if let Some(mut child) = guard.take() {
-            let pid = child.id();
-            let _ = child.kill();
-            let _ = child.wait();
-            self.push_log("info", format!("已停止后台服务 (PID {pid})"));
+    pub async fn stop(&self) -> Result<()> {
+        if !crate::ipc::probe_daemon().await && self.state(false).managed_pid.is_none() {
             return Ok(());
         }
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            let _ = Command::new("taskkill")
-                .args(["/IM", "tunakvm-daemon.exe", "/F"])
-                .creation_flags(CREATE_NO_WINDOW)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-            self.push_log("info", "已请求停止后台 tunakvm-daemon.exe".into());
+        crate::ipc::call_rpc("daemon.shutdown", json!({})).await?;
+        for _ in 0..50 {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            if self.state(false).managed_pid.is_none() && !crate::ipc::probe_daemon().await {
+                self.push_log("info", "后台服务已停止".into());
+                return Ok(());
+            }
         }
-        Ok(())
+        bail!("后台服务尚未退出，已保留运行中的进程")
     }
 }
 
@@ -467,15 +459,12 @@ pub fn ensure_default_config(path: &Path, exe_dir: Option<&Path>) -> Result<()> 
         let _ = std::fs::create_dir_all(parent.join(".identity"));
         let _ = std::fs::create_dir_all(parent.join("peers"));
     }
-    if path.exists() {
-        // 校验已有配置文件是否包含有效的 listen 字段，若损坏则自动重建
-        if let Ok(existing) = std::fs::read_to_string(path) {
-            if let Ok(tbl) = toml::from_str::<toml::Table>(&existing) {
-                if tbl.get("listen").and_then(|v| v.as_str()).is_some() {
-                    return Ok(());
-                }
-            }
-        }
+    if path.try_exists()? {
+        let existing = std::fs::read_to_string(path)?;
+        let table: toml::Table = toml::from_str(&existing).context("配置损坏，已保留原文件")?;
+        anyhow::ensure!(table.get("listen").and_then(|v| v.as_str()).is_some(),
+            "配置缺少 listen，已保留原文件");
+        return Ok(());
     }
 
     let ip = crate::system::detect_lan_ipv4().unwrap_or_else(|| "0.0.0.0".into());
@@ -523,7 +512,35 @@ input = "local"
         ),
     };
 
-    std::fs::write(path, content)?;
+    create_private(path, content.as_bytes())?;
+    Ok(())
+}
+
+fn create_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+fn save_text(path: impl AsRef<Path>, content: String) -> Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let path = path.as_ref();
+    let tmp = path.with_extension(format!("{}.{}.tmp", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+    create_private(&tmp, content.as_bytes())?;
+    if let Err(error) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(tmp);
+        return Err(error.into());
+    }
     Ok(())
 }
 
@@ -563,7 +580,7 @@ pub fn update_edge_config(path: &str, edge: &str, dwell_ms: u64, max_speed: i32)
         "edge_max_speed".into(),
         toml::Value::Integer(max_speed as i64),
     );
-    std::fs::write(path, toml::to_string_pretty(&table)?)?;
+    save_text(path, toml::to_string_pretty(&table)?)?;
     Ok(())
 }
 
@@ -582,7 +599,7 @@ pub fn update_peer_edge_config(path: &str, peer_id: &str, edge: &str) -> Result<
             .as_table_mut()
             .context("peer_edges 必须是 TOML 表")?;
         peer_edges.insert(peer_id.to_string(), toml::Value::String(edge.to_string()));
-        std::fs::write(path, toml::to_string_pretty(&table)?)?;
+        save_text(path, toml::to_string_pretty(&table)?)?;
     }
 
     let mut favs = load_favorites();
@@ -611,10 +628,15 @@ pub fn enroll_trusted_peer(
     let peers_dir = cfg_dir.join("peers");
     std::fs::create_dir_all(&peers_dir)?;
 
-    let short = &fingerprint[..fingerprint.len().min(16)];
-    let cert_rel = format!("peers/{short}.der");
+    anyhow::ensure!(!cert_bytes.is_empty() && crate::pairing::cert_fingerprint(cert_bytes) == fingerprint,
+        "设备证书与指纹不匹配");
+    let cert_rel = format!("peers/{}.der", &fingerprint[..16]);
     let cert_abs = cfg_dir.join(&cert_rel);
-    std::fs::write(&cert_abs, cert_bytes)?;
+    if cert_abs.try_exists()? {
+        anyhow::ensure!(std::fs::read(&cert_abs)? == cert_bytes, "证书文件冲突，保留已有配对");
+    } else {
+        create_private(&cert_abs, cert_bytes)?;
+    }
 
     if !cfg_p.exists() {
         ensure_default_config(&cfg_p, None)?;
@@ -628,18 +650,8 @@ pub fn enroll_trusted_peer(
         .as_array_mut()
         .context("trusted_peers 必须是数组")?;
 
-    // 去重：按 fingerprint 或 address 更新已有条目
-    arr.retain(|entry| {
-        let same_fp = entry
-            .get("fingerprint")
-            .and_then(|v| v.as_str())
-            .is_some_and(|fp| fp == fingerprint);
-        let same_addr = entry
-            .get("address")
-            .and_then(|v| v.as_str())
-            .is_some_and(|a| a == peer_address);
-        !same_fp && !same_addr
-    });
+    // DHCP can reassign an address. Only the certificate identifies a pairing.
+    arr.retain(|entry| entry.get("fingerprint").and_then(|v| v.as_str()) != Some(fingerprint));
 
     let mut peer_tbl = toml::Table::new();
     peer_tbl.insert("address".into(), toml::Value::String(peer_address.into()));
@@ -651,7 +663,7 @@ pub fn enroll_trusted_peer(
     peer_tbl.insert("connect".into(), toml::Value::Boolean(true));
     arr.push(toml::Value::Table(peer_tbl));
 
-    std::fs::write(&cfg_p, toml::to_string_pretty(&table)?)?;
+    save_text(&cfg_p, toml::to_string_pretty(&table)?)?;
 
     // 同步写入常用电脑列表
     let mut favs = load_favorites();
@@ -702,7 +714,7 @@ pub fn remove_trusted_peer(config_path: &str, peer_id: &str) -> Result<()> {
         if let Some(pe) = table.get_mut("peer_edges").and_then(|v| v.as_table_mut()) {
             pe.remove(peer_id);
         }
-        std::fs::write(&cfg_p, toml::to_string_pretty(&table)?)?;
+        save_text(&cfg_p, toml::to_string_pretty(&table)?)?;
     }
 
     let mut favs = load_favorites();
@@ -728,7 +740,7 @@ pub fn save_favorites(list: &[FavoritePeer]) -> Result<()> {
     if let Some(parent) = p.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(p, serde_json::to_string_pretty(list)?)?;
+    save_text(p, serde_json::to_string_pretty(list)?)?;
     Ok(())
 }
 
@@ -749,6 +761,26 @@ pub fn save_ui_prefs(prefs: &Value) -> Result<()> {
     if let Some(parent) = p.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(p, serde_json::to_string_pretty(prefs)?)?;
+    save_text(p, serde_json::to_string_pretty(prefs)?)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn damaged_config_is_not_reinitialized() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("tuna-config-{}", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        let path = dir.join("config.toml");
+        create_private(&path, b"[unfinished")?;
+        assert!(ensure_default_config(&path, None).is_err());
+        assert_eq!(std::fs::read(&path)?, b"[unfinished");
+        save_text(&path, "listen = '127.0.0.1:24872'".into())?;
+        ensure_default_config(&path, None)?;
+        assert_eq!(std::fs::read_to_string(&path)?, "listen = '127.0.0.1:24872'");
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
 }

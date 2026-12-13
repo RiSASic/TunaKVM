@@ -20,8 +20,8 @@ echo "==> 2/3 构建桌面端前端静态资源"
   npm run build
 )
 
-echo "==> 3/3 打包 releases/TunaKVM-Linux-x86_64.tar.gz 与 .deb"
-mkdir -p releases
+echo "==> 3/3 打包 releases/v0.0.3-local/TunaKVM-Linux-x86_64.tar.gz 与 .deb"
+mkdir -p releases/v0.0.3-local
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
 
@@ -51,7 +51,7 @@ TunaKVM Linux x86_64 (X11) 安装与使用说明
      再执行：cd apps/desktop-ui && npx tauri build --config src-tauri/tauri.linux.conf.json
 EOF
 
-TGZ_OUT="$ROOT/releases/TunaKVM-Linux-x86_64.tar.gz"
+TGZ_OUT="$ROOT/releases/v0.0.3-local/TunaKVM-Linux-x86_64.tar.gz"
 rm -f "$TGZ_OUT"
 tar -C "$STAGE" -czf "$TGZ_OUT" tunakvm-linux-x86_64
 
@@ -64,7 +64,7 @@ if command -v dpkg-deb >/dev/null 2>&1; then
   chmod 755 "$DEB_ROOT/usr/local/bin/tunakvm-daemon" "$DEB_ROOT/usr/local/bin/tunakvm-cli"
   cat > "$DEB_ROOT/DEBIAN/control" <<'EOF'
 Package: tunakvm
-Version: 0.0.2
+Version: 0.0.3~dev
 Section: net
 Priority: optional
 Architecture: amd64
@@ -73,9 +73,9 @@ Description: TunaKVM cross-platform LAN KVM daemon and CLI (X11)
  Authenticated mTLS QUIC LAN keyboard/mouse sharing, device groups,
  and multi-path LAN discovery for Linux x86_64 (X11).
 EOF
-  DEB_OUT="$ROOT/releases/TunaKVM-Linux-x86_64.deb"
+  DEB_OUT="$ROOT/releases/v0.0.3-local/TunaKVM-Linux-x86_64.deb"
   rm -f "$DEB_OUT"
   dpkg-deb --build --root-owner-group "$DEB_ROOT" "$DEB_OUT"
 fi
 
-ls -lh "$ROOT/releases"/TunaKVM-Linux-x86_64.*
+ls -lh "$ROOT/releases/v0.0.3-local"/TunaKVM-Linux-x86_64.*

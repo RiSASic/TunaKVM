@@ -11,9 +11,11 @@ import { PermissionsView } from '@/views/PermissionsView';
 import { MediaView } from '@/views/MediaView';
 import { SettingsView } from '@/views/SettingsView';
 import { useTunaKvmStore } from '@/store/useTunaKvmStore';
+import { isMacOsPlatform } from '@/lib/platform';
 
 export const App: React.FC = () => {
   const tab = useTunaKvmStore((s) => s.tab);
+  const setTab = useTunaKvmStore((s) => s.setTab);
   const theme = useTunaKvmStore((s) => s.theme);
   const initializing = useTunaKvmStore((s) => s.initializing);
   const status = useTunaKvmStore((s) => s.status);
@@ -103,10 +105,36 @@ export const App: React.FC = () => {
     };
   }, [bootstrap, pollFast]);
 
+  // macOS 原生快捷键（⌘, 打开设置，⌘W 关闭主窗口隐藏到托盘）
+  useEffect(() => {
+    const isMac = isMacOsPlatform();
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (isMac && e.metaKey && !e.shiftKey && !e.altKey) {
+        if (e.key === ',') {
+          e.preventDefault();
+          setTab('settings');
+        } else if (e.key.toLowerCase() === 'w') {
+          e.preventDefault();
+          void client.windowClose();
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [setTab]);
+
   return (
-    <div className="flex h-full w-full overflow-hidden border border-[#E5E7EB] bg-[#FFFFFF] text-[#111827] dark:border-[#2A2D35] dark:bg-[#1E2025] dark:text-[#F3F4F6]">
+    <div
+      onContextMenu={(e) => {
+        const tag = (e.target as HTMLElement | null)?.tagName;
+        if (tag !== 'INPUT' && tag !== 'TEXTAREA' && !(e.target as HTMLElement | null)?.isContentEditable) {
+          e.preventDefault();
+        }
+      }}
+      className="flex h-full w-full overflow-hidden border border-[#E6E8EE] bg-[#F8F9FB] text-[#111827] antialiased dark:border-[#262933] dark:bg-[#17191E] dark:text-[#F3F4F6]"
+    >
       <Sidebar />
-      <div className="flex min-w-0 flex-1 flex-col overflow-hidden bg-[#FFFFFF] dark:bg-[#1E2025]">
+      <div className="flex min-w-0 flex-1 flex-col overflow-hidden bg-[#F8F9FB] dark:bg-[#17191E]">
         <TopBar />
         {updateBanner && (
           <div className="flex shrink-0 items-center justify-between gap-3 border-b border-blue-200 bg-blue-50 px-5 py-2 text-xs text-blue-800 dark:border-blue-500/30 dark:bg-blue-950/40 dark:text-blue-200">

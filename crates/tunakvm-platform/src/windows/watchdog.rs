@@ -53,7 +53,7 @@ pub fn monitor(pid: u32, seconds: Option<u64>, audio: &Path, ready: &Path) -> Re
         }
         let _handle = Handle(process);
         // Snapshot only the inactive dedicated output. Never detach a pre-existing screen.
-        let display = super::video::idle_managed_display_name().ok();
+        let displays = super::video::idle_outputs();
         std::fs::write(ready, b"ready")?;
         let wait = WaitForSingleObject(
             process,
@@ -120,9 +120,15 @@ pub fn monitor(pid: u32, seconds: Option<u64>, audio: &Path, ready: &Path) -> Re
             }
         }
         let input_audio_recovery_us = started.elapsed().as_micros();
-        if let Some(name) = display {
-            if let Err(e) = super::video::detach_managed_display(&name) {
+        for (name, key) in displays {
+            let claim = super::video::lease_path(audio, &name);
+            if std::fs::read_to_string(&claim).ok().as_ref() != Some(&key) {
+                continue;
+            }
+            if let Err(e) = super::video::detach_managed_display(&name, &key) {
                 errors.push(format!("display: {e:#}"));
+            } else {
+                let _ = std::fs::remove_file(claim);
             }
         }
         let _ = std::fs::remove_file(ready);

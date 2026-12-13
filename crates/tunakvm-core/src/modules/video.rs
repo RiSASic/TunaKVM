@@ -252,18 +252,27 @@ impl App {
             }
         }
         let id = p["display_id"].as_str().context("display_id required")?;
-        let item = self
+        let item_opt = self
             .enumerate_displays()?
             .into_iter()
-            .find(|d| d.display_id == id)
-            .context("unknown display")?;
+            .find(|d| d.display_id == id);
+        // Make stop and destroy idempotent: if the display was already reclaimed when a peer
+        // disconnected, clean any lingering sessions and return the refreshed matrix instead of
+        // failing with `unknown display`.
+        if item_opt.is_none() && matches!(method, "display.stream.stop" | "display.destroy") {
+            let _ = self.stop_display_stream(id);
+            return Ok(json!(self.video.matrix.lock().unwrap().list()));
+        }
+        let item = item_opt.context("unknown display")?;
         let generation = p
             .get("generation")
             .filter(|v| !v.is_null())
             .map(|v| v.as_u64().context("invalid generation"))
             .transpose()?
             .unwrap_or(item.generation);
-        ensure!(generation == item.generation, "stale display generation");
+        if !matches!(method, "display.stream.stop" | "display.destroy") {
+            ensure!(generation == item.generation, "stale display generation");
+        }
         match method {
             "display.assign" => {
                 let peer = p["sink_peer_id"]
@@ -348,6 +357,39 @@ impl App {
         }
         Ok(json!(self.video.matrix.lock().unwrap().list()))
     }
+
+    /// Allows an authenticated peer (e.g. Android tablet) to request a quick extended display
+    /// or primary display mirror stream directly from the host without manual matrix setup.
+    pub async fn quick_peer_stream(self: &Arc<Self>, peer: &str, method: &str, p: Value) -> Result<Value> {
+        let _transaction = self.video.transaction.lock().await;
+        if method == "display.quick_stop" {
+            self.reclaim_video_peer(peer)?;
+            return Ok(json!({"stopped": true}));
+        }
+        ensure!(!self.platform.status().emergency_latched, "emergency latch active");
+        let extend = method == "display.quick_extend";
+        ensure!(extend || method == "display.quick_mirror", "unknown display mode");
+        let mode = if extend { "extend" } else { "takeover" };
+        let running = self.video.active.lock().unwrap().values()
+            .find(|a| a.source && a.peer == peer && a.spec.presentation == mode)
+            .map(|a| a.session);
+        if let Some(session) = running {
+            return Ok(json!({"streaming":true,"session":session,"mode":mode}));
+        }
+        self.reclaim_video_peer(peer)?;
+        if extend {
+            // Use the negotiated sink topology. Only an owned virtual output may
+            // carry an extension. Never silently expose an existing desktop.
+            return self.start_mode_locked("extend", peer, &json!({"codec":p["codec"]})).await;
+        }
+        let primary = self.platform.topology()?.into_iter().find(|m|m.primary).map(|m|m.name);
+        let displays = self.enumerate_displays()?;
+        let display = displays.iter().find(|d|!d.virtual_display && primary.as_ref()==Some(&d.display_id))
+            .or_else(|| displays.iter().find(|d|!d.virtual_display))
+            .context("no physical display available on host")?;
+        self.start_display(&display.display_id, peer, mode, false, p["codec"].as_str()).await?;
+        Ok(json!({"streaming":true,"display_id":display.display_id,"mode":mode}))
+    }
     fn stop_display_stream(&self, id: &str) -> Result<()> {
         let sessions: Vec<_> = self
             .video
@@ -386,6 +428,10 @@ impl App {
                 "stop existing streams before takeover"
             );
         }
+        self.start_mode_locked(mode, target, &p).await
+    }
+
+    async fn start_mode_locked(self: &Arc<Self>, mode: &str, target: &str, p: &Value) -> Result<Value> {
         let mut ephemeral = false;
         let id = if let Some(id) = p["display_id"].as_str() {
             id.to_string()
@@ -534,6 +580,7 @@ impl App {
         ephemeral: bool,
         codec: &str,
     ) -> Result<()> {
+        ensure!(self.server_allows(peer, "allow_video"), "video disabled for peer");
         ensure!(
             ["extend", "takeover"].contains(&mode),
             "invalid presentation"
@@ -755,6 +802,7 @@ impl App {
     ) -> Result<()> {
         loop {
             let mut stream = connection.accept_uni().await?;
+            if !self.server_allows(&peer, "allow_video") { continue; }
             let app = self.clone();
             let peer = peer.clone();
             let connection_id = connection.stable_id();
