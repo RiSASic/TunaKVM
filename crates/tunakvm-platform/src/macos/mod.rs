@@ -170,6 +170,8 @@ impl StatusCache {
 }
 
 pub struct Native {
+    generation:Arc<AtomicU64>,
+    ready:Arc<AtomicBool>,
     status: Arc<StatusCache>,
     pub system: Arc<System>,
     stopped: Arc<AtomicBool>,
@@ -243,53 +245,59 @@ impl Native {
         if permissions["accessibility"] != true || permissions["input_monitoring"] != true {
             eprintln!("macOS input disabled by TCC: {permissions}");
         }
-        let mut events = system.connect("events.subscribe", json!({}))?;
-        let _ = events.set_read_timeout(Some(Duration::from_millis(250)));
         let stopped = Arc::new(AtomicBool::new(false));
         let status = StatusCache::poll(&system, "status", json!({}));
-        let events_status = status.clone();
         let done = stopped.clone();
+        let generation=Arc::new(AtomicU64::new(1));
+        let ready=Arc::new(AtomicBool::new(false));
+        let (epoch,available,bridge)=(generation.clone(),ready.clone(),system.clone());
         std::thread::spawn(move || {
             while !done.load(Ordering::Acquire) {
-                match read(&mut events) {
-                    Ok(bytes) => {
-                        if let Ok(v) = serde_json::from_slice::<Value>(&bytes) {
-                            let event = match v["event"].as_str() {
-                                Some("input") => serde_json::from_value(v["packet"].clone())
-                                    .ok()
-                                    .map(DesktopEvent::Input),
-                                Some("emergency") => {
-                                    events_status.invalidate();
-                                    Some(DesktopEvent::Emergency)
-                                }
-                                Some("edge") => Some(DesktopEvent::Edge {
-                                    side: v["side"].as_str().unwrap_or("").into(),
-                                    fraction: v["fraction"].as_f64().unwrap_or(0.5),
-                                }),
-                                _ => None,
-                            };
-                            if let Some(e) = event {
-                                if tx.blocking_send(e).is_err() {
-                                    break;
-                                }
+                let subscribe=|| -> Result<()> {
+                    let mut events=bridge.connect("events.subscribe",json!({}))?;
+                    events.set_read_timeout(Some(Duration::from_millis(600)))?;
+                    while !done.load(Ordering::Acquire) {
+                        // Timeout, truncation and decode errors retire the entire stream.
+                        let mut header=[0;4];
+                        events.read_exact(&mut header)?;
+                        let size=u32::from_le_bytes(header) as usize;
+                        ensure!((1..=65536).contains(&size),"bad native input frame");
+                        let mut bytes=vec![0;size];
+                        events.read_exact(&mut bytes)?;
+                        let v:Value=serde_json::from_slice(&bytes)?;
+                        let event=match v["event"].as_str() {
+                            Some("alive")=>{
+                                let live=v["ready"]==true;
+                                if available.swap(live,Ordering::AcqRel) && !live {anyhow::bail!("tap disabled")}
+                                continue
                             }
-                        }
+                            Some("emergency")=>DesktopEvent::Emergency,
+                            Some("input")=>DesktopEvent::Captured {
+                                generation:v["generation"].as_u64().context("missing generation")?,
+                                packet:serde_json::from_value(v["packet"].clone())?,
+                            },
+                            Some("edge") if available.load(Ordering::Acquire)=>DesktopEvent::NativeEdge {
+                                generation:epoch.load(Ordering::Acquire),
+                                returning:v["returning"]==true,
+                                side:v["side"].as_str().context("edge")?.into(),
+                                fraction:v["fraction"].as_f64().unwrap_or(0.5),
+                            },
+                            _=>continue,
+                        };
+                        tx.try_send(event).map_err(|_|anyhow::anyhow!("event queue unavailable"))?;
                     }
-                    Err(e) => {
-                        if e.downcast_ref::<std::io::Error>().is_some_and(|e| {
-                            matches!(
-                                e.kind(),
-                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                            )
-                        }) {
-                            continue;
-                        }
-                        break;
-                    }
+                    Ok(())
+                };
+                if subscribe().is_err() {
+                    available.store(false,Ordering::Release);
+                    epoch.fetch_add(1,Ordering::AcqRel);
+                    let _=tx.try_send(DesktopEvent::SessionLocked);
+                    let _=bridge.rpc("release",json!({}));
+                    std::thread::sleep(Duration::from_millis(200));
                 }
             }
         });
-        Ok(Arc::new(Self { system, stopped, status }))
+        Ok(Arc::new(Self { system, stopped, status, generation,ready }))
     }
     pub fn stop(&self) {
         self.stopped.store(true, Ordering::Release);
@@ -311,8 +319,12 @@ impl Desktop for Native {
         self.system.rpc("place", json!({"x":x,"y":y}))?;
         Ok(())
     }
+    fn input_generation(&self)->u64 {self.generation.load(Ordering::Acquire)}
+    fn input_ready(&self)->bool {self.ready.load(Ordering::Acquire) && !self.stopped.load(Ordering::Acquire)}
+    fn capture_ready(&self)->bool {self.input_ready()}
     fn set_forwarding(&self, a: bool) -> Result<()> {
-        self.system.rpc("forward", json!({"active":a}))?;
+        if a {ensure!(self.input_ready(),"tap unavailable")} else {self.generation.fetch_add(1,Ordering::AcqRel);}
+        self.system.rpc("forward", json!({"active":a,"generation":self.input_generation()}))?;
         Ok(())
     }
     fn inject(&self, p: &Packet) -> Result<()> {
