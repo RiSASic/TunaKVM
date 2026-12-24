@@ -6,6 +6,8 @@ use tunakvm_platform::services::*;
 use tunakvm_protocol::transport::*;
 
 pub struct ClipboardState {
+    pub revision: Arc<std::sync::atomic::AtomicU64>,
+    history: Mutex<std::collections::VecDeque<(std::time::Instant, Arc<Source>)>>,
     pub sent: Mutex<Option<(String, std::time::Instant)>>,
     pub ack_ms: Mutex<Option<f64>>,
     pub service: OnceLock<Arc<dyn ClipboardService>>,
@@ -18,6 +20,8 @@ pub struct ClipboardState {
 impl Default for ClipboardState {
     fn default() -> Self {
         Self {
+            history: Default::default(),
+            revision: Default::default(),
             sent: Default::default(),
             ack_ms: Default::default(),
             service: OnceLock::new(),
@@ -30,6 +34,8 @@ impl Default for ClipboardState {
     }
 }
 struct RemoteReader {
+    revision: u64,
+    clock: Arc<std::sync::atomic::AtomicU64>,
     cache: Mutex<std::collections::HashMap<u32, (u64, Vec<u8>)>>,
     connect: Arc<dyn Fn() -> Result<quinn::Connection> + Send + Sync>,
     generation: String,
@@ -37,6 +43,9 @@ struct RemoteReader {
     progress: Arc<Progress>,
 }
 impl ReadAt for RemoteReader {
+    fn current(&self) -> bool {
+        self.clock.load(Ordering::Acquire) == self.revision && (self.connect)().is_ok()
+    }
     fn read_at(&self, id: u32, offset: u64, length: u32) -> Result<Vec<u8>> {
         if self.progress.cancelled.load(Ordering::Acquire) {
             bail!("clipboard transfer cancelled")
@@ -98,13 +107,41 @@ impl App {
         self: Arc<Self>,
         mut rx: tokio::sync::mpsc::Receiver<ClipboardSnapshot>,
     ) {
-        while let Some(snapshot) = rx.recv().await {
+        while let Some(mut snapshot) = rx.recv().await {
+            while let Ok(next) = rx.try_recv() {
+                snapshot = next;
+            }
+            let revision = self.clipboard.revision.fetch_add(1, Ordering::AcqRel) + 1;
             let generation = format!("{}-{}", self.node_id, self.next_sequence());
             match tokio::task::spawn_blocking(move || Source::snapshot(generation, snapshot)).await
             {
                 Ok(Ok(source)) => {
+                    if self.clipboard.revision.load(Ordering::Acquire) != revision {
+                        continue;
+                    }
                     let offer = source.offer.clone();
-                    *self.clipboard.source.lock().unwrap() = Some(Arc::new(source));
+                    tracing::info!(
+                        event = "clipboard_export",
+                        revision,
+                        formats = offer.formats.len(),
+                        bytes = offer.formats.iter().map(|v| v.size).sum::<u64>()
+                    );
+                    let mut history = self.clipboard.history.lock().unwrap();
+                    if let Some(prev) = self
+                        .clipboard
+                        .source
+                        .lock()
+                        .unwrap()
+                        .replace(Arc::new(source))
+                    {
+                        if prev.offer.files.is_empty()
+                            && prev.offer.formats.iter().map(|v| v.size).sum::<u64>() <= 1024 * 1024
+                        {
+                            history.push_front((std::time::Instant::now(), prev));
+                            history.truncate(4);
+                        }
+                    }
+                    drop(history);
                     *self.clipboard.sent.lock().unwrap() =
                         Some((offer.generation.clone(), std::time::Instant::now()));
                     *self.clipboard.ack_ms.lock().unwrap() = None;
@@ -114,7 +151,12 @@ impl App {
             }
         }
     }
-    pub fn receive_clipboard(self: &Arc<Self>, peer: &str, offer: ClipboardOffer) -> Result<()> {
+    pub fn receive_clipboard(
+        self: &Arc<Self>,
+        peer: &str,
+        offer: ClipboardOffer,
+        revision: u64,
+    ) -> Result<()> {
         if !self.config.clipboard.enabled {
             return Ok(());
         };
@@ -156,6 +198,8 @@ impl App {
         self.clipboard.progress.bytes.store(0, Ordering::Relaxed);
         self.clipboard.progress.requests.store(0, Ordering::Relaxed);
         let reader = Arc::new(RemoteReader {
+            revision,
+            clock: self.clipboard.revision.clone(),
             cache: Default::default(),
             connect,
             generation: offer.generation.clone(),
@@ -180,7 +224,9 @@ impl App {
         loop {
             let (mut tx, mut rx) = connection.accept_bi().await?;
             let id = tunakvm_protocol::transport::peer_fingerprint(&connection)?;
-            if !self.server_allows(&id, "allow_file") { continue; }
+            if !self.server_allows(&id, "allow_file") {
+                continue;
+            }
             let a = self.clone();
             let c = connection.clone();
             tokio::spawn(async move {
@@ -216,10 +262,16 @@ impl App {
                         .await?;
                     let source = a
                         .clipboard
-                        .source
+                        .history
                         .lock()
                         .unwrap()
-                        .clone()
+                        .iter()
+                        .find(|(time, s)| {
+                            time.elapsed().as_secs() < 10
+                                && s.offer.generation == request.generation
+                        })
+                        .map(|(_, s)| s.clone())
+                        .or_else(|| a.clipboard.source.lock().unwrap().clone())
                         .context("no exported clipboard offer")?;
                     let result = tokio::task::spawn_blocking(move || source.read(&request)).await?;
                     match result {

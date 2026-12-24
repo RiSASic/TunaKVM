@@ -71,7 +71,13 @@ impl Source {
             let name = root.file_name().context("cannot offer filesystem root")?;
             s.walk(&root, Path::new(name))?;
         }
-        for (name, bytes) in snapshot.formats {
+        for (mut name, mut bytes) in snapshot.formats {
+            if matches!(name.as_str(),"CF_DIBV5"|"CF_DIB"){
+                if s.offer.formats.iter().any(|f|f.name=="TunaKVM.DibPng"){continue}
+                if let Ok(png)=tunakvm_platform::bitmap::dib_to_png(&bytes){
+                    name="TunaKVM.DibPng".into();bytes=png;
+                }
+            }
             let id = s.objects.len() as u32;
             s.offer.formats.push(FormatEntry {
                 hash: clipboard_format_hash(&bytes),

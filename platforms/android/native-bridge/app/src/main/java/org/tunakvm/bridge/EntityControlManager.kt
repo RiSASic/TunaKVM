@@ -32,6 +32,10 @@ object EntityControlManager : NativeBridge.Callback {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val listeners = CopyOnWriteArrayList<() -> Unit>()
 
+    fun sendText(target:String, text:String):Boolean =
+        connected && hostFingerprint==target && client!=0L &&
+            NativeBridge.sendClipboard(client,"text/plain",text.toByteArray(Charsets.UTF_8))
+
     fun addListener(cb: () -> Unit) {
         listeners.addIfAbsent(cb)
     }
@@ -135,6 +139,10 @@ object EntityControlManager : NativeBridge.Callback {
     }
 
     private fun consumeState(json: String) {
+        if (runCatching { JSONObject(json).optString("event") }.getOrNull()=="clipboard.applied") {
+            appContext?.let { android.widget.Toast.makeText(it,"电脑已更新剪贴板",android.widget.Toast.LENGTH_SHORT).show() }
+            return
+        }
         val obj = runCatching { JSONObject(json) }.getOrNull() ?: return
         val st = obj.optString("state")
         if (st == "connected") {

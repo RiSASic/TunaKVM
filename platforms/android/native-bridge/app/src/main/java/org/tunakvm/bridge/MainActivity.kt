@@ -728,19 +728,27 @@ class MainActivity : Activity() {
                 setTextColor(textPrimary)
             })
             addView(TextView(this@MainActivity).apply {
-                text = "进入工作空间或开启「电脑控制本机」后，剪贴板文本自动双向同步。也可直接发送当前平板剪贴板文本："
+                text = "开启「电脑控制本机」并连接后，在此页面点击发送。仅点击时读取文本。"
                 textSize = 12f
                 setTextColor(textMuted)
                 setPadding(0, dp(6), 0, dp(10))
             })
-            val clip = (getSystemService(CLIPBOARD_SERVICE) as ClipboardManager).primaryClip
-            val preview = clip?.getItemAt(0)?.coerceToText(this@MainActivity)?.toString().orEmpty()
-            addView(TextView(this@MainActivity).apply {
-                text = if (preview.isBlank()) "（本机剪贴板暂无文本）" else "本机剪贴板预览：${preview.take(120)}"
-                textSize = 12f
-                setTextColor(textPrimary)
-                background = boxDrawable(bgSub, r = 8)
-                setPadding(dp(12), dp(10), dp(12), dp(10))
+            addView(android.widget.Button(this@MainActivity).apply {
+                text = "发送当前剪贴板文本到电脑"
+                setOnClickListener {
+                    val message = runCatching {
+                        check(hasWindowFocus()) { "请先回到应用前台" }
+                        val target = host ?: error("请先选择电脑")
+                        val manager = getSystemService(ClipboardManager::class.java)
+                        val clip = manager.primaryClip
+                        val text = clip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.text?.toString()
+                        check(!text.isNullOrEmpty()) { "没有可读取的文本" }
+                        check(text.length <= 4*1024*1024 && !text.contains('\u0000')) { "文本过长或含空字符" }
+                        check(EntityControlManager.sendText(target.fingerprint, text)) { "请确认所选电脑的「电脑控制本机」已连接" }
+                        "文本已提交，等待电脑应用"
+                    }.getOrElse { it.message ?: "发送失败" }
+                    android.widget.Toast.makeText(this@MainActivity, message, android.widget.Toast.LENGTH_SHORT).show()
+                }
             })
         })
     }

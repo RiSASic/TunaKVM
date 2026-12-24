@@ -32,6 +32,9 @@ pub struct ClipboardSnapshot {
 }
 /// Invoked only by a native COM/clipboard worker, never by a runtime worker.
 pub trait ReadAt: Send + Sync {
+    fn current(&self) -> bool {
+        true
+    }
     fn read_at(&self, id: u32, offset: u64, length: u32) -> Result<Vec<u8>>;
 }
 pub trait ClipboardService: Send + Sync {
@@ -280,5 +283,32 @@ pub fn file_attributes(metadata: &std::fs::Metadata) -> Result<u32> {
             } else {
                 0
             })
+    }
+}
+
+/// Normalize UTF-16LE HGLOBAL padding and append exactly one terminator.
+pub fn normalize_unicode(bytes: &mut Vec<u8>) {
+    let end = bytes
+        .chunks_exact(2)
+        .position(|pair| pair == [0, 0])
+        .unwrap_or(bytes.len() / 2);
+    bytes.truncate(2 * end);
+    bytes.extend_from_slice(&[0, 0]);
+}
+#[test]
+fn unicode_snapshot_ignores_allocator_padding() {
+    for text in ["", "中文🎵\r\n", "A"] {
+        let mut expected: Vec<_> = text
+            .encode_utf16()
+            .chain(Some(0))
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let mut padded = expected.clone();
+        padded.extend([65, 0, 2]);
+        normalize_unicode(&mut padded);
+        assert_eq!(padded, expected);
+        expected.truncate(expected.len() - 2);
+        normalize_unicode(&mut expected);
+        assert_eq!(expected, padded);
     }
 }

@@ -770,6 +770,9 @@ impl App {
                 continue;
             }
             if p.sender.try_send(frame.clone()).is_err() {
+                if matches!(frame, Control::ClipboardOffer { .. }) {
+                    tracing::warn!(event="clipboard_offer_queue_full");continue;
+                }
                 p.connection.close(1u32.into(), b"control queue full");
             }
         }
@@ -1358,13 +1361,7 @@ impl App {
             );
             old_conn.close(3u32.into(), b"preempted by newer authenticated session");
         }
-        if let Some(source) = self.clipboard.source.lock().unwrap().as_ref() {
-            if let Some(p) = self.state.lock().unwrap().peers.get(&peer).filter(|_|self.server_allows(&peer,"allow_file")) {
-                let _ = p.sender.try_send(Control::ClipboardOffer {
-                    offer: source.offer.clone(),
-                });
-            }
-        }
+        // A connection is not a clipboard change. Never replay stale local data.
         let usb_app = self.clone();
         tokio::spawn(async move {
             usb_app.usb_reconcile().await;
@@ -1381,7 +1378,7 @@ impl App {
         let clipboard_peer = peer.clone();
         let clipboard_loop = async move {
             while pending_offer.changed().await.is_ok() {
-                let Some(offer) = pending_offer.borrow_and_update().clone() else { continue };
+                let Some((revision,offer)) = pending_offer.borrow_and_update().clone() else { continue };
                 let app = clipboard_app.clone();
                 let id = clipboard_peer.clone();
                 let task = tokio::task::spawn_blocking(move || {
@@ -1389,7 +1386,7 @@ impl App {
                         .is_some_and(|session| session.session_token == token) {
                         return Ok(());
                     }
-                    app.receive_clipboard(&id, offer)
+                    app.receive_clipboard(&id, offer,revision)
                 });
                 match task.await {
                     Ok(Ok(())) => {}
@@ -1416,7 +1413,8 @@ impl App {
                 }
                 if let Control::ClipboardOffer { offer } = frame {
                     if read_app.config.clipboard.enabled && read_app.server_allows(&read_peer,"allow_file") {
-                        offers.send_replace(Some(offer));
+                        let revision=read_app.clipboard.revision.fetch_add(1,Ordering::AcqRel)+1;
+                        offers.send_replace(Some((revision,offer)));
                     }
                     continue;
                 }

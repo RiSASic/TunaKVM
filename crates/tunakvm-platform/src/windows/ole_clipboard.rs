@@ -26,9 +26,6 @@ use windows::{
 fn err(code: HRESULT) -> Error {
     Error::from_hresult(code)
 }
-fn ioerr(e: anyhow::Error) -> Error {
-    Error::new(E_FAIL, e.to_string())
-}
 fn format(name: &str) -> u16 {
     unsafe { RegisterClipboardFormatW(&HSTRING::from(name)) as u16 }
 }
@@ -300,6 +297,8 @@ struct VirtualData {
     offer: ClipboardOffer,
     reader: Arc<dyn ReadAt>,
     cache: bool,
+    prepared: std::collections::HashMap<u32, Vec<u8>>,
+    drop_bytes: Option<Vec<u8>>,
 }
 impl VirtualData {
     fn values(&self) -> Vec<(u16, u32, i32)> {
@@ -472,7 +471,13 @@ impl IDataObject_Impl for VirtualData_Impl {
             });
         }
         if f.cfFormat == 15 && self.cache {
-            return unsafe { global(&self.cache_drop().map_err(ioerr)?) };
+            return unsafe {
+                global(
+                    self.drop_bytes
+                        .as_deref()
+                        .ok_or_else(|| err(DV_E_FORMATETC))?,
+                )
+            };
         };
         let entry = self
             .offer
@@ -480,13 +485,11 @@ impl IDataObject_Impl for VirtualData_Impl {
             .iter()
             .find(|x| known(&x.name) == f.cfFormat)
             .ok_or_else(|| err(DV_E_FORMATETC))?;
-        let bytes = self.all(entry.id, entry.size).map_err(ioerr)?;
-        let bytes = if entry.name == "TunaKVM.DibPng" {
-            crate::bitmap::png_to_dib(&bytes).map_err(ioerr)?
-        } else {
-            bytes
-        };
-        unsafe { global(&bytes) }
+        let bytes = self
+            .prepared
+            .get(&entry.id)
+            .ok_or_else(|| err(DV_E_FORMATETC))?;
+        unsafe { global(bytes) }
     }
     fn GetDataHere(&self, _: *const FORMATETC, _: *mut STGMEDIUM) -> windows::core::Result<()> {
         Err(err(DV_E_TYMED))
@@ -560,18 +563,8 @@ pub fn clear_cache() -> Result<()> {
     };
     Ok(())
 }
-unsafe fn snapshot(hwnd: HWND) -> Result<ClipboardSnapshot> {
-    let mut opened = false;
-    for _ in 0..20 {
-        if OpenClipboard(Some(hwnd)).is_ok() {
-            opened = true;
-            break;
-        };
-        thread::sleep(std::time::Duration::from_millis(5));
-    }
-    if !opened {
-        return Err(Error::from_thread()).context("OpenClipboard after bounded retry");
-    };
+unsafe fn snapshot((expected, origin): (u32, Option<String>)) -> Result<ClipboardSnapshot> {
+    OpenClipboard(None).context("OpenClipboard")?;
     struct Close;
     impl Drop for Close {
         fn drop(&mut self) {
@@ -581,14 +574,39 @@ unsafe fn snapshot(hwnd: HWND) -> Result<ClipboardSnapshot> {
         }
     }
     let _close = Close;
-    if IsClipboardFormatAvailable(format("TunaKVM.Origin") as u32).is_ok() {
-        return Ok(ClipboardSnapshot {
-            roots: vec![],
-            formats: vec![],
-        });
+    anyhow::ensure!(
+        GetClipboardSequenceNumber() == expected,
+        "clipboard changed before snapshot"
+    );
+    // Delayed OLE rendering can advance the sequence. Never trust format presence alone.
+    if let Some(origin) = origin {
+        let token = format("TunaKVM.Origin") as u32;
+        if IsClipboardFormatAvailable(token).is_ok() {
+            if let Ok(h) = GetClipboardData(token) {
+                let mem = HGLOBAL(h.0);
+                let len = GlobalSize(mem);
+                if len >= origin.len() && len < 4096 {
+                    let ptr = GlobalLock(mem);
+                    if !ptr.is_null() {
+                        let matches = std::slice::from_raw_parts(ptr.cast::<u8>(), len)
+                            .split(|v| *v == 0)
+                            .next()
+                            == Some(origin.as_bytes());
+                        let _ = GlobalUnlock(mem);
+                        if matches {
+                            return Ok(ClipboardSnapshot {
+                                roots: vec![],
+                                formats: vec![],
+                            });
+                        }
+                    }
+                }
+            }
+        }
     }
     let mut roots = vec![];
     let mut formats = vec![];
+    let mut transient = false;
     if IsClipboardFormatAvailable(15).is_ok() {
         let h = GetClipboardData(15)?;
         let drop = HDROP(h.0);
@@ -607,40 +625,49 @@ unsafe fn snapshot(hwnd: HWND) -> Result<ClipboardSnapshot> {
         if IsClipboardFormatAvailable(id as u32).is_err() {
             continue;
         };
-        let h = GetClipboardData(id as u32)?;
+        let h = match GetClipboardData(id as u32) {
+            Ok(h) => h,
+            Err(error) => {
+                transient = true;
+                tracing::warn!(event = "clipboard_format_read", name, code = error.code().0);
+                continue;
+            }
+        };
         let h = HGLOBAL(h.0);
         let n = GlobalSize(h);
         if n == 0 || n > 32 * 1024 * 1024 {
-            bail!("clipboard {name} size outside 1..32 MiB")
+            tracing::warn!(event = "clipboard_size_skipped", name, n);
+            continue;
         };
         let p = GlobalLock(h);
         if p.is_null() {
-            return Err(Error::from_thread().into());
-        };
-        let bytes = std::slice::from_raw_parts(p.cast::<u8>(), n).to_vec();
-        let _ = GlobalUnlock(h);
-        if name == "CF_DIBV5" || name == "CF_DIB" {
-            if formats.iter().any(|(name, _)| name == "TunaKVM.DibPng") {
-                continue;
-            };
-            match crate::bitmap::dib_to_png(&bytes) {
-                Ok(png) => formats.push(("TunaKVM.DibPng".into(), png)),
-                Err(e) => {
-                    tracing::warn!(event="clipboard_bitmap_compression",error=%e);
-                    formats.push((name.into(), bytes));
-                }
-            }
-        } else {
-            formats.push((name.into(), bytes));
+            tracing::warn!(
+                event = "clipboard_lock",
+                name,
+                code = Error::from_thread().code().0
+            );
+            continue;
         }
+        let mut bytes = std::slice::from_raw_parts(p.cast::<u8>(), n).to_vec();
+        let _ = GlobalUnlock(h);
+        if name == "CF_UNICODETEXT" {
+            crate::services::normalize_unicode(&mut bytes);
+        }
+        formats.push((name.to_owned(), bytes));
     }
+    drop(_close);
+    anyhow::ensure!(
+        !transient || !formats.is_empty() || !roots.is_empty(),
+        "clipboard delayed render"
+    );
     Ok(ClipboardSnapshot { roots, formats })
 }
 enum Command {
-    Publish(ClipboardOffer, Arc<dyn ReadAt>),
+    Publish(VirtualData, u32, mpsc::Sender<Result<()>>),
     Stop,
 }
 pub struct NativeClipboard {
+    cache: bool,
     tx: mpsc::SyncSender<Command>,
     hwnd: Arc<AtomicUsize>,
     join: Mutex<Option<thread::JoinHandle<()>>>,
@@ -650,8 +677,44 @@ impl ClipboardService for NativeClipboard {
         clear_cache()
     }
     fn publish(&self, o: ClipboardOffer, r: Arc<dyn ReadAt>) -> Result<()> {
+        // The caller is a blocking worker. Never perform network reads in STA GetData.
+        let start = unsafe { GetClipboardSequenceNumber() };
+        let mut data = VirtualData {
+            offer: o,
+            reader: r,
+            cache: self.cache,
+            prepared: Default::default(),
+            drop_bytes: None,
+        };
+        let mut budget = 64 * 1024 * 1024u64;
+        for entry in &data.offer.formats {
+            budget = budget
+                .checked_sub(entry.size)
+                .context("clipboard byte budget")?;
+            anyhow::ensure!(data.reader.current(), "clipboard superseded");
+            let mut bytes = data.all(entry.id, entry.size)?;
+            anyhow::ensure!(
+                clipboard_format_hash(&bytes) == entry.hash,
+                "clipboard format hash mismatch"
+            );
+            if entry.name == "TunaKVM.DibPng" {
+                bytes = crate::bitmap::png_to_dib(&bytes)?;
+            }
+            if entry.name == "CF_UNICODETEXT" {
+                normalize_unicode(&mut bytes);
+            }
+            anyhow::ensure!(
+                data.prepared.insert(entry.id, bytes).is_none(),
+                "duplicate format"
+            );
+        }
+        if data.cache && !data.offer.files.is_empty() {
+            data.drop_bytes = Some(data.cache_drop()?);
+        }
+        anyhow::ensure!(data.reader.current(), "clipboard superseded");
+        let (done, wait) = mpsc::channel();
         self.tx
-            .try_send(Command::Publish(o, r))
+            .try_send(Command::Publish(data, start, done))
             .context("clipboard command queue")?;
         unsafe {
             PostMessageW(
@@ -661,7 +724,8 @@ impl ClipboardService for NativeClipboard {
                 LPARAM(0),
             )?
         };
-        Ok(())
+        wait.recv_timeout(std::time::Duration::from_secs(3))
+            .context("STA publish deadline")?
     }
     fn stop(&self) -> Result<()> {
         let _ = self.tx.send(Command::Stop);
@@ -740,8 +804,32 @@ impl NativeClipboard {
                     let mut own: Option<IDataObject> = None;
                     let mut sequence = GetClipboardSequenceNumber();
                     let mut ownseq = 0;
-                    let mut last_formats=std::collections::BTreeMap::<String,String>::new();
-                    let mut retries=0u32;
+                    let mut origin = None;
+                    let mut pending: Option<(
+                        (IDataObject, Arc<dyn ReadAt>, String),
+                        u32,
+                        mpsc::Sender<Result<()>>,
+                        u32,
+                        std::time::Instant,
+                    )> = None;
+                    let mut retries = 0u32;
+                    let mut next_read = std::time::Instant::now();
+                    let (jobs, work) = mpsc::sync_channel::<(u32, Option<String>)>(1);
+                    let (results, complete) = mpsc::channel();
+                    thread::Builder::new()
+                        .name("tunakvm-clipboard-read".into())
+                        .spawn(move || {
+                            while let Ok((seq, origin)) = work.recv() {
+                                if results.send((seq, snapshot((seq, origin)))).is_err() {
+                                    break;
+                                }
+                            }
+                        })?;
+                    let mut reading = false;
+                    anyhow::ensure!(
+                        SetTimer(Some(window), 1, 25, None) != 0,
+                        "clipboard timer failed"
+                    );
                     let run: Result<()> = (|| {
                         let mut msg = MSG::default();
                         loop {
@@ -752,60 +840,115 @@ impl NativeClipboard {
                             if result == 0 {
                                 break;
                             };
-                            if msg.message == WM_APP + 10 {
-                                while let Ok(c) = rx.try_recv() {
-                                    match c {
+                            if msg.message == WM_APP + 10
+                                || msg.message == WM_CLIPBOARDUPDATE
+                                || (msg.message == WM_TIMER && msg.wParam.0 == 1)
+                            {
+                                let now = std::time::Instant::now();
+                                while let Ok(cmd) = rx.try_recv() {
+                                    match cmd {
                                         Command::Stop => return Ok(()),
-                                        Command::Publish(offer, reader) => {
-                                            last_formats=offer.formats.iter().map(|f|(f.name.clone(),f.hash.clone())).collect();
-                                            let data: IDataObject = VirtualData {
-                                                offer,
-                                                reader,
-                                                cache,
+                                        Command::Publish(data, base, done) => {
+                                            if let Some((_, _, old, _, _)) = pending.take() {
+                                                let _ =
+                                                    old.send(Err(anyhow::anyhow!("superseded")));
                                             }
-                                            .into();
-                                            let mut set_ok = false;
-                                            let mut last_err = None;
-                                            for attempt in 0..5 {
-                                                match OleSetClipboard(&data) {
-                                                    Ok(()) => {
-                                                        set_ok = true;
-                                                        break;
-                                                    }
-                                                    Err(e) => {
-                                                        last_err = Some(e);
-                                                        if attempt < 4 {
-                                                            thread::sleep(std::time::Duration::from_millis(30));
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                            if set_ok {
+                                            let generation = data.offer.generation.clone();
+                                            let reader = data.reader.clone();
+                                            pending = Some((
+                                                (data.into(), reader, generation),
+                                                base,
+                                                done,
+                                                0,
+                                                now,
+                                            ));
+                                        }
+                                    }
+                                }
+                                if pending.as_ref().is_some_and(|p| now >= p.4) {
+                                    let (data, base, done, attempt, _) = pending.take().unwrap();
+                                    if base != GetClipboardSequenceNumber() || !data.1.current() {
+                                        let _ = done
+                                            .send(Err(anyhow::anyhow!("newer local clipboard")));
+                                    } else {
+                                        match OleSetClipboard(&data.0) {
+                                            Ok(()) => {
                                                 ownseq = GetClipboardSequenceNumber();
                                                 sequence = ownseq;
-                                                own = Some(data);
-                                            } else if let Some(e) = last_err {
-                                                tracing::warn!(event="ole_set_clipboard_busy",error=%e);
+                                                own = Some(data.0);
+                                                origin = Some(data.2);
+                                                tracing::info!(
+                                                    event = "clipboard_applied",
+                                                    sequence,
+                                                    attempt
+                                                );
+                                                let _ = done.send(Ok(()));
+                                            }
+                                            Err(error) => {
+                                                tracing::warn!(
+                                                    event = "clipboard_ole_retry",
+                                                    attempt,
+                                                    code = error.code().0
+                                                );
+                                                if attempt < 6 {
+                                                    pending = Some((
+                                                        data,
+                                                        base,
+                                                        done,
+                                                        attempt + 1,
+                                                        now + std::time::Duration::from_millis(
+                                                            15 << attempt,
+                                                        ),
+                                                    ));
+                                                } else {
+                                                    let _ = done.send(Err(error.into()));
+                                                }
                                             }
                                         }
                                     }
                                 }
-                            } else if msg.message==WM_CLIPBOARDUPDATE || (msg.message==WM_TIMER&&msg.wParam.0==1) {
-                                let n=GetClipboardSequenceNumber();
-                                if n!=sequence&&n!=ownseq {
-                                    match snapshot(window) {
-                                        Ok(snapshot)=>{
-                                            sequence=GetClipboardSequenceNumber();retries=0;let _=KillTimer(Some(window),1);
-                                            let hashes:std::collections::BTreeMap<_,_>=snapshot.formats.iter().map(|(name,bytes)|(name.clone(),clipboard_format_hash(bytes))).collect();
-                                            let duplicate=snapshot.roots.is_empty()&&!hashes.is_empty()&&hashes.iter().all(|(name,hash)|last_formats.get(name)==Some(hash));
-                                            if duplicate&&hashes.len()<last_formats.len(){if let Some(data)=&own{if OleSetClipboard(data).is_ok(){ownseq=GetClipboardSequenceNumber();sequence=ownseq;}}}
-                                            if !duplicate&&(!snapshot.roots.is_empty()||!snapshot.formats.is_empty()) {
-                                                last_formats=hashes;
-                                                if events.try_send(snapshot).is_err(){tracing::warn!(event="clipboard_event_queue_full");}
+                                let n = GetClipboardSequenceNumber();
+                                if let Ok((seq, result)) = complete.try_recv() {
+                                    reading = false;
+                                    if seq == n && n != ownseq {
+                                        let applied = match result {
+                                            Ok(snap)
+                                                if snap.roots.is_empty()
+                                                    && snap.formats.is_empty() =>
+                                            {
+                                                true
                                             }
-                                        },
-                                        Err(error)=>{retries+=1;tracing::warn!(event="clipboard_snapshot",error=%error,retry=retries);if retries<20{if SetTimer(Some(window),1,50,None)==0{tracing::warn!(event="clipboard_retry_timer_failed");}}else{let _=KillTimer(Some(window),1);}}
+                                            Ok(snap) => events.try_send(snap).is_ok(),
+                                            Err(error) => {
+                                                let code = error
+                                                    .downcast_ref::<Error>()
+                                                    .map(|e| e.code().0);
+                                                if retries.is_power_of_two() || retries == 0 {
+                                                    tracing::warn!(
+                                                        event = "clipboard_read_retry",
+                                                        seq,
+                                                        retries,
+                                                        ?code
+                                                    );
+                                                }
+                                                false
+                                            }
+                                        };
+                                        if applied {
+                                            sequence = seq;
+                                            own = None;
+                                            retries = 0;
+                                        } else {
+                                            next_read = now
+                                                + std::time::Duration::from_millis(
+                                                    15 << retries.min(5),
+                                                );
+                                            retries = retries.saturating_add(1);
+                                        }
                                     }
+                                }
+                                if n != sequence && n != ownseq && !reading && now >= next_read {
+                                    reading = jobs.try_send((n, origin.clone())).is_ok();
                                 }
                             } else {
                                 let _ = TranslateMessage(&msg);
@@ -814,9 +957,15 @@ impl NativeClipboard {
                         }
                         Ok(())
                     })();
-                    let mut owner_pid=0;let owner=GetClipboardOwner().ok();
-                    if let Some(owner)=owner{GetWindowThreadProcessId(owner,Some(&mut owner_pid));}
-                    let owned=own.is_some()&&(GetClipboardSequenceNumber()==ownseq||owner_pid==windows::Win32::System::Threading::GetCurrentProcessId());
+                    let mut owner_pid = 0;
+                    let owner = GetClipboardOwner().ok();
+                    if let Some(owner) = owner {
+                        GetWindowThreadProcessId(owner, Some(&mut owner_pid));
+                    }
+                    let owned = own.is_some()
+                        && (GetClipboardSequenceNumber() == ownseq
+                            || owner_pid
+                                == windows::Win32::System::Threading::GetCurrentProcessId());
                     if owned {
                         if let Err(e) = OleSetClipboard(None::<&IDataObject>) {
                             tracing::warn!(event="clipboard_release",error=%e);
@@ -836,6 +985,7 @@ impl NativeClipboard {
         wait.recv_timeout(std::time::Duration::from_secs(5))?
             .map_err(anyhow::Error::msg)?;
         Ok(Arc::new(Self {
+            cache,
             tx,
             hwnd,
             join: Mutex::new(Some(join)),
