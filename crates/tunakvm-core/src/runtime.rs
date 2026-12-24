@@ -87,6 +87,8 @@ pub enum Control {
     },
     ForceReleaseAllKeys {
         #[serde(default)]
+        secure_desktop_active: bool,
+        #[serde(default)]
         epoch: Option<u64>,
     },
     ReturnFocus {
@@ -119,6 +121,7 @@ struct PeerState {
     capabilities: tunakvm_protocol::capability::Capabilities,
     connection: quinn::Connection,
     sender: mpsc::Sender<Control>,
+    urgent: mpsc::Sender<Control>,
     executor: tokio::runtime::Handle,
     topology: Vec<Monitor>,
     receive_epoch: Option<u64>,
@@ -135,6 +138,15 @@ impl PeerState {
     }
 
     fn send_release(&self, frame: Control) {
+        // Only receiver revocations may overtake the ordinary FIFO. In
+        // particular Focus(false) must never overtake the matching Focus(true).
+        let frame = match frame {
+            f @ Control::ForceReleaseAllKeys { .. } => match self.urgent.try_send(f) {
+                Ok(()) => return,
+                Err(e) => e.into_inner(),
+            },
+            other => other,
+        };
         // A congested input stream must never tear down video or QUIC.
         if let Err(mpsc::error::TrySendError::Full(frame)) = self.sender.try_send(frame) {
             let tx = self.sender.clone();
@@ -821,7 +833,7 @@ impl App {
                 restore_edges = true;
                 p.return_edge = None;
                 if notify_receiver {
-                    p.send_release(Control::ForceReleaseAllKeys { epoch: Some(epoch) });
+                    p.send_release(Control::ForceReleaseAllKeys { epoch: Some(epoch), secure_desktop_active: self.platform.secure_desktop_active() });
                 }
             }
         }
@@ -940,6 +952,8 @@ impl App {
         let now = Instant::now();
         let reason = if s.lease.as_ref().is_none_or(|l| now>=l.deadline) {
             "input_lease_timeout"
+        } else if self.platform.secure_desktop_active() {
+            "secure_desktop_active"
         } else if s.generation != self.platform.input_generation() {
             "native_revoked"
         } else if !self.server_allows(peer,"allow_input") || !self.platform.input_ready() {
@@ -1029,6 +1043,7 @@ impl App {
                 vk, scan, extended, ..
             } = &mut packet
             {
+                let before = *vk;
                 *vk = match *vk {
                     0x11 | 0xa2 => 0x5b,
                     0xa3 => 0x5c,
@@ -1036,8 +1051,7 @@ impl App {
                     0x5c => 0xa3,
                     v => v,
                 };
-                *scan = 0;
-                *extended = matches!(*vk, 0x5b | 0x5c | 0xa3);
+                if before != *vk { *scan = 0; *extended = matches!(*vk, 0x5b | 0x5c | 0xa3); }
             }
         }
         match packet {
@@ -1306,6 +1320,7 @@ impl App {
         }
 
         let (tx, mut rx) = mpsc::channel(256);
+        let (urgent, mut revokes) = mpsc::channel(8);
         // Serialize replacement and teardown only for this authenticated peer.
         let change = self
             .session_change
@@ -1356,6 +1371,7 @@ impl App {
                     capabilities,
                     connection: connection.clone(),
                     sender: tx,
+                    urgent,
                     executor: tokio::runtime::Handle::current(),
                     topology,
                     receive_epoch: None,
@@ -1443,6 +1459,8 @@ impl App {
             let mut seq = 0;
             loop {
                 tokio::select! {
+                    biased;
+                    Some(frame) = revokes.recv() => write_frame(&mut writer,&frame).await?,
                     _ = beat.tick() => {
                         seq += 1;
                         write_frame(&mut writer, &Control::Heartbeat { seq }).await?;
@@ -1722,10 +1740,17 @@ impl App {
         let mut s = self.state.lock().unwrap();
         let was_owner=s.owns_input(peer);
         let rejected=matches!(frame,Control::ForceReleaseAllKeys{..});
+        let phase = match &frame {
+            Control::InputProbe{..} => "receiver_probe",
+            Control::InputAck{..} => "controller_ack",
+            Control::Focus{..} => "focus",
+            Control::Key{..}|Control::UnifiedInput{..} => "inject",
+            _ => "control",
+        };
         let result = self.receive_input(&mut s, peer, token, frame);
         let failed=result.is_err();
         if let Err(error) = result {
-            tracing::warn!(event="input_cancelled", peer, %error);
+            tracing::warn!(event="input_cancelled", reason=phase, epoch=s.lease_epoch, secure_desktop_active=self.platform.secure_desktop_active(), peer, %error);
             if s.owns_input(peer) {
                 let _ = self.release_locked(&mut s, "input_error", true);
             }
@@ -1756,7 +1781,7 @@ impl App {
                 if !s.pending_focus.as_ref().or(s.focus.as_ref()).is_some_and(|(id,e)|id==peer && *e==epoch) {return Ok(())}
                 // A remote ACK can race the hook installation. Wait for the
                 // next probe rather than blocking the control stream.
-                if !self.platform.capture_ready(){return Ok(())}
+                if s.pending_focus.is_some() && !self.platform.capture_ready(){return Ok(())}
                 let lease=s.lease.as_mut().context("missing input lease")?;
                 if !lease.ack(seq,Instant::now()) {return Ok(())}
                 self.platform.arm_input(s.generation,lease.deadline,false)?;
@@ -1805,7 +1830,7 @@ impl App {
                             .values()
                             .any(|a| a.source && a.peer == peer))
                 {
-                    s.peers[peer].send_release(Control::ForceReleaseAllKeys { epoch: Some(epoch) });
+                    s.peers[peer].send_release(Control::ForceReleaseAllKeys { epoch: Some(epoch), secure_desktop_active: self.platform.secure_desktop_active() });
                     return Ok(());
                 }
                 self.release_locked(s, "incoming_focus", !renewing)?;
@@ -1819,13 +1844,13 @@ impl App {
                 }
                 p.last_seq = 0;
             }
-            Control::ForceReleaseAllKeys { epoch } => {
+            Control::ForceReleaseAllKeys { epoch, secure_desktop_active } => {
                 if s.focus
                     .as_ref().or(s.pending_focus.as_ref())
                     .is_some_and(|(id, current)| id == peer && epoch == Some(*current))
                     || (epoch.is_none() && p.receive_epoch.is_some())
                 {
-                    self.release_locked(s, "remote_release", false)?;
+                    self.release_locked(s, if secure_desktop_active {"secure_desktop_active"} else {"remote_release"}, false)?;
                 }
             }
             Control::UnifiedInput { epoch, frame } => {
@@ -1905,7 +1930,10 @@ impl App {
                         .find(|m| x >= m.rect[0] && x < m.rect[2] && y >= m.rect[1] && y < m.rect[3])
                     {
                         if let Some([l,t,r,b])=self.assigned_input_bounds(peer)? {
-                            anyhow::ensure!(x>=l && x<r && y>=t && y<b,"placement outside assigned display");
+                            if x<l || x>=r || y<t || y>=b {
+                                tracing::info!(event="input_place_centered",epoch);
+                                return self.platform.place_cursor(l+(r-l)/2,t+(b-t)/2);
+                            }
                         }
                         let (x, y) = crate::modules::mode::inset(m.rect, (x, y));
                         self.platform.place_cursor(x, y)?;

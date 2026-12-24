@@ -10,8 +10,30 @@ pub struct KeyBitmap {
     bits: [u64; 4],
     strokes: [Option<KeyStroke>; 512],
 }
+impl KeyStroke {
+    pub fn canonical(mut self) -> Self {
+        self.vk = match self.vk {
+            0x10 => if self.scan == 0x36 {0xa1} else {0xa0},
+            0x11 => if self.extended {0xa3} else {0xa2},
+            0x12 => if self.extended {0xa5} else {0xa4},
+            vk => vk,
+        };
+        self.extended = match self.vk {
+            0xa0..=0xa2 | 0xa4 => false,
+            0xa3 | 0xa5 | 0x5b | 0x5c => true,
+            _ => self.extended,
+        };
+        self
+    }
+}
 impl KeyBitmap {
+    pub fn original(&self, stroke: KeyStroke) -> Option<KeyStroke> {
+        let k = stroke.canonical();
+        if k.vk >= 256 {return None}
+        self.strokes[k.vk as usize + 256 * k.extended as usize]
+    }
     pub fn update(&mut self, stroke: KeyStroke, down: bool) -> bool {
+        let stroke = stroke.canonical();
         let i = usize::from(stroke.vk);
         if i >= 256 {
             return false;
@@ -20,7 +42,7 @@ impl KeyBitmap {
         let slot = i + if stroke.extended { 256 } else { 0 };
         if down {
             self.bits[i / 64] |= mask;
-            self.strokes[slot] = Some(stroke);
+            self.strokes[slot].get_or_insert(stroke);
         } else {
             self.strokes[slot] = None;
             if self.strokes[i].is_none() && self.strokes[i + 256].is_none() {
@@ -57,7 +79,7 @@ mod tests {
         }
         assert_eq!(b.count(), 6);
         assert!(b.down(163));
-        assert!(!b.down(162));
+        assert!(b.down(162));
         for k in b.pressed() {
             assert!(b.update(k, false));
         }
@@ -116,5 +138,32 @@ mod extended_collision {
         assert_eq!(b.pressed(), vec![pad]);
         b.update(pad, false);
         assert!(!b.down(13));
+    }
+}
+
+#[test]
+fn chord_ownership_roundtrip() {
+    use crate::traits::Packet;
+    for side in [0,1] {
+        let ctrl=0xa2+side;
+        let alt=0xa4+side;
+        let shift=0xa0+side;
+        let win=0x5b+side;
+        for keys in [vec![ctrl],vec![shift],vec![alt],vec![win],vec![ctrl,67],vec![ctrl,86],vec![ctrl,65],vec![ctrl,shift,27],vec![alt,9],vec![win,shift,83],vec![0xa2,0xa3,0xa0,0xa1,0xa4,0xa5,0x5b,0x5c]] {
+            let mut b=KeyBitmap::default();
+            for &vk in &keys {
+                let packet = Packet::Key{vk, scan:if vk==0xa1 {54} else {0},extended:false,down:true};
+                let bytes=serde_json::to_vec(&packet).unwrap();
+                let Packet::Key{vk,scan,extended,down}=serde_json::from_slice(&bytes).unwrap() else {panic!()};
+                b.update(KeyStroke{vk,scan,extended},down);
+            }
+            assert_eq!(b.pressed().len(),keys.len());
+            for mut key in b.pressed().into_iter().rev() {
+                key.vk=match key.vk {160|161=>16,162|163=>17,164|165=>18,x=>x};
+                assert!(b.original(key).is_some());
+                b.update(key,false);
+            }
+            assert!(b.pressed().is_empty());
+        }
     }
 }

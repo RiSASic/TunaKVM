@@ -254,18 +254,30 @@ impl DaemonManager {
     }
 
     pub async fn stop(&self) -> Result<()> {
-        if !crate::ipc::probe_daemon().await && self.state(false).managed_pid.is_none() {
-            return Ok(());
-        }
-        crate::ipc::call_rpc("daemon.shutdown", json!({})).await?;
-        for _ in 0..50 {
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            if self.state(false).managed_pid.is_none() && !crate::ipc::probe_daemon().await {
-                self.push_log("info", "后台服务已停止".into());
-                return Ok(());
+        use std::time::Duration;
+        let deadline=tokio::time::Instant::now()+Duration::from_millis(245);
+        let result=tokio::time::timeout(Duration::from_millis(45),
+            crate::ipc::call_rpc("daemon.shutdown", json!({}))).await;
+        // A disappearing pipe can race the final reply. Never kill by process name.
+        loop {
+            {
+                let mut slot=self.child.lock().unwrap();
+                if let Some(child)=slot.as_mut(){
+                    if child.try_wait()?.is_some() { *slot=None;return Ok(()) }
+                    if tokio::time::Instant::now()>=deadline {
+                        child.kill()?;
+                        *slot=None;
+                        return Ok(())
+                    }
+                } else {
+                    if matches!(result,Ok(Ok(_))) {return Ok(())}
+                    break
+                }
             }
+            tokio::time::sleep(Duration::from_millis(4)).await;
         }
-        bail!("后台服务尚未退出，已保留运行中的进程")
+        if matches!(tokio::time::timeout(Duration::from_millis(15),crate::ipc::probe_daemon()).await,Ok(false)){return Ok(())}
+        bail!("未托管的服务未确认退出")
     }
 }
 

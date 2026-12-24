@@ -8,7 +8,8 @@ trap 'rm -rf "$stage"' EXIT
 win="$stage/Windows-x64"
 mkdir "$win"
 unzip -qj releases/v0.0.3/TunaKVM-Windows-x64-v0.0.3.zip \
-  '*/tunakvm-desktop-ui.exe' '*/default_node.toml' '*/opus.dll' '*/OPUS_COPYING.txt' -d "$win"
+  '*/default_node.toml' '*/opus.dll' '*/OPUS_COPYING.txt' -d "$win"
+cp apps/desktop-ui/src-tauri/target/x86_64-pc-windows-msvc/debug/tunakvm-desktop-ui.exe "$win/"
 cp target/x86_64-pc-windows-msvc/debug/tunakvm-{helper,daemon,cli}.exe \
   LICENSE docs/PREVIEW.md "$win/"
 sed 's/$/\r/' scripts/start_input_debug.cmd > "$win/Start-Input-Debug.cmd"

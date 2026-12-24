@@ -167,8 +167,9 @@ async fn request(mut io: Box<dyn LocalIo>, app: Arc<App>) -> Result<()> {
     // Strictly local, never forwarded through the peer RPC dispatcher.
     if valid_request(&raw) && raw["method"] == "daemon.shutdown"
         && !raw["id"].is_null() && raw["params"] == json!({}) {
+        app.shutdown.send_replace(true);
         write_frame(&mut io, &json!({"jsonrpc":"2.0","id":raw["id"],"result":{"stopping":true}})).await?;
-        let _ = app.shutdown.send(true);
+
         return Ok(());
     }
     let response = if let Value::Array(items) = raw {

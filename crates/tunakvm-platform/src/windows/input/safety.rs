@@ -8,6 +8,11 @@ use windows::Win32::System::StationsAndDesktops::*;
 #[derive(Default)]
 pub(super) struct Safety {
     clock: OnceLock<Instant>,
+    anchor: AtomicU64,
+    source: AtomicU32,
+    first_move: AtomicU64,
+    backup_x: AtomicI64,
+    backup_y: AtomicI64,
     deadline: AtomicU64,
     pub generation: AtomicU64,
     pub captured: AtomicU32,
@@ -33,6 +38,35 @@ pub(super) struct Safety {
     debug: AtomicU64,
 }
 impl Safety {
+    // Pick exactly one motion source for this lease. Some drivers withhold
+    // WM_INPUT when a low-level hook consumes WM_MOUSEMOVE.
+    pub fn begin_motion(&self,p:POINT) {
+        self.anchor.store(p.x as u32 as u64 | ((p.y as u64)<<32),Release);
+        self.backup_x.store(0,Release);
+        self.backup_y.store(0,Release);
+        self.first_move.store(0,Release);
+        self.source.store(0,Release);
+    }
+    pub fn raw_motion(&self)->bool {
+        let _=self.source.compare_exchange(0,1,AcqRel,Acquire);
+        self.source.load(Acquire)==1
+    }
+    fn movement(&self,p:POINT) {
+        if self.source.load(Acquire)==1 {return}
+        let a=self.anchor.load(Acquire);
+        self.backup_x.fetch_add(p.x as i64-a as i32 as i64,Relaxed);
+        self.backup_y.fetch_add(p.y as i64-(a>>32) as i32 as i64,Relaxed);
+        let _=self.first_move.compare_exchange(0,self.now(),AcqRel,Acquire);
+    }
+    pub fn hook_motion(&self)->Option<(i32,i32)> {
+        let start=self.first_move.load(Acquire);
+        if start!=0 && self.now().saturating_sub(start)>12000 &&
+            self.source.compare_exchange(0,2,AcqRel,Acquire).is_ok() {
+            tracing::info!(event="input_motion_source",reason="hook");
+        }
+        (self.source.load(Acquire)==2).then(||(self.backup_x.swap(0,AcqRel) as i32,self.backup_y.swap(0,AcqRel) as i32))
+    }
+
     pub fn observe(&self, pt: POINT, dx: i32, dy: i32) {
         self.point
             .store(pt.x as u32 as u64 | ((pt.y as u64) << 32), Relaxed);
@@ -67,6 +101,32 @@ impl Safety {
     }
 }
 
+pub(super) fn neutral()->bool {
+    unsafe { (1..=254).all(|vk|GetAsyncKeyState(vk)>=0) }
+}
+pub(super) fn capture_allowed()->bool {
+    unsafe {
+        let mut gui=GUITHREADINFO{cbSize:std::mem::size_of::<GUITHREADINFO>() as u32,..Default::default()};
+        let mut clip=RECT::default();
+        if GetGUIThreadInfo(0,&mut gui).is_err() || !gui.hwndCapture.is_invalid()
+            || gui.flags.0 & 0x1e !=0 || GetClipCursor(&mut clip).is_err() {return false}
+        let x=GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let y=GetSystemMetrics(SM_YVIRTUALSCREEN);
+        if clip.left>x || clip.top>y || clip.right<x+GetSystemMetrics(SM_CXVIRTUALSCREEN)
+            || clip.bottom<y+GetSystemMetrics(SM_CYVIRTUALSCREEN) {return false}
+        let fg=GetForegroundWindow();
+        if fg.is_invalid(){return false}
+        let mut rect=RECT::default();
+        let mut info=MONITORINFO{cbSize:std::mem::size_of::<MONITORINFO>() as u32,..Default::default()};
+        let mon=MonitorFromWindow(fg,MONITOR_DEFAULTTONEAREST);
+        if GetWindowRect(fg,&mut rect).is_ok() && GetMonitorInfoW(mon,&mut info).as_bool() {
+            let b=info.rcMonitor;
+            if rect.left<=b.left && rect.right>=b.right && rect.top<=b.top && rect.bottom>=b.bottom
+                && GetWindowLongW(fg,GWL_STYLE) as u32 & WS_CAPTION.0 == 0 && fg!=GetShellWindow() {return false}
+        }
+        true
+    }
+}
 pub(super) fn desktop_active() -> bool {
     unsafe {
         let Ok(d) = GetThreadDesktop(GetCurrentThreadId()) else {
@@ -139,6 +199,7 @@ impl Native {
                 hooks.mouse = HHOOK::default();
                 UnhookWindowsHookEx(hooks.keyboard)?;
                 hooks.keyboard = HHOOK::default();
+                CONSUMED.with(|k| *k.borrow_mut() = KeyBitmap::default());
                 PHYSICAL.with(|k| *k.borrow_mut() = KeyBitmap::default());
                 self.safety.physical.store(0, Release);
                 self.safety.captured.store(0, Release);
@@ -210,7 +271,7 @@ impl Native {
                         let current = n.input_generation();
                         if generation != current || cleanup {
                             generation = current;
-                            let failed = n.release().is_err();
+                            let failed = n.as_ref().clear_owned().is_err();
                             n.safety.cleanup_pending.store(failed, Release);
                             if failed && !cleanup {
                                 n.revoke();
@@ -228,15 +289,12 @@ impl Native {
                             continue;
                         }
                         let result = match cmd.action {
-                            NativeAction::ReleaseInjected => n.release(),
+                            NativeAction::ReleaseInjected => n.as_ref().clear_owned(),
                             NativeAction::Place(x, y) => n.place_cursor(x, y),
                             _ if !n.safety.valid() || !n.safety.receiving.load(Acquire) => continue,
                             NativeAction::Unified(frame, bounds) => n.inject_mapped(&frame, bounds),
                             NativeAction::Inject(p, bounds) => {
-                                let result = match bounds {
-                                    Some(rect) => n.inject_in_display(&p, rect),
-                                    None => n.inject(&p),
-                                };
+                                let result = n.as_ref().deliver(&p,bounds);
                                 if result.is_ok() && n.input_generation() == generation {
                                     if let Packet::Motion { dx, dy } = p {
                                         let mut pt = POINT::default();
@@ -264,9 +322,23 @@ impl Native {
                     let _guard = WorkerGuard(&n);
                     let mut next_log = 0;
                     let mut next_check = 0;
+                    let mut foreground=unsafe{GetForegroundWindow()};
+                    let mut poll=0;
                     while !n.safety.stop.load(Acquire) {
                         let s = &n.safety;
                         let now = s.now();
+                        if now>=poll && s.routes.load(Acquire) {
+                            poll=now+12000;
+                            let current=unsafe{GetForegroundWindow()};
+                            let changed=current!=foreground;
+                            foreground=current;
+                            let active=s.requested.load(Acquire);
+                            if changed {tracing::info!(event="input_foreground_change",active);}
+                            if active && (changed || !capture_allowed()) {
+                                n.revoke();
+                                tracing::info!(event="input_yield",reason="foreground_or_capture");
+                            }
+                        }
                         let deadline = s.deadline.load(Acquire);
                         let debug = s.debug.load(Acquire);
                         if debug != 0 && now >= debug {
@@ -281,7 +353,7 @@ impl Native {
                             } else if !s.healthy() {
                                 Some("worker_unresponsive")
                             } else if now >= next_check {
-                                next_check = now + 40_000;
+                                next_check = now + 15_000;
                                 (!desktop_active()
                                     || (s.receiving.load(Acquire) && check_integrity().is_err()))
                                 .then_some("desktop_unavailable")
@@ -368,6 +440,10 @@ impl Native {
                             && !n.forwarding.load(Acquire)
                             && !n.safety.receiving.load(Acquire)
                         {
+                            if !capture_allowed() || n.safety.captured.load(Acquire)!=0 {
+                                edges.reset();
+                                continue;
+                            }
                             let xy = n.safety.point.load(Acquire);
                             let dir = n.safety.direction.load(Acquire);
                             edges.check(
@@ -382,7 +458,7 @@ impl Native {
                                 None,
                             );
                         }
-                        thread::sleep(Duration::from_millis(if n.safety.routes.load(Acquire) {
+                        thread::park_timeout(Duration::from_millis(if n.safety.routes.load(Acquire) {
                             3
                         } else {
                             50
@@ -589,7 +665,8 @@ fn physical_key(n: &Native, k: &KBDLLHOOKSTRUCT, msg: u32) -> bool {
         vk,
         scan: k.scanCode as u16,
         extended: k.flags.0 & LLKHF_EXTENDED.0 != 0,
-    };
+    }.canonical();
+    let vk=stroke.vk;
     let (ctrl, alt, shift, win, repeat) = PHYSICAL.with(|cell| {
         let mut keys = cell.borrow_mut();
         let repeat = keys.down(vk);
@@ -622,8 +699,15 @@ fn physical_key(n: &Native, k: &KBDLLHOOKSTRUCT, msg: u32) -> bool {
     if n.safety.receiving.load(Acquire) {
         return false;
     }
+    if CONSUMED.with(|k| {
+        let mut keys=k.borrow_mut();
+        if keys.original(stroke).is_none() {return false}
+        if !down {keys.update(stroke,false);}
+        true
+    }) {return true}
     if down && ctrl && alt && vk == VK_F11.0 && n.safety.routes.load(Acquire) {
         if !repeat {
+            CONSUMED.with(|k| k.borrow_mut().update(stroke,true));
             n.emit(DesktopEvent::NativeToggle(generation))
         }
         return true;
@@ -635,6 +719,7 @@ fn physical_key(n: &Native, k: &KBDLLHOOKSTRUCT, msg: u32) -> bool {
             .iter()
             .position(|s| s.key == vk as u32 && s.modifiers & 15 == flags)
         {
+            CONSUMED.with(|k| k.borrow_mut().update(stroke,true));
             unsafe {
                 let _ = PostThreadMessageW(
                     n.thread_id.load(Acquire),
@@ -656,7 +741,7 @@ fn physical_key(n: &Native, k: &KBDLLHOOKSTRUCT, msg: u32) -> bool {
                 down,
             },
         });
-        return n.forwarding.load(Acquire);
+        return true;
     }
     false
 }
@@ -685,6 +770,7 @@ fn mouse_event(n: &Native, m: &MSLLHOOKSTRUCT, w: WPARAM) -> bool {
         return false;
     }
     let p = match w.0 as u32 {
+        WM_MOUSEMOVE => { n.safety.movement(m.pt); return true; }
         WM_LBUTTONDOWN => Some(Packet::Button {
             button: 0,
             down: true,
@@ -725,8 +811,8 @@ fn mouse_event(n: &Native, m: &MSLLHOOKSTRUCT, w: WPARAM) -> bool {
     };
     if let Some(packet) = p {
         n.emit(DesktopEvent::Captured { generation, packet });
-        return n.forwarding.load(Acquire);
+        return true;
     }
-    // WM_MOUSEMOVE must pass through for WM_INPUT delivery.
+
     false
 }

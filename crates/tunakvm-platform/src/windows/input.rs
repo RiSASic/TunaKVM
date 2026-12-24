@@ -32,11 +32,14 @@ use windows::{
 const MARKER: usize = 0x4c4b564d;
 static SHARED: OnceLock<Arc<Native>> = OnceLock::new();
 pub(crate) mod ledger;
+mod injector;
+use injector::DesktopInjector;
 mod safety;
 use safety::*;
 thread_local! {
     static IME_DISABLED:Cell<bool>=const{Cell::new(false)};
     static GUARD:RefCell<Option<Hooks>>=const{RefCell::new(None)};
+    static CONSUMED:RefCell<KeyBitmap>=RefCell::new(KeyBitmap::default());
     static PHYSICAL:RefCell<KeyBitmap>=RefCell::new(KeyBitmap::default());
 }
 enum NativeAction {
@@ -201,6 +204,7 @@ impl Native {
         }
     }
     pub fn take_motion(&self) -> (i32, i32) {
+        if let Some(delta)=self.safety.hook_motion() {return delta;}
         (
             self.dx
                 .swap(0, Ordering::SeqCst)
@@ -211,8 +215,8 @@ impl Native {
         )
     }
     pub fn stop(&self) {
+        if self.safety.stop.swap(true, Ordering::AcqRel) {return}
         self.revoke();
-        self.safety.stop.store(true, Ordering::Release);
         unsafe {
             let _ = PostThreadMessageW(
                 self.thread_id.load(Ordering::SeqCst),
@@ -222,6 +226,7 @@ impl Native {
             );
         }
         for h in self.workers.lock().unwrap().drain(..) {
+            h.thread().unpark();
             let _ = h.join();
         }
         if let Some(h) = self.thread.lock().unwrap().take() {
@@ -326,6 +331,8 @@ impl Desktop for Native {
     fn capture_ready(&self) -> bool {
         self.safety.installed.load(Ordering::Acquire)
             && self.safety.requested.load(Ordering::Acquire)
+            && self.safety.captured.load(Ordering::Acquire)==0
+            && neutral()
     }
     fn release_injected(&self) -> Result<()> {
         self.invoke(NativeAction::ReleaseInjected)
@@ -336,6 +343,9 @@ impl Desktop for Native {
     fn input_routes(&self, available: bool) {
         self.safety.routes.store(available, Ordering::Release);
         self.refresh_async();
+    }
+    fn secure_desktop_active(&self) -> bool {
+        self.safety.locked.load(Ordering::Acquire) || !desktop_active()
     }
     fn input_ready(&self) -> bool {
         !self.latched.load(Ordering::Acquire)
@@ -350,7 +360,7 @@ impl Desktop for Native {
             "native input unavailable"
         );
         if receiving {
-            check_integrity()?;
+            self.ensure_available()?;
         }
         self.safety.arm(deadline, receiving)?;
         if self.input_generation() != generation {
@@ -421,29 +431,15 @@ impl Desktop for Native {
                 && !self.safety.receiving.load(Ordering::Acquire),
             "no active controller lease"
         );
-        self.release_modifiers();
-        unsafe {
-            let mut point = POINT::default();
-            GetCursorPos(&mut point)?;
-            let rect = RECT {
-                left: point.x,
-                top: point.y,
-                right: point.x + 1,
-                bottom: point.y + 1,
-            };
-            self.ledger.clipped.store(true, Ordering::Release);
-            if let Err(e) = ClipCursor(Some(&rect)) {
-                self.ledger.clipped.store(false, Ordering::Release);
-                return Err(e.into());
-            }
-            self.forwarding.store(true, Ordering::Release);
-            if generation != self.input_generation() || !self.safety.valid() {
-                self.forwarding.store(false, Ordering::Release);
-                self.ledger.clipped.store(true,Ordering::Release);
-                ClipCursor(None)?;
-                self.ledger.clipped.store(false, Ordering::Release);
-                bail!("focus cancelled");
-            }
+        // Commit capture only once the hook thread has verified neutral input.
+        anyhow::ensure!(self.capture_ready() && capture_allowed(), "desktop busy");
+        let mut point=POINT::default();
+        unsafe { GetCursorPos(&mut point)?; }
+        self.safety.begin_motion(point);
+        self.forwarding.store(true, Ordering::Release);
+        if generation != self.input_generation() || !self.safety.valid() {
+            self.forwarding.store(false, Ordering::Release);
+            bail!("focus cancelled");
         }
         Ok(())
     }
@@ -600,6 +596,12 @@ impl Desktop for Native {
             }
             let x = at.x.saturating_add(*dx).clamp(bounds[0], bounds[2] - 1);
             let y = at.y.saturating_add(*dy).clamp(bounds[1], bounds[3] - 1);
+            if (*dx,*dy)==(0,0) {return Ok(())}
+            if (x,y)==(at.x.saturating_add(*dx),at.y.saturating_add(*dy)) {
+                self.inject(p)?;
+                unsafe {GetCursorPos(&mut at)?;}
+                if at.x>=bounds[0] && at.x<bounds[2] && at.y>=bounds[1] && at.y<bounds[3] {return Ok(())}
+            }
             self.place_cursor(x, y)
         } else {
             self.inject(p)
@@ -613,6 +615,15 @@ impl Desktop for Native {
             bail!("input disabled by emergency latch");
         }
         let mut held = self.held.lock().unwrap();
+        let normalized;
+        let p = if let Packet::Key{vk,scan,extended,down}=*p {
+            let key = resolve_key(KeyStroke{vk,scan,extended});
+            let original=held.keys.original(key);
+            if !down && original.is_none() {return Ok(())}
+            let k=original.unwrap_or(key);
+            normalized=Packet::Key{vk:k.vk,scan:k.scan,extended:k.extended,down};
+            &normalized
+        } else { p };
         unsafe {
             let input = packet_input(p)?;
             let n = SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
@@ -777,6 +788,15 @@ pub fn crypt(b: &[u8], protect: bool) -> Result<Vec<u8>> {
         Ok(result)
     }
 }
+fn resolve_key(key:KeyStroke)->KeyStroke {
+    let mut key=key.canonical();
+    if key.scan==0 {
+        let code=unsafe {MapVirtualKeyW(key.vk as u32,MAPVK_VK_TO_VSC_EX)};
+        key.scan=(code&255) as u16;
+        key.extended |= code >> 8 == 0xe0 || matches!(key.vk,0x21..=0x28 | 0x2d | 0x2e | 0x6f | 0x5d);
+    }
+    key
+}
 unsafe fn packet_input(p: &Packet) -> Result<INPUT> {
     let mut input = INPUT::default();
     match p {
@@ -789,16 +809,13 @@ unsafe fn packet_input(p: &Packet) -> Result<INPUT> {
             if *vk > 255 {
                 bail!("invalid VK");
             }
-            let scan = if *scan == 0 {
-                MapVirtualKeyW(*vk as u32, MAPVK_VK_TO_VSC_EX) as u16 & 255
-            } else {
-                *scan
-            };
+            let key=resolve_key(KeyStroke{vk:*vk,scan:*scan,extended:*extended});
+            let scan=key.scan;
             let mut flags = KEYBD_EVENT_FLAGS(0);
             if !down {
                 flags |= KEYEVENTF_KEYUP;
             }
-            if *extended {
+            if key.extended {
                 flags |= KEYEVENTF_EXTENDEDKEY;
             }
             if scan != 0 {
@@ -807,7 +824,7 @@ unsafe fn packet_input(p: &Packet) -> Result<INPUT> {
             input.r#type = INPUT_KEYBOARD;
             input.Anonymous.ki = KEYBDINPUT {
                 wVk: if scan == 0 {
-                    VIRTUAL_KEY(*vk)
+                    VIRTUAL_KEY(key.vk)
                 } else {
                     VIRTUAL_KEY(0)
                 },
@@ -894,7 +911,9 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                         Ordering::Release,
                     );
                     n.revoke();
-                    n.emit(DesktopEvent::SessionLocked);
+                    let locked = n.safety.locked.load(Ordering::Acquire);
+                    tracing::info!(event="input_session_changed", secure_desktop_active=locked);
+                    if locked { n.emit(DesktopEvent::SessionLocked); }
                 }
                 return LRESULT(0);
             }
@@ -922,8 +941,9 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                         && m.ulExtraInformation != MARKER as u32
                     {
                         if n.forwarding.load(Ordering::Acquire) && n.safety.valid() {
+                            if (m.lLastX!=0 || m.lLastY!=0) && n.safety.raw_motion() {
                             n.dx.fetch_add(m.lLastX as i64, Ordering::Relaxed);
-                            n.dy.fetch_add(m.lLastY as i64, Ordering::Relaxed);
+                            n.dy.fetch_add(m.lLastY as i64, Ordering::Relaxed); }
                         } else if (m.lLastX != 0 || m.lLastY != 0)
                             && n.safety.routes.load(Ordering::Acquire)
                             && !n.safety.receiving.load(Ordering::Acquire)
@@ -1276,5 +1296,32 @@ impl PenDevice {
         }
         self.contact = down;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod ownership_tests {
+    use super::*;
+    #[test]
+    fn injection_uses_e0_and_symmetric_release() {
+        for vk in [0xa3,0xa5,0x25,0x26,0x27,0x28,0x2d,0x2e,0x5b,0x5c] {
+            for down in [false,true] {
+                unsafe {
+                    let k=packet_input(&Packet::Key{vk,down,scan:0,extended:false}).unwrap().Anonymous.ki;
+                    assert_ne!(k.wScan,0);
+                    assert!(k.dwFlags.contains(KEYEVENTF_EXTENDEDKEY | KEYEVENTF_SCANCODE));
+                    assert_eq!(k.dwFlags.contains(KEYEVENTF_KEYUP),!down);
+                    assert_eq!(k.dwExtraInfo,MARKER);
+                }
+            }
+        }
+    }
+    #[test]
+    fn relative_motion_not_absolute() {
+        unsafe {
+            let m=packet_input(&Packet::Motion{dx:-1,dy:2}).unwrap().Anonymous.mi;
+            assert_eq!(m.dwFlags,MOUSEEVENTF_MOVE);
+            assert_eq!((m.dx,m.dy),(-1,2));
+        }
     }
 }

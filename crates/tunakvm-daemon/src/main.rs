@@ -322,7 +322,7 @@ async fn run(
         _=timer=>None,
         r=tokio::signal::ctrl_c()=>r.err().map(anyhow::Error::from),
         r=&mut ipc=>match r {Ok(Ok(()))=>None,Ok(Err(e))=>Some(e),Err(e)=>Some(e.into())},
-        _=stop.changed()=>None,
+        _=stop.wait_for(|stopping| *stopping)=>None,
         r=watchdog_liveness=>r.err(),
         r=&mut events=>Some(anyhow::anyhow!("desktop event worker stopped: {r:?}")),
         r=&mut network=>Some(anyhow::anyhow!("network worker stopped: {r:?}")),
@@ -331,9 +331,15 @@ async fn run(
 
     app.stopping
         .store(true, std::sync::atomic::Ordering::SeqCst);
+    let exiting=std::time::Instant::now();
+    std::thread::spawn(||{
+        std::thread::sleep(std::time::Duration::from_millis(230));
+        std::process::exit(124);
+    });
+    native.stop();
+    tracing::info!(event="input_shutdown",elapsed_us=exiting.elapsed().as_micros() as u64);
     let released = app.release("shutdown");
     let usb_cleanup = app.usb_shutdown().await;
-    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
     let _ = app.shutdown.send(true);
     endpoint.close(0u32.into(), b"shutdown");
     audio_setup.abort();
@@ -349,7 +355,6 @@ async fn run(
     if let Some(task) = clipboard_task {
         task.abort();
     }
-    native.stop();
     discovery.abort();
     events.abort();
     network.abort();
@@ -362,7 +367,7 @@ async fn run(
     if let Some(error) = lifecycle_error {
         return Err(error);
     }
-    tracing::info!(event = "daemon_exit");
+    tracing::info!(event = "daemon_exit",elapsed_us=exiting.elapsed().as_micros() as u64);
     Ok(())
 }
 

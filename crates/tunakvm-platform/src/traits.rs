@@ -105,6 +105,7 @@ pub trait Desktop: Send + Sync {
     fn capture_ready(&self) -> bool {true}
     fn release_injected(&self) -> Result<()> {self.release()}
     fn input_generation(&self) -> u64 { 0 }
+    fn secure_desktop_active(&self) -> bool { false }
     fn input_ready(&self) -> bool { !self.status().emergency_latched }
     fn input_routes(&self, _available: bool) {}
     fn arm_input(&self, _generation: u64, _deadline: std::time::Instant, _receiving: bool) -> Result<()> { Ok(()) }

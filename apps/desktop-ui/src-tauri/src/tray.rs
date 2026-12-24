@@ -376,29 +376,40 @@ pub fn refresh_tray(app: &AppHandle, next: TraySnapshot) -> tauri::Result<()> {
     Ok(())
 }
 
+const EXIT_LIMIT:std::time::Duration=std::time::Duration::from_millis(280);
+pub fn request_exit(app: AppHandle, all:bool){
+    static EXITING:AtomicBool=AtomicBool::new(false);
+    if EXITING.swap(true,Ordering::AcqRel){return}
+    let start=std::time::Instant::now();
+    let stamp=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis();
+    std::thread::spawn(move ||{
+        #[cfg(windows)]
+        if let Ok(exe)=std::env::current_exe(){
+            let _=std::process::Command::new(exe).args(["--observe-exit",&std::process::id().to_string(),&stamp.to_string()]).spawn();
+        }
+        std::thread::sleep(EXIT_LIMIT.saturating_sub(start.elapsed()));
+        std::process::exit(124);
+    });
+    tauri::async_runtime::spawn(async move {
+        if all {
+            let manager=app.state::<Arc<DaemonManager>>().inner().clone();
+            let _=manager.stop().await;
+        }
+        app.state::<Arc<TrayState>>().allow_exit.store(true, Ordering::SeqCst);
+        app.exit(0);
+    });
+}
+#[cfg(all(windows,debug_assertions))]
+pub fn exercise_quit(app:AppHandle){
+    handle_menu_event(app,"quit_all".into())
+}
 fn handle_menu_event(app: AppHandle, id: String) {
     match id.as_str() {
         "open_main" => {
             let _ = open_or_focus_main_window(&app);
         }
-        "quit_ui" => {
-            app.state::<Arc<TrayState>>()
-                .allow_exit
-                .store(true, Ordering::SeqCst);
-            app.exit(0);
-        }
-        "quit_all" => {
-            tauri::async_runtime::spawn(async move {
-                let manager = app.state::<Arc<DaemonManager>>().inner().clone();
-                if let Err(error) = manager.stop().await {
-                    manager.push_log("warn", format!("退出失败：{error:#}"));
-                    let _ = open_or_focus_main_window(&app);
-                    return;
-                }
-                app.state::<Arc<TrayState>>().allow_exit.store(true, Ordering::SeqCst);
-                app.exit(0);
-            });
-        }
+        "quit_ui" => request_exit(app,false),
+        "quit_all" => request_exit(app,true),
         "focus_local" => {
             spawn_tray_rpc("switch", json!({ "target": "local" }));
         }

@@ -333,16 +333,7 @@ async fn window_close(app: AppHandle) {
 /// 行为 4：彻底退出 TunaKVM（可选停止后台服务并销毁托盘图标）
 #[tauri::command]
 async fn window_quit(app: AppHandle, stop_daemon: Option<bool>) {
-    if stop_daemon.unwrap_or(true) {
-        let manager = app.state::<Arc<DaemonManager>>().inner().clone();
-        let _ = manager.stop().await;
-    }
-    let state = app.state::<Arc<TrayState>>();
-    state.allow_exit.store(true, Ordering::SeqCst);
-    let handle = app.clone();
-    let _ = app.run_on_main_thread(move || {
-        handle.exit(0);
-    });
+    tray::request_exit(app,stop_daemon.unwrap_or(true));
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -401,9 +392,18 @@ pub fn run() {
                 .start_wake_listener(app.handle().clone());
 
             let mgr = daemon_for_setup.clone();
+            #[cfg(all(windows,debug_assertions))]
+            let test_handle=app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 if !ipc::probe_daemon().await {
-                    let _ = mgr.start_and_verify(None, None).await;
+                    if mgr.start_and_verify(None, None).await.is_ok() {
+                        #[cfg(all(windows,debug_assertions))]
+                        if std::env::args().any(|a|a=="--tray-exit-smoke") {
+                            tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+                            let ui=test_handle.clone();
+                            let _=test_handle.run_on_main_thread(move||tray::exercise_quit(ui));
+                        }
+                    }
                 }
             });
 
