@@ -396,6 +396,15 @@ pub fn request_exit(app: AppHandle, all:bool){
             let _=manager.stop().await;
         }
         app.state::<Arc<TrayState>>().allow_exit.store(true, Ordering::SeqCst);
+        #[cfg(windows)]
+        {
+            let ui=app.clone();
+            let _=app.run_on_main_thread(move||{
+                ui.cleanup_before_exit();
+                std::process::exit(0);
+            });
+        }
+        #[cfg(not(windows))]
         app.exit(0);
     });
 }

@@ -52,12 +52,16 @@ fn main() -> Result<()> {
                 .with_filter(targets),
         )
         .init();
-    tokio::runtime::Builder::new_multi_thread()
+    let runtime=tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .thread_stack_size(512 * 1024)
         .enable_all()
-        .build()?
-        .block_on(run(config, lifetime, test_rpc, debug_watchdog))
+        .build()?;
+    let result=runtime.block_on(run(config, lifetime, test_rpc, debug_watchdog));
+    // Native cleanup has its own barrier. Detached discovery or driver calls
+    // must not keep the process alive during Runtime::drop.
+    runtime.shutdown_timeout(std::time::Duration::from_millis(20));
+    result
 }
 #[cfg(windows)]
 async fn run(
