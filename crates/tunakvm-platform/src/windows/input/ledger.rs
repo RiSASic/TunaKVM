@@ -9,9 +9,30 @@ pub(crate) struct Ledger {
     keys: [AtomicU32; 512],
     buttons: AtomicU32,
 }
+// Closing the last kernel handle removes the name even if a view is still mapped.
+// Keep the creator's handle through helper attachment, including slow startups.
+pub(crate) struct Mapping {
+    _handle: std::os::windows::io::OwnedHandle,
+    view: usize,
+}
+impl std::ops::Deref for Mapping {
+    type Target = Ledger;
+    fn deref(&self) -> &Ledger {
+        unsafe { &*(self.view as *const Ledger) }
+    }
+}
+impl Drop for Mapping {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
+                Value: self.view as *mut _,
+            });
+        }
+    }
+}
 impl Ledger {
     // Exactly one view per process, held for the lifetime of the desktop agent.
-    pub fn map(pid: u32, create: bool) -> Result<&'static Self> {
+    pub fn map(pid: u32, create: bool) -> Result<Mapping> {
         let name = HSTRING::from(format!("Local\\TunaKVM.input.{pid}"));
         let size = std::mem::size_of::<Self>();
         unsafe {
@@ -25,14 +46,19 @@ impl Ledger {
                     &name,
                 )?
             } else {
-                OpenFileMappingW(FILE_MAP_ALL_ACCESS.0, false, &name)?
+                OpenFileMappingW(FILE_MAP_ALL_ACCESS.0, false, &name)
+                    .context("open daemon input ledger")?
             };
             let view = MapViewOfFile(handle, FILE_MAP_ALL_ACCESS, 0, 0, size);
-            let _ = CloseHandle(handle);
+            use std::os::windows::io::FromRawHandle;
+            let owned = std::os::windows::io::OwnedHandle::from_raw_handle(handle.0);
             anyhow::ensure!(!view.Value.is_null(), "map input ledger");
             // New pagefile mappings are zero filled. All members are atomics;
             // the view is page aligned and never unmapped while in use.
-            Ok(&*view.Value.cast::<Self>())
+            Ok(Mapping {
+                _handle: owned,
+                view: view.Value as usize,
+            })
         }
     }
     pub fn record(&self, p: &Packet) {
@@ -57,9 +83,11 @@ impl Ledger {
         }
     }
     pub fn recover(&self) -> Result<()> {
-        let cursor=if self.clipped.load(Ordering::Acquire) {
-            unsafe{ClipCursor(None)}.map(|_|self.clipped.store(false,Ordering::Release))
-        } else {Ok(())};
+        let cursor = if self.clipped.load(Ordering::Acquire) {
+            unsafe { ClipCursor(None) }.map(|_| self.clipped.store(false, Ordering::Release))
+        } else {
+            Ok(())
+        };
         let mut inputs = Vec::new();
         for (index, key) in self.keys.iter().enumerate() {
             let value = key.load(Ordering::Acquire);
@@ -91,8 +119,10 @@ impl Ledger {
                 "incomplete key recovery"
             );
         }
-        for key in &self.keys {key.store(0,Ordering::Release)}
-        self.buttons.store(0,Ordering::Release);
+        for key in &self.keys {
+            key.store(0, Ordering::Release)
+        }
+        self.buttons.store(0, Ordering::Release);
         cursor?;
         Ok(())
     }

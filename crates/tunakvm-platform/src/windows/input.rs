@@ -100,7 +100,7 @@ pub struct Native {
     latched: AtomicBool,
     blocked: AtomicBool,
     safety: Safety,
-    ledger: &'static ledger::Ledger,
+    ledger: ledger::Mapping,
     injector: AtomicU32,
     workers: Mutex<Vec<thread::JoinHandle<()>>>,
     held: Mutex<Held>,
