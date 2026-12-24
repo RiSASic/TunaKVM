@@ -802,7 +802,10 @@ impl App {
             .ready
             .store(true, std::sync::atomic::Ordering::Release);
         if p.spec.presentation == "takeover" {
-            self.switch(peer)?;
+            if let Err(error)=self.switch(peer) {
+                let _=self.stop_video_session(p.session);
+                return Err(error);
+            }
             self.platform.set_edges(vec![])?;
         }
         Ok(self.mode_status())

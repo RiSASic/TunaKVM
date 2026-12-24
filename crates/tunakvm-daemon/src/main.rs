@@ -236,10 +236,11 @@ async fn run(
                 let _ = motion_app.release("emergency_latch");
                 continue;
             }
+            let generation=motion_native.input_generation();
             let (dx, dy) = motion_native.take_motion();
             if dx != 0 || dy != 0 {
                 if let Err(e) =
-                    motion_app.send_packet(tunakvm_platform::traits::Packet::Motion { dx, dy })
+                    motion_app.send_captured(generation,tunakvm_platform::traits::Packet::Motion { dx, dy })
                 {
                     tracing::warn!(event="motion_send",error=%e);
                     let _ = motion_app.release("motion_error");

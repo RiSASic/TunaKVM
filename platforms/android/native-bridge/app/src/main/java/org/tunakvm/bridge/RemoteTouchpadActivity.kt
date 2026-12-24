@@ -47,6 +47,7 @@ class RemoteTouchpadActivity : Activity(), NativeBridge.Callback {
     private var hostAddress = ""
     private var hostCert = ""
     private var online = false
+    @Volatile private var foreground=false
 
     // 可配置手势与鼠标参数
     private var sensitivity = 1.6f
@@ -95,6 +96,29 @@ class RemoteTouchpadActivity : Activity(), NativeBridge.Callback {
         startInputWorker()
         setContentView(buildUi())
         connectHost()
+    }
+
+    private fun clearInput() {
+        currentButtons.set(0)
+        pendingDelta.set(DoubleArray(4))
+        reliableQueue.clear()
+        online=false
+    }
+    override fun onPause() {
+        foreground=false
+        clearInput()
+        if (client!=0L) runCatching { NativeBridge.requestInputFocus(client,false) }
+        super.onPause()
+    }
+    override fun onResume() {
+        super.onResume()
+        foreground=true
+        if (client!=0L) runCatching { NativeBridge.requestInputFocus(client,true) }
+    }
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        if (ev.actionMasked==MotionEvent.ACTION_DOWN && foreground && !online && client!=0L)
+            runCatching { NativeBridge.requestInputFocus(client,true) }
+        return super.dispatchTouchEvent(ev)
     }
 
     private fun startInputWorker() {
@@ -530,6 +554,7 @@ class RemoteTouchpadActivity : Activity(), NativeBridge.Callback {
             }
             if (handle != 0L) {
                 client = handle
+                runCatching { NativeBridge.requestInputFocus(handle,foreground) }
 
                 runOnUiThread { statusText.text = "等待控制确认 · $hostAlias" }
             } else {
@@ -568,7 +593,10 @@ class RemoteTouchpadActivity : Activity(), NativeBridge.Callback {
         runCatching {
             val obj = JSONObject(json)
             if (obj.optString("state") in listOf("connecting","disconnected","stopped") ||
-                obj.optString("event") == "input.released") online = false
+                obj.optString("event") == "input.released") {
+                clearInput()
+                runOnUiThread { statusText.text = "已释放控制 · 轻触重新申请" }
+            }
             if (obj.optString("event") == "input.granted") {
                 online = true
                 runOnUiThread { statusText.text = "触控板已连接 · $hostAlias" }

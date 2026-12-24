@@ -82,8 +82,11 @@ pub enum Packet {
 #[derive(Debug, Clone)]
 pub enum DesktopEvent {
     Input(Packet),
+    Captured { generation:u64, packet:Packet },
+    NativeEdge { generation:u64, returning:bool, side:String, fraction:f64 },
     Emergency,
     Toggle,
+    NativeToggle(u64),
     Scene(String),
     SessionLocked,
     Edge { side: String, fraction: f64 },
@@ -98,6 +101,9 @@ pub struct DesktopStatus {
     pub emergency_latched: bool,
 }
 pub trait Desktop: Send + Sync {
+    fn prepare_capture(&self) {}
+    fn capture_ready(&self) -> bool {true}
+    fn release_injected(&self) -> Result<()> {self.release()}
     fn input_generation(&self) -> u64 { 0 }
     fn input_ready(&self) -> bool { !self.status().emergency_latched }
     fn input_routes(&self, _available: bool) {}

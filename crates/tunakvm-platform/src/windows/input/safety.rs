@@ -11,10 +11,13 @@ pub(super) struct Safety {
     pub generation: AtomicU64,
     pub captured: AtomicU32,
     pub routes: AtomicBool,
+    pub requested: AtomicBool,
+    direction: AtomicU64,
     pub receiving: AtomicBool,
     pub installed: AtomicBool,
     pub dirty: AtomicBool,
     pub locked: AtomicBool,
+    pub cleanup_pending:AtomicBool,
     pub stop: AtomicBool,
     pub hook_alive: AtomicU64,
     inject_alive: AtomicU64,
@@ -26,6 +29,13 @@ pub(super) struct Safety {
     debug: AtomicU64,
 }
 impl Safety {
+    pub fn observe(&self, pt: POINT, dx: i32, dy: i32) {
+        self.point
+            .store(pt.x as u32 as u64 | ((pt.y as u64) << 32), Relaxed);
+        self.direction
+            .store(dx as u32 as u64 | ((dy as u64) << 32), Relaxed);
+        self.moved.store(true, Release);
+    }
     pub fn now(&self) -> u64 {
         1 + self.clock.get_or_init(Instant::now).elapsed().as_micros() as u64
     }
@@ -76,13 +86,18 @@ impl Drop for WorkerGuard<'_> {
     fn drop(&mut self) {
         self.0.latched.store(true, Release);
         self.0.revoke();
+        if thread::panicking() && unsafe{GetCurrentThreadId()}==self.0.injector.load(Acquire) {
+            let _=self.0.ledger.recover();
+        }
         let _ = self.0.events.try_send(DesktopEvent::Emergency);
     }
 }
 const MODIFIERS: [u16; 8] = [0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0x5b, 0x5c];
 
 impl Native {
-    pub fn disabled(&self)->bool {self.latched.load(Acquire)}
+    pub fn disabled(&self) -> bool {
+        self.latched.load(Acquire)
+    }
     pub fn debug_watchdog(&self, seconds: u64) {
         self.safety
             .debug
@@ -100,7 +115,9 @@ impl Native {
         }
     }
     pub(super) unsafe fn refresh_hooks(&self) -> Result<()> {
-        let install = self.safety.routes.load(Acquire) && !self.latched.load(Acquire);
+        let install = self.safety.requested.load(Acquire)
+            && self.safety.routes.load(Acquire)
+            && !self.latched.load(Acquire);
         if install == self.safety.installed.load(Acquire) {
             return Ok(());
         }
@@ -147,13 +164,16 @@ impl Native {
     pub(super) fn revoke(&self) {
         self.safety.generation.fetch_add(1, AcqRel);
         self.safety.deadline.store(0, Release);
+        if self.safety.requested.swap(false, AcqRel) {
+            self.refresh_async();
+        }
         self.forwarding.store(false, Release);
         self.safety.receiving.store(false, Release);
         self.safety.moved.store(false, Release);
         self.dx.store(0, Release);
         self.dy.store(0, Release);
-        if self.ledger.clipped.swap(false, AcqRel) && unsafe { ClipCursor(None) }.is_err() {
-            self.ledger.clipped.store(true, Release);
+        if self.ledger.clipped.load(Acquire) && unsafe { ClipCursor(None) }.is_ok() {
+            self.ledger.clipped.store(false, Release);
         }
     }
     pub(super) fn escape(&self) {
@@ -186,7 +206,13 @@ impl Native {
                         let current = n.input_generation();
                         if generation != current || cleanup {
                             generation = current;
-                            cleanup = n.release().is_err();
+                            let failed=n.release().is_err();
+                            n.safety.cleanup_pending.store(failed,Release);
+                            if failed && !cleanup {
+                                n.revoke();
+                                tracing::warn!(event="input_cleanup_retry");
+                            }
+                            cleanup=failed;
                             edges = EdgeDetector::default();
                             if cleanup {
                                 n.blocked.store(true, Release);
@@ -198,6 +224,7 @@ impl Native {
                             continue;
                         }
                         let result = match cmd.action {
+                            NativeAction::ReleaseInjected => n.release(),
                             NativeAction::Place(x, y) => n.place_cursor(x, y),
                             _ if !n.safety.valid() || !n.safety.receiving.load(Acquire) => continue,
                             NativeAction::Unified(frame, bounds) => n.inject_mapped(&frame, bounds),
@@ -210,7 +237,7 @@ impl Native {
                                     if let Packet::Motion { dx, dy } = p {
                                         let mut pt = POINT::default();
                                         if unsafe { GetCursorPos(&mut pt) }.is_ok() {
-                                            edges.check(&n, pt, Some((dx, dy)), bounds);
+                                            edges.check(&n, pt, (dx, dy), true, generation, bounds);
                                         }
                                     }
                                 }
@@ -311,17 +338,20 @@ impl Native {
                             && !n.safety.receiving.load(Acquire)
                         {
                             let xy = n.safety.point.load(Acquire);
+                            let dir = n.safety.direction.load(Acquire);
                             edges.check(
                                 &n,
                                 POINT {
                                     x: xy as i32,
                                     y: (xy >> 32) as i32,
                                 },
-                                None,
+                                (dir as i32, (dir >> 32) as i32),
+                                false,
+                                generation,
                                 None,
                             );
                         }
-                        thread::sleep(Duration::from_millis(if n.safety.installed.load(Acquire) {
+                        thread::sleep(Duration::from_millis(if n.safety.routes.load(Acquire) {
                             3
                         } else {
                             50
@@ -350,7 +380,9 @@ impl EdgeDetector {
         &mut self,
         n: &Native,
         p: POINT,
-        motion: Option<(i32, i32)>,
+        motion: (i32, i32),
+        returning: bool,
+        generation: u64,
         bounds: Option<[i32; 4]>,
     ) {
         let previous = self.last.replace(p);
@@ -365,7 +397,7 @@ impl EdgeDetector {
             self.candidate = None;
             return;
         };
-        let (dx, dy) = motion.unwrap_or((0, 0));
+        let (dx, dy) = motion;
         let edges = n.edges.lock().unwrap();
         let sides = ["left", "right", "top", "bottom"];
         let touching = [p.x <= l + 2, p.x >= r - 3, p.y <= t + 2, p.y >= b - 3];
@@ -387,11 +419,11 @@ impl EdgeDetector {
         if self.leave_first {
             return;
         }
-        if motion.is_some() && ![dx < 0, dx > 0, dy < 0, dy > 0][i] {
+        if ![dx < 0, dx > 0, dy < 0, dy > 0][i] {
             self.candidate = None;
             return;
         }
-        if motion.is_none()
+        if !returning
             && n.max_edge_speed > 0
             && previous.is_some_and(|old| {
                 old.x.abs_diff(p.x).max(old.y.abs_diff(p.y)) > n.max_edge_speed as u32
@@ -408,13 +440,17 @@ impl EdgeDetector {
             .candidate
             .is_some_and(|(_, at)| now.duration_since(at) >= n.dwell)
         {
-            let fraction = if i < 2 {
-                (p.y - t) as f64 / (b - t).max(1) as f64
-            } else {
-                (p.x - l) as f64 / (r - l).max(1) as f64
+            let axis=if i<2{1}else{0};
+            let pos=if i<2{p.y}else{p.x};
+            let (lo,hi)=if let Some(rect)=bounds{(rect[axis],rect[axis+2])}else{
+                (topology.iter().map(|m|m.rect[axis]).min().unwrap_or(0),
+                 topology.iter().map(|m|m.rect[axis+2]).max().unwrap_or(1))
             };
+            let fraction=(pos-lo) as f64/(hi-lo-1).max(1) as f64;
             self.reset();
-            n.emit(DesktopEvent::Edge {
+            n.emit(DesktopEvent::NativeEdge {
+                generation,
+                returning,
                 side: sides[i].into(),
                 fraction: fraction.clamp(0., 1.),
             });
@@ -448,12 +484,12 @@ fn bypass(n: &Native, marker: usize, injected: bool) -> bool {
     }
     if injected {
         n.safety.third_party.fetch_add(1, Relaxed);
-        if n.forwarding.load(Acquire) {
+        if n.safety.requested.load(Acquire) {
             n.revoke();
         }
         return true;
     }
-    n.latched.load(Acquire) || !n.safety.routes.load(Acquire) || n.safety.receiving.load(Acquire)
+    n.latched.load(Acquire) || !n.safety.requested.load(Acquire) || n.safety.receiving.load(Acquire)
 }
 fn key_event(n: &Native, k: &KBDLLHOOKSTRUCT, msg: u32) -> bool {
     let _sample = Sample(&n.safety, Instant::now());
@@ -464,6 +500,53 @@ fn key_event(n: &Native, k: &KBDLLHOOKSTRUCT, msg: u32) -> bool {
     ) {
         return false;
     }
+    physical_key(n, k, msg)
+}
+// With both LL hooks removed, only hardware RAWKEYBOARD can request a switch.
+// Raw events are observations and never consume the local keystroke.
+pub(super) fn raw_keyboard(n: &Native, k: RAWKEYBOARD) {
+    if k.ExtraInformation == MARKER as u32 || n.latched.load(Acquire) {
+        return;
+    }
+    let extended = k.Flags as u32 & RI_KEY_E0 != 0;
+    let vk = match k.VKey {
+        16 => {
+            if k.MakeCode == 0x36 {
+                0xa1
+            } else {
+                0xa0
+            }
+        }
+        17 => {
+            if extended {
+                0xa3
+            } else {
+                0xa2
+            }
+        }
+        18 => {
+            if extended {
+                0xa5
+            } else {
+                0xa4
+            }
+        }
+        vk => vk,
+    };
+    let key = KBDLLHOOKSTRUCT {
+        vkCode: vk as u32,
+        scanCode: k.MakeCode as u32,
+        flags: if extended {
+            LLKHF_EXTENDED
+        } else {
+            Default::default()
+        },
+        ..Default::default()
+    };
+    physical_key(n, &key, k.Message);
+}
+fn physical_key(n: &Native, k: &KBDLLHOOKSTRUCT, msg: u32) -> bool {
+    let generation = n.input_generation();
     let down = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
     let vk = k.vkCode as u16;
     let stroke = KeyStroke {
@@ -491,13 +574,16 @@ fn key_event(n: &Native, k: &KBDLLHOOKSTRUCT, msg: u32) -> bool {
             n.safety.physical.fetch_and(!(1 << i), Release);
         }
     }
-    if down && ctrl && alt && vk == VK_F12.0 {
+    if down && ctrl && alt && vk == VK_F12.0 && (n.safety.requested.load(Acquire) || n.safety.receiving.load(Acquire)) {
         n.escape();
         return true;
     }
-    if down && ctrl && alt && vk == VK_F11.0 {
+    if n.safety.receiving.load(Acquire) {
+        return false;
+    }
+    if down && ctrl && alt && vk == VK_F11.0 && n.safety.routes.load(Acquire) {
         if !repeat {
-            n.emit(DesktopEvent::Toggle)
+            n.emit(DesktopEvent::NativeToggle(generation))
         }
         return true;
     }
@@ -520,12 +606,15 @@ fn key_event(n: &Native, k: &KBDLLHOOKSTRUCT, msg: u32) -> bool {
         }
     }
     if n.forwarding.load(Acquire) && n.safety.valid() {
-        n.emit(DesktopEvent::Input(Packet::Key {
-            vk,
-            scan: stroke.scan,
-            extended: stroke.extended,
-            down,
-        }));
+        n.emit(DesktopEvent::Captured {
+            generation,
+            packet: Packet::Key {
+                vk,
+                scan: stroke.scan,
+                extended: stroke.extended,
+                down,
+            },
+        });
         return n.forwarding.load(Acquire);
     }
     false
@@ -550,16 +639,8 @@ fn mouse_event(n: &Native, m: &MSLLHOOKSTRUCT, w: WPARAM) -> bool {
     ) {
         return false;
     }
-    if !n.forwarding.load(Acquire) {
-        if w.0 as u32 == WM_MOUSEMOVE {
-            n.safety
-                .point
-                .store(m.pt.x as u32 as u64 | ((m.pt.y as u64) << 32), Relaxed);
-            n.safety.moved.store(true, Release);
-        }
-        return false;
-    }
-    if !n.safety.valid() {
+    let generation = n.input_generation();
+    if !n.forwarding.load(Acquire) || !n.safety.valid() {
         return false;
     }
     let p = match w.0 as u32 {
@@ -602,7 +683,7 @@ fn mouse_event(n: &Native, m: &MSLLHOOKSTRUCT, w: WPARAM) -> bool {
         _ => None,
     };
     if let Some(packet) = p {
-        n.emit(DesktopEvent::Input(packet));
+        n.emit(DesktopEvent::Captured { generation, packet });
         return n.forwarding.load(Acquire);
     }
     // WM_MOUSEMOVE must pass through for WM_INPUT delivery.

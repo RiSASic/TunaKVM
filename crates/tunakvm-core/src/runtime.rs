@@ -127,6 +127,12 @@ struct PeerState {
     connected_at: Instant,
 }
 impl PeerState {
+    fn accepts_input(&self) -> bool {
+        self.live() && self.capabilities.features.input_control_ack &&
+            (self.capabilities.platform!="android" ||
+             self.capabilities.roles.contains(&tunakvm_protocol::capability::Role::Host))
+    }
+
     fn send_release(&self, frame: Control) {
         // A congested input stream must never tear down video or QUIC.
         if let Err(mpsc::error::TrySendError::Full(frame)) = self.sender.try_send(frame) {
@@ -162,6 +168,11 @@ struct State {
     last_disconnect_error: String,
 }
 impl State {
+    fn receiving_valid(&self, peer:&str, epoch:u64, generation:u64)->bool {
+        self.generation==generation &&
+            self.peers.get(peer).is_some_and(|p|p.receive_epoch==Some(epoch)) &&
+            self.lease.as_ref().is_some_and(|l|l.granted() && Instant::now()<l.deadline)
+    }
     fn owns_input(&self, peer: &str) -> bool {
         self.pending_focus.as_ref().is_some_and(|(id,_)| id==peer)
             || self.focus.as_ref().is_some_and(|(id, _)| id == peer)
@@ -885,9 +896,9 @@ impl App {
             .get(target)
             .filter(|p| p.live())
             .context("target is not connected")?;
-        if !p.capabilities.features.input_control_ack {
-            tracing::warn!(event="input_refused",target,reason="missing input_control_ack");
-            bail!("target lacks input_control_ack; exclusive control refused");
+        if !p.accepts_input() {
+            tracing::warn!(event="input_refused",target,reason="missing input_control_ack or input sink role");
+            bail!("target lacks input_control_ack or input sink role; exclusive control refused");
         }
         let mut lease = Lease::new(Instant::now());
         let seq = lease.probe(Instant::now()).context("input lease expired")?;
@@ -899,6 +910,7 @@ impl App {
             })
             .context("focus queue full")?;
         let queued = p.sender.try_send(Control::InputProbe { epoch, seq });
+        self.platform.prepare_capture();
         s.pending_focus = Some((target.into(), epoch));
         s.generation = self.platform.input_generation();
         s.lease = Some(lease);
@@ -911,7 +923,7 @@ impl App {
     }
 
     fn update_routes(&self, s: &State) {
-        self.platform.input_routes(s.peers.values().any(|p| p.live() && p.capabilities.features.input_control_ack));
+        self.platform.input_routes(s.peers.values().any(PeerState::accepts_input));
     }
 
     fn lease_tick(&self, peer: &str, token: u64) {
@@ -948,7 +960,7 @@ impl App {
         }
     }
 
-    fn assigned_input_bounds(&self, peer: &str) -> Option<[i32; 4]> {
+    fn assigned_input_bounds(&self, peer: &str) -> Result<Option<[i32; 4]>> {
         let active = self
             .video
             .active
@@ -956,8 +968,9 @@ impl App {
             .unwrap()
             .values()
             .find(|a| a.source && a.peer == peer)
-            .cloned()?;
-        let id = active.spec.display_id?;
+            .cloned();
+        let Some(active)=active else{return Ok(None)};
+        let Some(id) = active.spec.display_id else{return Ok(None)};
         active.service.display_bounds(&id).ok().or_else(|| {
             self.platform
                 .topology()
@@ -965,10 +978,10 @@ impl App {
                 .into_iter()
                 .find(|m| m.name == id)
                 .map(|m| m.rect)
-        })
+        }).map(Some).context("assigned input display unavailable")
     }
     fn inject_peer_packet(&self, peer: &str, packet: &Packet) -> Result<()> {
-        if let Some(bounds) = self.assigned_input_bounds(peer) {
+        if let Some(bounds) = self.assigned_input_bounds(peer)? {
             self.platform.inject_in_display(packet, bounds)
         } else {
             self.platform.inject(packet)
@@ -977,11 +990,21 @@ impl App {
     pub fn remote_active(&self) -> bool {
         self.state.lock().unwrap().focus.is_some()
     }
+    pub fn send_captured(&self, generation:u64, packet:Packet)->Result<()> {
+        self.send_for_generation(Some(generation),packet)
+    }
     pub fn send_packet(&self, packet: Packet) -> Result<()> {
+        self.send_for_generation(None,packet)
+    }
+    fn send_for_generation(&self, generation:Option<u64>, packet:Packet)->Result<()> {
         let mut s = self.state.lock().unwrap();
+        if generation.is_some_and(|g|g!=s.generation || g!=self.platform.input_generation() || s.focus.is_none()) {return Ok(())}
         let result = self.forward_packet(&mut s, packet);
         if result.is_err() && s.focus.is_some() {
+            let owner=s.focus.as_ref().unwrap().0.clone();
             let _ = self.release_locked(&mut s, "input_error", true);
+            drop(s);
+            self.stop_input_overlay(&owner);
         }
         result
     }
@@ -1061,7 +1084,8 @@ impl App {
         live_ids.sort_by(|a, b| a.0.cmp(b.0));
         let peers = live_ids.into_iter().map(|(id,p)| json!({
             "id":id, "device_name":self.server_device_name(id), "connected":true, "quic_connected":true,
-            "input_focused":s.owns_input(id),
+            "input_focused":s.owns_input(id) && s.pending_focus.is_none(),
+            "input_control_ack":p.capabilities.features.input_control_ack,"input_sink":p.accepts_input(),
             "video_active":self.video.active.lock().unwrap().values().any(|a| &a.peer == id),
             "address":p.connection.remote_address(),"rtt_ms":p.connection.rtt().as_secs_f64()*1000.,"connected_ms":p.connected_at.elapsed().as_millis()})).collect::<Vec<_>>();
         let mut value = json!({"node_id":self.node_id,"listen":self.config.listen,"listening":!self.stopping.load(Ordering::SeqCst),"controlled_by":s.peers.iter().find(|(_,p)|p.live() && p.receive_epoch.is_some()).map(|(id,_)|id),"online":!peers.is_empty(),"peers":peers,"focus":s.focus.as_ref().map(|x|x.0.as_str()).unwrap_or("local"),"sent_keys":s.sent.count(),"last_release":s.last_release,"last_disconnect_error":s.last_disconnect_error,"disconnect_release_us":s.last_release_us,"last_heartbeat_release_ms":s.last_heartbeat_release_ms,"last_reconnect_gap_ms":s.last_gap_ms,"input":self.platform.status(),"working_set_bytes":self.platform.memory_bytes()?,"test_rpc":self.test_rpc});
@@ -1102,26 +1126,34 @@ impl App {
                     DesktopEvent::Scene(_) => bail!("unexpected scene event"),
                     DesktopEvent::Emergency => self.release("emergency"),
                     DesktopEvent::SessionLocked => self.release("session_changed"),
-                    DesktopEvent::Toggle if self.takeover_active() => Ok(()),
-                    DesktopEvent::Edge { .. } if !self.auto_edge_switch.load(Ordering::Relaxed) || self.takeover_active() => Ok(()),
-                    DesktopEvent::Toggle => {
+                    DesktopEvent::NativeToggle(g) if g!=self.platform.input_generation() => Ok(()),
+                    DesktopEvent::Toggle | DesktopEvent::NativeToggle(_) if self.takeover_active() => Ok(()),
+                    DesktopEvent::Edge { .. } | DesktopEvent::NativeEdge { .. } if self.takeover_active() => Ok(()),
+                    DesktopEvent::Toggle | DesktopEvent::NativeToggle(_) => {
                         let target = {
                             let s = self.state.lock().unwrap();
                             if s.focus.is_some() || s.pending_focus.is_some() {
                                 "local".into()
                             } else {
-                                s.peers.keys().next().cloned().unwrap_or("local".into())
+                                s.peers.iter().find(|(_,p)|p.accepts_input()).map(|(k,_)|k.clone()).unwrap_or("local".into())
                             }
                         };
                         self.switch(&target)
                     }
                     DesktopEvent::Input(p) => self.send_packet(p),
-                    DesktopEvent::Edge { side, fraction } => {
+                    DesktopEvent::Captured { generation,packet } => self.send_captured(generation,packet),
+                    DesktopEvent::Edge { ref side, fraction } | DesktopEvent::NativeEdge { ref side, fraction, .. } => {
+                        let side=side.clone();
                         let mut state = self.state.lock().unwrap();
                         let incoming = state
                             .peers
                             .iter()
                             .find_map(|(id, p)| p.receive_epoch.map(|epoch| (id.clone(), epoch)));
+                        if let DesktopEvent::NativeEdge{generation,returning,..}=e {
+                            if generation!=self.platform.input_generation() || returning!=incoming.is_some() ||
+                                state.focus.is_some() || state.pending_focus.is_some(){return Ok(())}
+                        }
+                        if incoming.is_none() && !self.auto_edge_switch.load(Ordering::Relaxed){return Ok(())}
                         if let Some((from_id, epoch)) = incoming {
                             // 仅当触碰的边缘与该控制源所在方位匹配时才返回焦点，
                             // 避免鼠标在被控机其他屏幕边缘误弹回或卡在边界。
@@ -1143,7 +1175,7 @@ impl App {
                                 let s = self.state.lock().unwrap();
                                 s.peers
                                     .iter()
-                                    .find(|(id, p)| p.live() && self.peer_edge(id) == side)
+                                    .find(|(id, p)| p.accepts_input() && self.peer_edge(id) == side)
                                     .map(|(id, _)| id.clone())
                             };
                             if let Some(t) = target {
@@ -1429,6 +1461,7 @@ impl App {
                 }
                 let d: Datagram = serde_json::from_slice(&data)?;
                 let mut s = data_app.state.lock().unwrap();
+                if !s.receiving_valid(&data_peer,d.epoch,data_app.platform.input_generation()){continue}
                 let p = s.peers.get_mut(&data_peer).context("disconnected")?;
                 if p.session_token != token {
                     bail!("datagram from superseded session");
@@ -1441,6 +1474,8 @@ impl App {
                     if let Err(error) = data_app.inject_peer_packet(&data_peer, &d.packet) {
                         tracing::warn!(event="input_cancelled", %error);
                         let _ = data_app.release_locked(&mut s, "input_error", true);
+                        drop(s);
+                        data_app.stop_input_overlay(&data_peer);
                     }
                 }
             }
@@ -1662,12 +1697,19 @@ impl App {
             _ => {}
         }
         let mut s = self.state.lock().unwrap();
+        let was_owner=s.owns_input(peer);
+        let rejected=matches!(frame,Control::ForceReleaseAllKeys{..});
         let result = self.receive_input(&mut s, peer, token, frame);
+        let failed=result.is_err();
         if let Err(error) = result {
             tracing::warn!(event="input_cancelled", peer, %error);
             if s.owns_input(peer) {
                 let _ = self.release_locked(&mut s, "input_error", true);
             }
+        }
+        if was_owner && !s.owns_input(peer) && (failed || rejected) {
+            drop(s);
+            self.stop_input_overlay(peer);
         }
         Ok(())
     }
@@ -1689,6 +1731,9 @@ impl App {
             Control::Heartbeat { .. } => {}
             Control::InputAck { epoch, seq } => {
                 if !s.pending_focus.as_ref().or(s.focus.as_ref()).is_some_and(|(id,e)|id==peer && *e==epoch) {return Ok(())}
+                // A remote ACK can race the hook installation. Wait for the
+                // next probe rather than blocking the control stream.
+                if !self.platform.capture_ready(){return Ok(())}
                 let lease=s.lease.as_mut().context("missing input lease")?;
                 if !lease.ack(seq,Instant::now()) {return Ok(())}
                 self.platform.arm_input(s.generation,lease.deadline,false)?;
@@ -1702,9 +1747,13 @@ impl App {
             Control::InputProbe { epoch, seq } => {
                 if p.receive_epoch!=Some(epoch) {return Ok(())}
                 let lease=s.lease.as_mut().context("missing receiver lease")?;
+                let first=!lease.granted();
                 if !lease.receive(seq,Instant::now()) {return Ok(())}
                 anyhow::ensure!(self.platform.input_ready() && self.server_allows(peer,"allow_input"), "input unavailable");
                 self.platform.arm_input(s.generation,lease.deadline,true)?;
+                if let Some([left,top,right,bottom])=self.assigned_input_bounds(peer)? {
+                    if first {self.platform.place_cursor((left+right)/2,(top+bottom)/2)?;}
+                }
                 p.sender.try_send(Control::InputAck { epoch, seq }).context("input ACK queue full")?;
             }
             Control::Focus { epoch, active, return_edge } => {
@@ -1716,7 +1765,7 @@ impl App {
                 let renewing = p.receive_epoch.is_some();
                 s.peers.get_mut(peer).unwrap().last_epoch = Some(epoch);
                 if !active {
-                    // Android increments the generation on deactivation as well.
+                    // Releases for older epochs cannot affect a later grant.
                     if renewing {
                         self.release_locked(s, "remote_release", false)?;
                     }
@@ -1746,10 +1795,6 @@ impl App {
                     self.platform.set_edges(vec![self.return_edge(peer, p.return_edge.as_deref())])?;
                 }
                 p.last_seq = 0;
-                if let Some([left, top, right, bottom]) = self.assigned_input_bounds(peer) {
-                    self.platform
-                        .place_cursor((left + right) / 2, (top + bottom) / 2)?;
-                }
             }
             Control::ForceReleaseAllKeys { epoch } => {
                 if s.focus
@@ -1761,13 +1806,13 @@ impl App {
                 }
             }
             Control::UnifiedInput { epoch, frame } => {
-                if p.receive_epoch == Some(epoch) {
+                if s.receiving_valid(peer,epoch,self.platform.input_generation()) {
                     if matches!(frame, tunakvm_protocol::input::InputFrame::InputPen { .. }) && !self.server_allows(peer, "allow_pen") {
                         bail!("pen input disabled");
                     }
                     frame.validate()?;
                     if matches!(frame, tunakvm_protocol::input::InputFrame::InputReleaseAll) {
-                        self.platform.release()?;
+                        self.platform.release_injected()?;
                     } else {
                         if let tunakvm_protocol::input::InputFrame::InputPointer {
                             dx: _,
@@ -1778,7 +1823,7 @@ impl App {
                         } = &frame
                         {
                             if let Some([left, top, right, bottom]) =
-                                self.assigned_input_bounds(peer)
+                                self.assigned_input_bounds(peer)?
                             {
                                 self.platform.place_cursor(
                                     left + ((right - left - 1) as f64 * x).round() as i32,
@@ -1795,17 +1840,17 @@ impl App {
                                 )?;
                             } else {
                                 self.platform
-                                    .inject_mapped(&frame, self.assigned_input_bounds(peer))?;
+                                    .inject_mapped(&frame, self.assigned_input_bounds(peer)?)?;
                             }
                         } else {
                             self.platform
-                                .inject_mapped(&frame, self.assigned_input_bounds(peer))?;
+                                .inject_mapped(&frame, self.assigned_input_bounds(peer)?)?;
                         }
                     }
                 }
             }
             Control::Key { epoch, packet } => {
-                if p.receive_epoch == Some(epoch) {
+                if s.receiving_valid(peer,epoch,self.platform.input_generation()) {
                     if matches!(packet, Packet::Motion { .. } | Packet::Wheel { .. }) {
                         bail!("realtime packet on key channel");
                     }
@@ -1830,21 +1875,14 @@ impl App {
                 self.platform.place_cursor(x, y)?;
             }
             Control::Place { epoch, x, y } => {
-                if p.receive_epoch == Some(epoch) {
+                if s.receiving_valid(peer,epoch,self.platform.input_generation()) {
                     let monitors = self.platform.topology()?;
                     if let Some(m) = monitors
                         .iter()
                         .find(|m| x >= m.rect[0] && x < m.rect[2] && y >= m.rect[1] && y < m.rect[3])
                     {
-                        // Older senders only convey their entry side in Place.
-                        if p.return_edge.is_none() && !self.takeover_active() {
-                            let [l,t,r,b] = m.rect;
-                            let nearest = [(x-l,"left"),(r-1-x,"right"),(y-t,"top"),(b-1-y,"bottom")]
-                                .into_iter().min_by_key(|(distance,_)| *distance);
-                            if let Some((0..=8, edge)) = nearest {
-                                s.peers.get_mut(peer).unwrap().return_edge = Some(edge.into());
-                                self.platform.set_edges(vec![self.return_edge(peer, Some(edge))])?;
-                            }
+                        if let Some([l,t,r,b])=self.assigned_input_bounds(peer)? {
+                            anyhow::ensure!(x>=l && x<r && y>=t && y<b,"placement outside assigned display");
                         }
                         let (x, y) = crate::modules::mode::inset(m.rect, (x, y));
                         self.platform.place_cursor(x, y)?;
@@ -2407,6 +2445,7 @@ impl App {
 
 #[cfg(test)]
 mod reconnect_stability_tests {
+    mod input_smoke { include!("input_smoke.rs"); }
     mod server_smoke {
         include!("server_smoke.rs");
     }
@@ -2848,8 +2887,20 @@ mod reconnect_stability_tests {
                 down: true,
             })
         };
+        app.state.lock().unwrap().peers.get_mut(&a).unwrap().capabilities.features.input_control_ack=false;
+        assert!(app.switch(&a).unwrap_err().to_string().contains("input_control_ack"));
+        assert!(!desktop.forwarding.load(Ordering::SeqCst));
+        app.state.lock().unwrap().peers.get_mut(&a).unwrap().capabilities.features.input_control_ack=true;
         app.switch(&a)?;
+        // No executor yield yet: enqueueing Focus cannot capture the desktop.
+        assert_eq!(app.focus_target(),"local");
+        assert!(!desktop.forwarding.load(Ordering::SeqCst));
+        let a_token=app.state.lock().unwrap().peers[&a].session_token;
+        app.received(&a,a_token,Control::InputAck{epoch:0,seq:1})?;
+        assert!(!desktop.forwarding.load(Ordering::SeqCst));
         wait_until(|| app.focus_target()==a).await?;
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        assert_eq!(app.focus_target(),a);
         press()?;
         app.switch(&b)?;
         wait_until(|| remote.packets.lock().unwrap().len() >= 4).await?;
@@ -2882,6 +2933,9 @@ mod reconnect_stability_tests {
             },
         )?;
         assert!(!desktop.forwarding.load(Ordering::SeqCst));
+        app.received(&b,token,Control::Place{epoch:10,x:70,y:70})?;
+        assert_ne!(*desktop.cursor.lock().unwrap(),(70,70));
+        app.received(&b,token,Control::InputProbe{epoch:10,seq:1})?;
         desktop.fail_inject.store(true, Ordering::SeqCst);
         app.received(
             &b,

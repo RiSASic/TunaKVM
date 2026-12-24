@@ -26,6 +26,7 @@ object EntityControlManager : NativeBridge.Callback {
         private set
 
     private var client: Long = 0L
+    private var generation=0L
     private var appContext: Context? = null
     private val input = EntityInputLease { client }
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -48,6 +49,11 @@ object EntityControlManager : NativeBridge.Callback {
     @Synchronized
     fun start(context: Context, host: SavedHost): Boolean {
         stop(context)
+        if (MediaBridgeManager.isAnyActive()) {
+            statusMessage="请先停止独立媒体通道再开启键鼠控制"
+            notifyChanged()
+            return false
+        }
         DisplayPeer.close()
         input.foreground(true)
         val app = context.applicationContext
@@ -70,7 +76,12 @@ object EntityControlManager : NativeBridge.Callback {
             .put("input_sink", true)
 
         val handle = runCatching {
-            NativeBridge.connect(cfg.toString(), this)
+            val ticket=generation
+            NativeBridge.connect(cfg.toString(), object: NativeBridge.Callback by this {
+                override fun onState(json: String) {
+                    mainHandler.post { if (ticket==generation && enabled) consumeState(json) }
+                }
+            })
         }.getOrDefault(0L)
 
         if (handle == 0L) {
@@ -90,6 +101,7 @@ object EntityControlManager : NativeBridge.Callback {
 
     @Synchronized
     fun stop(context: Context) {
+        generation++
         input.foreground(false)
         val handle = client
         client = 0L
@@ -194,6 +206,11 @@ object MediaBridgeManager : NativeBridge.Callback {
 
     @Synchronized
     private fun ensureClient(context: Context, host: SavedHost): Boolean {
+        if (EntityControlManager.enabled) {
+            statusText="请先关闭实体键鼠控制通道"
+            notifyChanged()
+            return false
+        }
         if (client != 0L && targetAlias == host.alias) return true
         if (client != 0L) {
             runCatching { NativeBridge.disconnect(client) }

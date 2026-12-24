@@ -1369,11 +1369,23 @@ class DisplaySessionActivity : Activity(), SurfaceHolder.Callback, NativeBridge.
         }
     }
 
+    private var inputForeground = false
+    override fun onPause() {
+        inputForeground = false
+        resetPointers()
+        if (client != 0L) runCatching { NativeBridge.requestInputFocus(client, false) }
+        super.onPause()
+    }
+    override fun onResume() {
+        super.onResume()
+        inputForeground = true
+        if (client != 0L) runCatching { NativeBridge.requestInputFocus(client, true) }
+    }
     private fun send(frame: JSONObject) {
         if (client == 0L) return
         runCatching {
             val ok = NativeBridge.sendInput(client, frame.toString())
-            if (!ok && connected) {
+            if (!ok && connected && inputForeground && frame.optString("type")!="INPUT_RELEASE_ALL") {
                 NativeBridge.requestInputFocus(client, true)
             }
         }

@@ -23,5 +23,5 @@ export PATH="$CARGO_HOME/bin:$sdk/bin-host:$llvm:$PATH"
 export CC_x86_64_pc_windows_msvc=clang-cl AR_x86_64_pc_windows_msvc=llvm-lib
 export CFLAGS_x86_64_pc_windows_msvc="--target=x86_64-pc-windows-msvc -imsvc$sdk/include -imsvc$sdk/ucrt -imsvc$sdk/um -imsvc$sdk/shared"
 export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link
-export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS="-Lnative=$sdk/lib/x64 -Lnative=$sdk/ucrt/x64 -Lnative=$sdk/um/x64 -Cdebuginfo=1"
+export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS="-Lnative=$sdk/lib/x64 -Lnative=$sdk/ucrt/x64 -Lnative=$sdk/um/x64 -Cdebuginfo=1 -Ctarget-feature=+crt-static"
 cargo "${1:-build}" --locked --offline --target x86_64-pc-windows-msvc --features blake3/pure -p tunakvm-platform -p tunakvm-daemon -p tunakvm-helper -p tunakvm-cli

@@ -62,6 +62,10 @@ class TunaKvmAccessibilityService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        hideCursor()
+    }
     override fun onInterrupt() { hideCursor() }
 
     override fun onDestroy() {
@@ -165,7 +169,7 @@ class TunaKvmAccessibilityService : AccessibilityService() {
             val view = cursorView ?: return@post
             params.x = cursorX.toInt()
             params.y = cursorY.toInt()
-            runCatching { windowManager?.updateViewLayout(view, params) }
+            runCatching { windowManager?.updateViewLayout(view, params) }.onFailure { hideCursor() }
         }
     }
 
@@ -318,7 +322,8 @@ class TunaKvmAccessibilityService : AccessibilityService() {
             pending.clear()
             drag = null
             leftDown = false
-            android.util.Log.w("TunaKVM", "手势被取消或拒绝")
+            hideCursor()
+            android.util.Log.w("TunaKVM", "手势被取消或拒绝，停止续租")
         }
         mainHandler.post { pump(); dragStep() }
     }

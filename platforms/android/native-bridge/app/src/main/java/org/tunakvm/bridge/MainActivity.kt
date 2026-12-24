@@ -336,7 +336,7 @@ class MainActivity : Activity() {
             val detail = when {
                 !accOk -> "需要开启无障碍服务后才能接收电脑键鼠控制"
                 EntityControlManager.enabled && EntityControlManager.connected ->
-                    "运行中 · ${EntityControlManager.hostAlias} 可直接操控本机（已接收 ${EntityControlManager.injectedEvents} 事件，可退回桌面）"
+                    "运行中 · ${EntityControlManager.hostAlias} 可直接操控本机（已接收 ${EntityControlManager.injectedEvents} 事件，离开前台即释放）"
                 EntityControlManager.enabled -> EntityControlManager.statusMessage
                 else -> "仅前台允许控制，离开此页面所在应用即释放"
             }

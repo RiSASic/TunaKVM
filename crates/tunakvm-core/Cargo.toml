@@ -20,3 +20,6 @@ tunakvm-protocol = { path = "../tunakvm-protocol" }
 
 blake3.workspace = true
 hex.workspace = true
+
+[dev-dependencies]
+tunakvm-android-ffi = { path = "../tunakvm-android-ffi" }

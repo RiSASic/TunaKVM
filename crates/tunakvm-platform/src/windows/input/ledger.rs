@@ -57,11 +57,9 @@ impl Ledger {
         }
     }
     pub fn recover(&self) -> Result<()> {
-        if self.clipped.load(Ordering::Acquire) {
-            unsafe {
-                ClipCursor(None)?;
-            }
-        }
+        let cursor=if self.clipped.load(Ordering::Acquire) {
+            unsafe{ClipCursor(None)}.map(|_|self.clipped.store(false,Ordering::Release))
+        } else {Ok(())};
         let mut inputs = Vec::new();
         for (index, key) in self.keys.iter().enumerate() {
             let value = key.load(Ordering::Acquire);
@@ -93,6 +91,9 @@ impl Ledger {
                 "incomplete key recovery"
             );
         }
+        for key in &self.keys {key.store(0,Ordering::Release)}
+        self.buttons.store(0,Ordering::Release);
+        cursor?;
         Ok(())
     }
 }

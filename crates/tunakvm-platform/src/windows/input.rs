@@ -43,6 +43,7 @@ enum NativeAction {
     Inject(Packet, Option<[i32; 4]>),
     Unified(tunakvm_protocol::input::InputFrame, Option<[i32; 4]>),
     Place(i32, i32),
+    ReleaseInjected,
 }
 struct NativeCommand {
     action: NativeAction,
@@ -81,8 +82,10 @@ impl Drop for Hooks {
                     dwFlags: RIDEV_REMOVE,
                     hwndTarget: HWND::default(),
                 };
-                let _ =
-                    RegisterRawInputDevices(&[raw], std::mem::size_of::<RAWINPUTDEVICE>() as u32);
+                let _ = RegisterRawInputDevices(
+                    &[raw, RAWINPUTDEVICE { usUsage: 6, ..raw }],
+                    std::mem::size_of::<RAWINPUTDEVICE>() as u32,
+                );
                 let _ = DestroyWindow(self.window);
             }
             if let Some(n) = SHARED.get() {
@@ -271,8 +274,11 @@ impl Native {
             dwFlags: RIDEV_INPUTSINK,
             hwndTarget: hwnd,
         };
-        RegisterRawInputDevices(&[raw], std::mem::size_of::<RAWINPUTDEVICE>() as u32)
-            .context("RegisterRawInputDevices")?;
+        RegisterRawInputDevices(
+            &[raw, RAWINPUTDEVICE { usUsage: 6, ..raw }],
+            std::mem::size_of::<RAWINPUTDEVICE>() as u32,
+        )
+        .context("RegisterRawInputDevices")?;
         *self.topology.lock().unwrap() = topology()?;
         // A hidden top-level window receives display-change broadcasts.
         anyhow::ensure!(
@@ -292,6 +298,7 @@ impl Native {
             if result.0 == 0 {
                 break;
             }
+            self.safety.hook_alive.store(self.safety.now(),Ordering::Release);
             if message.message == WM_APP + 8 {
                 if let Some(k) = self.scene_hotkeys.get(message.wParam.0) {
                     self.emit(DesktopEvent::Scene(k.name.clone()));
@@ -310,6 +317,17 @@ impl Native {
     }
 }
 impl Desktop for Native {
+    fn prepare_capture(&self) {
+        self.safety.requested.store(true, Ordering::Release);
+        self.refresh_async();
+    }
+    fn capture_ready(&self) -> bool {
+        self.safety.installed.load(Ordering::Acquire)
+            && self.safety.requested.load(Ordering::Acquire)
+    }
+    fn release_injected(&self) -> Result<()> {
+        self.invoke(NativeAction::ReleaseInjected)
+    }
     fn input_generation(&self) -> u64 {
         self.safety.generation.load(Ordering::Acquire)
     }
@@ -320,6 +338,7 @@ impl Desktop for Native {
     fn input_ready(&self) -> bool {
         !self.latched.load(Ordering::Acquire)
             && !self.safety.locked.load(Ordering::Acquire)
+            && !self.safety.cleanup_pending.load(Ordering::Acquire)
             && self.safety.healthy()
             && desktop_active()
     }
@@ -418,6 +437,7 @@ impl Desktop for Native {
             self.forwarding.store(true, Ordering::Release);
             if generation != self.input_generation() || !self.safety.valid() {
                 self.forwarding.store(false, Ordering::Release);
+                self.ledger.clipped.store(true,Ordering::Release);
                 ClipCursor(None)?;
                 self.ledger.clipped.store(false, Ordering::Release);
                 bail!("focus cancelled");
@@ -888,12 +908,31 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                 );
                 if got == u32::MAX {
                     eprintln!("GetRawInputData: {}", Error::from_thread());
-                } else if raw.header.dwType == RIM_TYPEMOUSE.0 && !raw.header.hDevice.is_invalid() {
+                } else if raw.header.hDevice.is_invalid() {
+                    // Software input without a hardware device cannot produce a crossing.
+                } else if raw.header.dwType == RIM_TYPEKEYBOARD.0
+                    && !n.safety.installed.load(Ordering::Acquire)
+                {
+                    raw_keyboard(n, raw.data.keyboard);
+                } else if raw.header.dwType == RIM_TYPEMOUSE.0 {
                     let m = raw.data.mouse;
-                    if m.usFlags.0 & MOUSE_MOVE_ABSOLUTE.0 == 0 {
+                    if m.usFlags.0 & MOUSE_MOVE_ABSOLUTE.0 == 0
+                        && m.ulExtraInformation != MARKER as u32
+                    {
                         if n.forwarding.load(Ordering::Acquire) && n.safety.valid() {
                             n.dx.fetch_add(m.lLastX as i64, Ordering::Relaxed);
                             n.dy.fetch_add(m.lLastY as i64, Ordering::Relaxed);
+                        } else if (m.lLastX != 0 || m.lLastY != 0)
+                            && n.safety.routes.load(Ordering::Acquire)
+                            && !n.safety.receiving.load(Ordering::Acquire)
+                            && !n.safety.requested.load(Ordering::Acquire)
+                            && !n.latched.load(Ordering::Acquire)
+                            && m.ulExtraInformation != MARKER as u32
+                        {
+                            let mut pt = POINT::default();
+                            if GetCursorPos(&mut pt).is_ok() {
+                                n.safety.observe(pt, m.lLastX, m.lLastY);
+                            }
                         }
                     }
                 }

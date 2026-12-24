@@ -33,6 +33,10 @@ android {
     }
 
     buildTypes {
+        debug {
+            applicationIdSuffix = ".inputdebug"
+            versionNameSuffix = "-input-debug"
+        }
         release {
             isMinifyEnabled = false
             val releaseSign = signingConfigs.getByName("release")

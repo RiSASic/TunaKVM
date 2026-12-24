@@ -36,7 +36,7 @@ pub type MediaCallback = Arc<dyn Fn(VideoUnit, Vec<u8>, u64) -> Result<()> + Sen
 pub type StateCallback = Arc<dyn Fn(Value) + Send + Sync>;
 
 pub enum Command {
-    Focus(bool),
+
     InputReply { session:u64, epoch:u64, seq:u64, fraction:f64 },
     Audio { send: bool, receive: bool },
     Pcm(Vec<u8>),
@@ -48,8 +48,9 @@ pub type DataCallback = Arc<dyn Fn(&str, Vec<u8>) -> Result<()> + Send + Sync>;
 
 pub struct Client {
     pub control: mpsc::Sender<Command>,
-    pub input: mpsc::Sender<InputFrame>,
-    pub input_gate: Arc<std::sync::atomic::AtomicBool>,
+    pub input: mpsc::Sender<(u64,InputFrame)>,
+    pub focus: watch::Sender<bool>,
+    pub input_gate: Arc<AtomicU64>,
     pub reconnect_notify: Arc<Notify>,
     stop: watch::Sender<bool>,
 }
@@ -141,7 +142,8 @@ impl Client {
         let (input, mut rx) = mpsc::channel(256);
         let (control, mut commands) = mpsc::channel(32);
         let (stop, mut stopped) = watch::channel(false);
-        let input_gate = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let input_gate = Arc::new(AtomicU64::new(0));
+        let (focus,mut requested)=watch::channel(!c.receive_input_only && !c.input_sink);
         let reconnect_notify = Arc::new(Notify::new());
         let gate = input_gate.clone();
         let notify = reconnect_notify.clone();
@@ -171,11 +173,11 @@ impl Client {
                 let result = tokio::select! {
                     _ = stopped.changed() => break,
                     _ = wait_deadline(deadline) => break,
-                    r = session(&c,&cert,&key,&trusted,&mut rx,&mut commands,media.clone(),state.clone(),data.clone(),gate.clone()) => r,
+                    r = session(&c,&cert,&key,&trusted,&mut rx,&mut commands,media.clone(),state.clone(),data.clone(),gate.clone(),&mut requested) => r,
                 };
                 index = (index + 1) % routes.len();
                 // Always release input state on disconnect so no keys remain stuck.
-                gate.store(false, std::sync::atomic::Ordering::Release);
+                gate.store(0, std::sync::atomic::Ordering::Release);
                 while rx.try_recv().is_ok() {}
                 let (stage, error_detail) = match result {
                     Ok(()) => ("disconnected", None),
@@ -196,7 +198,7 @@ impl Client {
                     _ = tokio::time::sleep(Duration::from_millis(1500)) => {}
                 }
             }
-            gate.store(false, std::sync::atomic::Ordering::Release);
+            gate.store(0, std::sync::atomic::Ordering::Release);
             state(json!({"state":"stopped"}));
         });
         Ok(Self {
@@ -204,6 +206,7 @@ impl Client {
             control,
             stop,
             input_gate,
+            focus,
             reconnect_notify,
         })
     }
@@ -214,12 +217,13 @@ async fn session(
     cert: &[u8],
     key: &[u8],
     trusted: &[u8],
-    rx: &mut mpsc::Receiver<InputFrame>,
+    rx: &mut mpsc::Receiver<(u64,InputFrame)>,
     commands: &mut mpsc::Receiver<Command>,
     media: MediaCallback,
     state: StateCallback,
     data: DataCallback,
-    input_gate: Arc<std::sync::atomic::AtomicBool>,
+    input_gate: Arc<AtomicU64>,
+    requested:&mut watch::Receiver<bool>,
 ) -> Result<()> {
     let bind = if c.address.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
     let endpoint = endpoint(bind.parse()?, cert, key, &[trusted.to_vec()])
@@ -283,7 +287,7 @@ async fn session(
         .context("protocol_incompatible: invalid host capabilities")?;
     host.validate()?;
     let session_id=SESSION.fetch_add(1,Ordering::Relaxed);
-    input_gate.store(false, Ordering::Release);
+    input_gate.store(0, Ordering::Release);
     if !host.features.input_control_ack {state(json!({"event":"input.refused","reason":"missing input_control_ack"}));}
     state(json!({"state":"connected","host":host,"peer_node_id":fingerprint(trusted)}));
 
@@ -434,7 +438,7 @@ async fn session(
         let mut tick = tokio::time::interval(Duration::from_millis(500));
         let mut last = tokio::time::Instant::now();
         let mut sequence = 1u64;
-        let mut epoch = 1;
+        let mut epoch = (session_id << 32) | 1;
         let mut video_session = 0u64;
         let mut allow_video = !c.receive_input_only;
         let mut audio_seq = 0u64;
@@ -443,7 +447,7 @@ async fn session(
         pulse.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut lease=None;
         let mut receiving=None;
-        if !c.receive_input_only && !c.input_sink && host.features.input_control_ack {
+        if *requested.borrow_and_update() && !c.input_sink && host.features.input_control_ack {
             lease=Some(Lease::new(std::time::Instant::now()));
             write_frame(
                 &mut writer,
@@ -458,7 +462,7 @@ async fn session(
                     if let Some(l)=lease.as_mut(){
                         if now>=l.deadline {
                             lease=None;
-                            input_gate.store(false,Ordering::Release);
+                            input_gate.store(0,Ordering::Release);
                             while rx.try_recv().is_ok(){}
                             state(json!({"event":"input.released","reason":"lease_timeout"}));
                             write_frame(&mut writer,&json!({"type":"focus","epoch":epoch,"active":false})).await?;
@@ -471,17 +475,19 @@ async fn session(
                     ensure!(last.elapsed()<Duration::from_millis(2500),"host heartbeat timeout");
                     write_frame(&mut writer,&json!({"type":"heartbeat","seq":sequence})).await?;sequence+=1;
                 },
-                command=commands.recv()=>{match command.context("client command channel closed")?{
-                    Command::Focus(active)=>{
+                changed=requested.changed()=>{
+                        changed.context("focus channel closed")?;
+                        let active=*requested.borrow_and_update();
                         if c.input_sink || !host.features.input_control_ack || active==lease.is_some() {continue}
                         allow_video=active && !c.receive_input_only;
-                        input_gate.store(false,Ordering::Release);
+                        input_gate.store(0,Ordering::Release);
                         while rx.try_recv().is_ok(){}
                         if active {epoch+=1;}
                         lease=active.then(||Lease::new(std::time::Instant::now()));
                         write_frame(&mut writer,&json!({"type":"focus","epoch":epoch,"active":active})).await?;
                         state(json!({"event":"input.focus","requested":active}));
                     },
+                command=commands.recv()=>{match command.context("client command channel closed")?{
                     Command::InputReply{session,epoch,seq,fraction}=>{
                         if session!=session_id || receiving!=Some(epoch){continue}
                         let reply=if seq>0 {
@@ -522,7 +528,10 @@ async fn session(
                     }
                 }},
                 input=rx.recv()=>{
-                    let input=input.context("input channel closed")?;if !input_gate.load(std::sync::atomic::Ordering::Acquire){continue;}if input.validate().is_err(){state(json!({"event":"input.invalid"}));continue;}
+                    let (grant,input)=input.context("input channel closed")?;
+                    if grant!=epoch || input_gate.load(Ordering::Acquire)!=grant ||
+                       !lease.as_ref().is_some_and(|l|l.granted() && std::time::Instant::now()<l.deadline){continue;}
+                    if input.validate().is_err(){state(json!({"event":"input.invalid"}));continue;}
                     write_frame(&mut writer,&json!({"type":"unified_input","epoch":epoch,"frame":input})).await?;
                 },
                 value=incoming.recv()=>{
@@ -533,7 +542,7 @@ async fn session(
                         Some("heartbeat")=>last=tokio::time::Instant::now(),
                         Some("input_ack") if v["epoch"]==epoch=>{
                             if let Some(l)=lease.as_mut(){
-                                if l.ack(v["seq"].as_u64().unwrap_or_default(),std::time::Instant::now()) && !input_gate.swap(true,Ordering::AcqRel) {
+                                if l.ack(v["seq"].as_u64().unwrap_or_default(),std::time::Instant::now()) && input_gate.swap(epoch,Ordering::AcqRel)==0 {
                                     state(json!({"event":"input.granted","epoch":epoch}));
                                 }
                             }
@@ -547,11 +556,11 @@ async fn session(
                         }
                         Some("force_release_all_keys") if v["epoch"]==epoch=>{
                             lease=None;
-                            input_gate.store(false,Ordering::Release);
+                            input_gate.store(0,Ordering::Release);
                             while rx.try_recv().is_ok(){}
                             state(json!({"event":"input.released"}));
                         },
-                        Some("exit_takeover")=>{if v["session"].as_u64()==Some(video_session){lease=None;input_gate.store(false,std::sync::atomic::Ordering::Release);while rx.try_recv().is_ok(){}state(json!({"event":"video.stopped","session":v["session"]}));}},
+                        Some("exit_takeover")=>{if v["session"].as_u64()==Some(video_session){lease=None;input_gate.store(0,std::sync::atomic::Ordering::Release);while rx.try_recv().is_ok(){}state(json!({"event":"video.stopped","session":v["session"]}));}},
                         Some("module_request")=>{
                             if v["method"]=="group.roster.sync" {
                                 let result = cache_roster(&c.identity_dir, cert, trusted, v["params"]["roster"].clone());
@@ -560,10 +569,10 @@ async fn session(
                                 write_frame(&mut writer,&json!({"type":"module_reply","id":v["id"],"result":{},"error":error})).await?;
                                 continue;
                             }
-                            let requested=match v["params"]["spec"]["codec"].as_str(){Some("h264")=>Some(Codec::H264),Some("hevc")=>Some(Codec::Hevc),_=>None};
-                            let supported=allow_video&&v["method"]=="video.enter"&&v["params"]["owner"]==fingerprint(trusted)&&requested.is_some_and(|codec|c.codecs.contains(&codec)&&host.codecs.contains(&codec));
-                            if supported{video_session=v["params"]["session"].as_u64().context("video session missing")?;state(json!({"event":"video.spec","session":video_session,"spec":v["params"]["spec"]}));if host.features.input_control_ack {
-                                input_gate.store(false,Ordering::Release);
+                            let requested_codec=match v["params"]["spec"]["codec"].as_str(){Some("h264")=>Some(Codec::H264),Some("hevc")=>Some(Codec::Hevc),_=>None};
+                            let supported=allow_video&&v["method"]=="video.enter"&&v["params"]["owner"]==fingerprint(trusted)&&requested_codec.is_some_and(|codec|c.codecs.contains(&codec)&&host.codecs.contains(&codec));
+                            if supported{video_session=v["params"]["session"].as_u64().context("video session missing")?;state(json!({"event":"video.spec","session":video_session,"spec":v["params"]["spec"]}));if host.features.input_control_ack && *requested.borrow() {
+                                input_gate.store(0,Ordering::Release);
                                 while rx.try_recv().is_ok(){}
                                 epoch+=1;
                                 lease=Some(Lease::new(std::time::Instant::now()));

@@ -193,10 +193,11 @@ pub extern "system" fn Java_org_tunakvm_bridge_NativeBridge_sendInput(
     };
     // Never throw a fatal IllegalStateException onto the Android UI thread when input focus
     // is temporarily released or reconnecting; simply drop and return false.
-    if !client.input_gate.load(Ordering::Acquire) {
+    let grant=client.input_gate.load(Ordering::Acquire);
+    if grant==0 {
         return 0;
     }
-    if client.input.try_send(frame).is_ok() {
+    if client.input.try_send((grant,frame)).is_ok() {
         1
     } else {
         0
@@ -598,7 +599,13 @@ pub extern "system" fn Java_org_tunakvm_bridge_NativeBridge_requestInputFocus(
     id: jlong,
     active: jboolean,
 ) -> jboolean {
-    let result = command(id, super::client::Command::Focus(active != 0));
+    let result=(|| -> anyhow::Result<()> {
+        let clients=CLIENTS.get_or_init(Default::default).lock().unwrap();
+        let client=clients.get(&(id as u64)).ok_or_else(||anyhow::anyhow!("unknown native client"))?;
+        if active==0 { client.input_gate.store(0,Ordering::Release); }
+        client.focus.send(active!=0)?;
+        Ok(())
+    })();
     boolean_result(&mut env, result)
 }
 
