@@ -32,6 +32,7 @@ impl Audio {
                         .unwrap_or_default()
                         .as_micros() as u64;
                     let _ = tx.try_send(AudioFrame {
+                        epoch:1,
                         stream: 1,
                         seq,
                         timestamp_us,

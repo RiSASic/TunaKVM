@@ -648,7 +648,7 @@ impl App {
                 vec![Role::InputSource]
             },
             features: Features {
-                input_control_ack: true,
+                input_control_ack: true,audio_epoch:true,audio_opus:self.audio.factory.get().is_some(),
                 virtual_display: ready
                     .as_ref()
                     .is_some_and(|v| v["virtual_display"].as_bool().unwrap_or(v["ready"] == true)),
@@ -697,17 +697,17 @@ impl App {
             .map(|(id, _)| id.clone())
             .unwrap_or_else(|| "local".into())
     }
-    pub fn audio_targets(&self, focus_only: bool) -> Vec<quinn::Connection> {
+    pub fn audio_targets(&self, focus_only: bool) -> Vec<(quinn::Connection,bool)> {
         let s = self.state.lock().unwrap();
         s.peers
             .iter()
-            .filter(|(id, _)| self.server_allows(id, "allow_audio"))
+            .filter(|(id,p)| p.live() && p.capabilities.features.audio_epoch && self.server_allows(id, "allow_audio"))
             .filter(|(id, _)| {
                 !focus_only
                     || s.focus.as_ref().is_some_and(|(f, _)| f == *id)
                     || s.peers.get(*id).is_some_and(|p| p.receive_epoch.is_some())
             })
-            .map(|(_, p)| p.connection.clone())
+            .map(|(_, p)| (p.connection.clone(),p.capabilities.features.audio_opus))
             .collect()
     }
     pub fn send_control(&self, peer: &str, frame: Control) -> Result<()> {
@@ -1350,6 +1350,7 @@ impl App {
                 },
             );
             self.update_routes(&s);
+            self.audio.reset(&peer);
             old.map(|o| (o.session_token, o.connection))
         };
         if let Some((old_token, old_conn)) = preempted_old {
@@ -1444,10 +1445,16 @@ impl App {
         let data_app = self.clone();
         let data_peer = peer.clone();
         let data_conn = connection.clone();
+        let audio_change=change.clone();
         let data_loop = async move {
             loop {
                 let data = data_conn.read_datagram().await?;
-                if data.starts_with(b"LKA1") {
+                if data.starts_with(b"LKA1"){continue}
+                if data.starts_with(b"LKA2") {
+                    let Ok(_audio_guard)=audio_change.try_lock() else {continue};
+                    let sessions=data_app.state.lock().unwrap();
+                    if !sessions.peers.get(&data_peer).is_some_and(|p|p.session_token==token && p.capabilities.features.audio_epoch){continue}
+                    drop(sessions);
                     if !data_app.server_allows(&data_peer,"allow_audio") { continue; }
                     if let Err(e) = data_app.audio.receive(&data_peer, &data) {
                         tracing::warn!(event="audio_receive",error=%e);
@@ -1503,6 +1510,7 @@ impl App {
                 if s.owns_input(&peer) {
                     let _ = self.release_locked(&mut s, "disconnected", false);
                 }
+                self.audio.reset(&peer);
                 s.peers.remove(&peer);
                 self.update_routes(&s);
                 s.last_disconnect = Some(disconnected);

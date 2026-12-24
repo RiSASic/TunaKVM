@@ -243,7 +243,7 @@ async fn session(
     let caps = Capabilities {
         platform: "android".into(),
         roles: if c.input_sink {vec![Role::Host]} else {vec![Role::DisplaySink, Role::InputSource]},
-        features: Features {input_control_ack:true,..Default::default()},
+        features: Features {input_control_ack:true,audio_epoch:true,..Default::default()},
         codecs: c.codecs.clone(),
         max_displays: 1,
     };
@@ -400,19 +400,19 @@ async fn session(
     let datagram_connection = connection.clone();
     let audio_callback = data.clone();
     let datagram_state = state.clone();
+    let audio_capable=host.features.audio_epoch;
     let datagrams = async move {
+        let mut cursor=tunakvm_protocol::audio::Cursor::default();
         loop {
             let packet = datagram_connection.read_datagram().await?;
-            if packet.len() >= 25
-                && packet.len() <= 1200
-                && &packet[..4] == b"LKA1"
-            {
-                if receive_enabled.load(std::sync::atomic::Ordering::Acquire)
-                    && packet[24] == 0
-                    && (packet.len() - 25) % 4 == 0
-                {
-                    let callback = audio_callback.clone();
-                    let bytes = packet[25..].to_vec();
+            if audio_capable && receive_enabled.load(std::sync::atomic::Ordering::Acquire){
+                use tunakvm_protocol::audio::{Header,PCM,SILENCE};
+                if let Ok((h,body))=Header::read(&packet){
+                    if h.stream!=1 || !matches!(h.codec,PCM|SILENCE){continue}
+                    let Some(reset)=cursor.accept(h) else {continue};
+                    if reset{datagram_state(json!({"event":"audio.epoch","epoch":h.epoch}));}
+                    let callback=audio_callback.clone();
+                    let bytes=if h.codec==SILENCE{vec![0;960]}else{body.to_vec()};
                     if !matches!(tokio::task::spawn_blocking(move || {
                         callback("audio/pcm-s16le-48000-stereo", bytes)
                     }).await, Ok(Ok(()))) {
@@ -505,7 +505,7 @@ async fn session(
                         write_frame(&mut writer,&reply).await?;
                     },
                     Command::Audio{send,receive}=>{audio_send.store(send,std::sync::atomic::Ordering::Release);audio_receive.store(receive,std::sync::atomic::Ordering::Release);state(json!({"event":"audio.settings","send_enabled":send,"receive_enabled":receive}));},
-                    Command::Pcm(bytes)=>{if !audio_send.load(std::sync::atomic::Ordering::Acquire){state(json!({"event":"audio.rejected","reason":"sending disabled"}));continue;}ensure!(!bytes.is_empty()&&bytes.len()%4==0&&bytes.len()<=1152,"PCM datagram size/alignment");audio_seq+=1;let mut packet=b"LKA1".to_vec();packet.extend(2u32.to_le_bytes());packet.extend(audio_seq.to_le_bytes());packet.extend((audio_clock.elapsed().as_micros()as u64).to_le_bytes());packet.push(0);packet.extend(bytes);if let Err(e)=connection.send_datagram(packet.into()){state(json!({"event":"audio.error","error":e.to_string()}));}},
+                    Command::Pcm(bytes)=>{if !audio_send.load(std::sync::atomic::Ordering::Acquire){state(json!({"event":"audio.rejected","reason":"sending disabled"}));continue;}ensure!(!bytes.is_empty()&&bytes.len()%4==0&&bytes.len()<=1152,"PCM datagram size/alignment");audio_seq+=1;if !audio_capable{continue}let packet=tunakvm_protocol::audio::Header{stream:2,epoch:session_id.max(1),seq:audio_seq,at:audio_clock.elapsed().as_micros()as u64,codec:0}.encode(&bytes);if let Err(e)=connection.send_datagram(packet.into()){state(json!({"event":"audio.error","error":e.to_string()}));}},
                     Command::Clipboard{mime,bytes}=>{ensure!(bytes.len()<=16*1024*1024,"clipboard byte limit");let(name,bytes)=if mime=="text/plain"{let text=String::from_utf8(bytes)?;("CF_UNICODETEXT",text.encode_utf16().chain(Some(0)).flat_map(u16::to_le_bytes).collect::<Vec<_>>())}else{ensure!(mime=="image/png","unsupported clipboard MIME");("PNG",bytes)};let generation=format!("{}-{session_id}-{sequence}",fingerprint(cert));pending_clip=generation.clone();sequence+=1;let end=bytes.iter().rposition(|b|*b!=0).map(|i|i+1).unwrap_or(0);let hash=blake3::hash(&bytes[..end]).to_hex().to_string();let size=bytes.len();{let mut sources=sources.lock().unwrap();sources.clear();sources.insert(generation.clone(),bytes);}write_frame(&mut writer,&json!({"type":"clipboard_offer","offer":{"generation":generation,"files":[],"formats":[{"id":0,"name":name,"size":size,"hash":hash}]}})).await?;},
                     Command::RequestHostStream{mode,width,height}=>{
                         allow_video = matches!(mode.as_str(), "extend" | "mirror") && !c.receive_input_only;

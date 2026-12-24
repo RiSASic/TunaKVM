@@ -100,12 +100,15 @@ impl Default for AudioSettings {
 }
 #[derive(Debug, Clone)]
 pub struct AudioFrame {
+    pub epoch:u64,
     pub stream: u32,
     pub seq: u64,
     pub timestamp_us: u64,
     pub samples: Vec<f32>,
 }
 pub trait AudioService: Send + Sync {
+    fn reset_peer(&self,_peer:&str){}
+    fn wake(&self){}
     fn devices(&self) -> Result<Vec<AudioDevice>>;
     fn configure(&self, settings: AudioSettings) -> Result<()>;
     fn receive(&self, peer: String, frame: AudioFrame) -> Result<()>;

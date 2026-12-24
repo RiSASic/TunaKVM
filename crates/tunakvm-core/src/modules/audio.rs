@@ -7,7 +7,9 @@ use std::{
 };
 use tunakvm_platform::services::*;
 pub type CodecFactory = Arc<dyn Fn() -> Result<Box<dyn AudioCodec>> + Send + Sync>;
+use tunakvm_protocol::audio::{Cursor, Header, OPUS, PCM, SILENCE};
 pub struct AudioState {
+    streams: Mutex<HashMap<(String, u32), Cursor>>,
     pub service: OnceLock<Arc<dyn AudioService>>,
     pub factory: OnceLock<CodecFactory>,
     pub settings: Mutex<AudioSettings>,
@@ -20,6 +22,7 @@ impl Default for AudioState {
     fn default() -> Self {
         Self {
             service: OnceLock::new(),
+            streams: Default::default(),
             factory: OnceLock::new(),
             settings: Mutex::new(AudioSettings::default()),
             live_configuration: Mutex::new(false),
@@ -66,29 +69,50 @@ impl AudioState {
         }
         Ok(())
     }
+    pub(crate) fn reset(&self, peer: &str) {
+        self.streams.lock().unwrap().retain(|(p, _), _| p != peer);
+        let mut codecs = self.codecs.lock().unwrap();
+        for id in [1, 2] {
+            codecs.remove(&format!("{peer}/{id}"));
+        }
+        if let Some(service) = self.service.get() {
+            service.reset_peer(peer);
+        }
+    }
     pub fn receive(&self, peer: &str, bytes: &[u8]) -> Result<()> {
         if !self.settings.lock().unwrap().receive_enabled {
             return Ok(());
         }
-        if bytes.len() < 25 || bytes.len() > 1200 || &bytes[..4] != b"LKA1" {
-            bail!("invalid audio datagram")
+        let (header, payload) = Header::read(bytes)?;
+        let stream = header.stream;
+        let Some(reset) = self
+            .streams
+            .lock()
+            .unwrap()
+            .entry((peer.into(), stream))
+            .or_default()
+            .accept(header)
+        else {
+            return Ok(());
         };
-        let stream = u32::from_le_bytes(bytes[4..8].try_into()?);
-        if stream != 1 && stream != 2 {
-            bail!("invalid audio stream ID")
-        };
-        let samples: Vec<f32> = match bytes[24] {
-            0 => {
-                if (bytes.len() - 25) % 4 != 0 {
-                    bail!("invalid stereo PCM alignment")
-                };
-                bytes[25..]
-                    .chunks_exact(2)
-                    .map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.)
-                    .collect()
+        let key = format!("{peer}/{stream}");
+        if reset {
+            self.codecs.lock().unwrap().remove(&key);
+            if stream == 1 {
+                if let Some(service) = self.service.get() {
+                    service.reset_peer(peer);
+                }
             }
-            1 => self
-                .codec(peer, false, &bytes[25..], &[])?
+            tracing::info!(event = "audio_stream_start", stream, epoch = header.epoch);
+        }
+        let samples: Vec<f32> = match header.codec {
+            PCM => payload
+                .chunks_exact(2)
+                .map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.)
+                .collect(),
+            SILENCE => vec![0.; 480],
+            OPUS => self
+                .codec(&key, false, payload, &[])?
                 .chunks_exact(4)
                 .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
                 .collect(),
@@ -103,8 +127,9 @@ impl AudioState {
             peer.into(),
             AudioFrame {
                 stream,
-                seq: u64::from_le_bytes(bytes[8..16].try_into()?),
-                timestamp_us: u64::from_le_bytes(bytes[16..24].try_into()?),
+                epoch: header.epoch,
+                seq: header.seq,
+                timestamp_us: header.at,
                 samples,
             },
         )
@@ -112,40 +137,74 @@ impl AudioState {
 }
 impl App {
     pub async fn audio_events(self: Arc<Self>, mut rx: tokio::sync::mpsc::Receiver<AudioFrame>) {
+        let mut previous = 0;
         while let Some(frame) = rx.recv().await {
             let settings = self.audio.settings.lock().unwrap().clone();
             if !settings.send_enabled {
                 continue;
             }
-            let mut bytes = b"LKA1".to_vec();
-            bytes.extend(frame.stream.to_le_bytes());
-            bytes.extend(frame.seq.to_le_bytes());
-            bytes.extend(frame.timestamp_us.to_le_bytes());
-            bytes.push(if settings.codec == "opus" { 1 } else { 0 });
-            let payload = if settings.codec == "opus" {
-                self.audio.codec("encoder", true, &[], &frame.samples)
-            } else {
-                Ok(frame
-                    .samples
-                    .iter()
-                    .flat_map(|s| ((s.clamp(-1., 1.) * 32767.) as i16).to_le_bytes())
-                    .collect())
+            if previous != frame.epoch {
+                self.audio.codecs.lock().unwrap().remove("encoder");
+                previous = frame.epoch;
+            }
+            let header = Header {
+                stream: frame.stream,
+                epoch: frame.epoch,
+                seq: frame.seq,
+                at: frame.timestamp_us,
+                codec: PCM,
             };
-            match payload {
-                Ok(payload) => {
-                    bytes.extend(payload);
-                    if bytes.len() > 1200 {
-                        tracing::warn!(event = "audio_packet_too_large");
-                        continue;
-                    };
-                    let targets = self.audio_targets(false);
-                    for c in targets {
-                        if let Err(e) = c.send_datagram(bytes.clone().into()) {
-                            tracing::debug!(event="audio_send",error=%e);
+            let silent = frame.stream == 1
+                && frame.samples.len() == 480
+                && frame.samples.iter().all(|x| *x == 0.);
+            let mut pcm = None;
+            let mut opus = None;
+            for (connection, can_decode) in self.audio_targets(false) {
+                let packet = if silent {
+                    pcm.get_or_insert_with(|| {
+                        Header {
+                            codec: SILENCE,
+                            ..header
+                        }
+                        .encode(&[])
+                    })
+                } else if settings.codec == "opus" && can_decode {
+                    if opus.is_none() {
+                        match self.audio.codec("encoder", true, &[], &frame.samples) {
+                            Ok(payload) => {
+                                opus = Some(
+                                    Header {
+                                        codec: OPUS,
+                                        ..header
+                                    }
+                                    .encode(&payload),
+                                )
+                            }
+                            Err(error) => {
+                                tracing::warn!(event="audio_encode",%error);
+                                continue;
+                            }
                         }
                     }
+                    opus.as_ref().unwrap()
+                } else {
+                    pcm.get_or_insert_with(|| {
+                        header.encode(
+                            &frame
+                                .samples
+                                .iter()
+                                .flat_map(|s| ((s.clamp(-1., 1.) * 32767.) as i16).to_le_bytes())
+                                .collect::<Vec<_>>(),
+                        )
+                    })
+                };
+                if packet.len() > 1200 {
+                    tracing::warn!(event = "audio_packet_too_large");
+                    continue;
                 }
-                Err(e) => tracing::warn!(event="audio_encode",error=%e),
+                if let Err(e) = connection.send_datagram(packet.clone().into()) {
+                    tracing::debug!(event="audio_send",error=%e);
+                }
             }
         }
     }
@@ -174,6 +233,7 @@ impl App {
     pub(crate) fn audio_request(&self, method: &str, p: Value, local: bool) -> Result<Value> {
         let mut live = self.audio.live_configuration.lock().unwrap();
         let mut apply = |settings: AudioSettings| -> Result<()> {
+            self.audio.configure(settings.clone())?;
             *live = true;
             if local {
                 let path = self.config.identity_dir.join("audio-preferences.json");
@@ -181,7 +241,7 @@ impl App {
                 std::fs::write(&tmp, serde_json::to_vec_pretty(&settings)?)?;
                 std::fs::rename(tmp, path)?;
             }
-            self.audio.configure(settings)
+            Ok(())
         };
         let service = self.audio.service.get().context("audio disabled")?;
         match method {

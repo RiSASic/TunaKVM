@@ -5,22 +5,76 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 /** Microphone is opt-in, foreground-only and stops on pause or disconnect. */
 internal class TouchpadAudio {
-    private var player: AudioTrack? = null
+    private val queue = java.util.concurrent.ArrayBlockingQueue<ByteArray>(24)
+    @Volatile private var worker: Thread? = null
+    private var drops = 0L
     private var recording: AtomicBoolean? = null
     val sending get() = recording?.get() == true
 
+    // Single owner for AudioTrack. Neither JNI nor Activity callbacks perform blocking writes.
     @Synchronized fun play(bytes: ByteArray) {
-        val channel = AudioFormat.CHANNEL_OUT_STEREO
-        val encoding = AudioFormat.ENCODING_PCM_16BIT
-        val track = player ?: AudioTrack.Builder().setAudioFormat(
-            AudioFormat.Builder().setEncoding(encoding).setSampleRate(48000).setChannelMask(channel).build()
-        ).setBufferSizeInBytes(AudioTrack.getMinBufferSize(48000, channel, encoding).coerceAtLeast(7680))
-            .build().also { player = it; it.play() }
-        track.write(bytes, 0, bytes.size, AudioTrack.WRITE_NON_BLOCKING)
+        if (bytes.isEmpty() || bytes.size % 4 != 0) return
+        if (!queue.offer(bytes)) {
+            queue.poll()
+            queue.offer(bytes)
+            if (++drops % 200L == 1L) android.util.Log.w("TunaAudio", "queue overflow count=$drops")
+        }
+        if (worker == null) {
+            val thread = Thread({ playback() }, "TunaKVM-playback")
+            worker = thread
+            thread.start()
+        }
+    }
+    private fun playback() {
+        val self = Thread.currentThread()
+        var player: AudioTrack? = null
+        fun release() {
+            player?.let { track ->
+                runCatching { track.pause(); track.flush() }
+                runCatching { track.release() }
+            }
+            player = null
+        }
+        try {
+            while (worker === self) {
+                val data = synchronized(this) { if (worker === self) queue.poll() else null }
+                if (data == null) {
+                    Thread.sleep(3)
+                    continue
+                }
+                try {
+                    if (player == null) {
+                        val channel = AudioFormat.CHANNEL_OUT_STEREO
+                        val encoding = AudioFormat.ENCODING_PCM_16BIT
+                        player = AudioTrack.Builder().setAudioFormat(
+                            AudioFormat.Builder().setEncoding(encoding).setSampleRate(48000).setChannelMask(channel).build()
+                        ).setBufferSizeInBytes(AudioTrack.getMinBufferSize(48000, channel, encoding).coerceAtLeast(7680)).build()
+                        player!!.play()
+                        android.util.Log.i("TunaAudio", "playback ready")
+                    }
+                    var offset = 0
+                    var stalled = 0
+                    while (worker === self && offset < data.size) {
+                        val n = player!!.write(data, offset, data.size-offset, AudioTrack.WRITE_NON_BLOCKING)
+                        check(n >= 0 && stalled < 50) { "AudioTrack write=$n" }
+                        if (n == 0) { stalled++; Thread.sleep(2) }
+                        else { offset += n; stalled = 0 }
+                    }
+                } catch (e: RuntimeException) {
+                    android.util.Log.w("TunaAudio", "rebuilding output", e)
+                    release()
+                    Thread.sleep(250)
+                }
+            }
+        } catch (_: InterruptedException) {
+            // The next epoch owns a separate player.
+        } finally { release() }
     }
     @Synchronized fun silence() {
-        player?.release()
-        player = null
+        val thread = worker
+        worker = null
+        queue.clear()
+        thread?.interrupt()
     }
     fun stop() {
         recording?.set(false)

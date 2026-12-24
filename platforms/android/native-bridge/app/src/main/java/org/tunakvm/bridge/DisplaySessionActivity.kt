@@ -73,7 +73,7 @@ class DisplaySessionActivity : Activity(), SurfaceHolder.Callback, NativeBridge.
     // 远控抽屉与交互状态
     private var drawerOpen = false
     private var drawerPage = DrawerPage.ROOT
-    private var audioReceive = true
+    @Volatile private var audioReceive = true
     private var viewOnlyMode = false
     private var keyMappingEnabled = true
     private var showMouseButtons = true
@@ -104,8 +104,7 @@ class DisplaySessionActivity : Activity(), SurfaceHolder.Callback, NativeBridge.
     @Volatile private var videoAllowed = true
     @Volatile private var videoSession = 0L
     private val codecLock = Any()
-    private val audioLock = Any()
-    private var audioTrack: AudioTrack? = null
+    private val output = TouchpadAudio()
     private var rendered = 0L
     private var dropped = 0L
 
@@ -737,6 +736,7 @@ class DisplaySessionActivity : Activity(), SurfaceHolder.Callback, NativeBridge.
         addQuickTile("⟳", "旋转屏幕", active = false) { toggleScreenOrientation() }
         addQuickTile(if (audioReceive) "🔊" else "🔇", "声音", active = audioReceive) {
             audioReceive = !audioReceive
+            if (!audioReceive) output.silence()
             applyAudioState()
             renderDrawerPage()
         }
@@ -1372,6 +1372,9 @@ class DisplaySessionActivity : Activity(), SurfaceHolder.Callback, NativeBridge.
     private var inputForeground = false
     override fun onPause() {
         inputForeground = false
+        output.silence()
+        micShareEnabled = false
+        if (client != 0L) runCatching { NativeBridge.setAudio(client, false, false) }
         resetPointers()
         if (client != 0L) runCatching { NativeBridge.requestInputFocus(client, false) }
         super.onPause()
@@ -1379,6 +1382,7 @@ class DisplaySessionActivity : Activity(), SurfaceHolder.Callback, NativeBridge.
     override fun onResume() {
         super.onResume()
         inputForeground = true
+        if (client != 0L) runCatching { NativeBridge.setAudio(client, false, audioReceive) }
         if (client != 0L) runCatching { NativeBridge.requestInputFocus(client, true) }
     }
     private fun send(frame: JSONObject) {
@@ -1403,10 +1407,7 @@ class DisplaySessionActivity : Activity(), SurfaceHolder.Callback, NativeBridge.
         synchronized(codecLock) {
             resetDecoder()
         }
-        synchronized(audioLock) {
-            audioTrack?.let { runCatching { it.stop() }; runCatching { it.release() } }
-            audioTrack = null
-        }
+        output.silence()
     }
 
     override fun onDestroy() {
@@ -1416,31 +1417,7 @@ class DisplaySessionActivity : Activity(), SurfaceHolder.Callback, NativeBridge.
 
     override fun onData(mime: String, bytes: ByteArray) {
         if (mime == "audio/pcm-s16le-48000-stereo" && audioReceive) {
-            synchronized(audioLock) {
-                val fmt = AudioFormat.Builder()
-                    .setSampleRate(48000)
-                    .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
-                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                    .build()
-                val track = audioTrack ?: AudioTrack.Builder()
-                    .setAudioFormat(fmt)
-                    .setAudioAttributes(
-                        AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_MEDIA)
-                            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                            .build()
-                    )
-                    .setBufferSizeInBytes(
-                        AudioTrack.getMinBufferSize(
-                            48000,
-                            AudioFormat.CHANNEL_OUT_STEREO,
-                            AudioFormat.ENCODING_PCM_16BIT
-                        ).coerceAtLeast(3840)
-                    )
-                    .build()
-                    .also { audioTrack = it; it.play() }
-                runCatching { track.write(bytes, 0, bytes.size) }
-            }
+            if (inputForeground) output.play(bytes)
             return
         }
         if (mime == "text/plain" && clipboardSyncEnabled) {
@@ -1453,6 +1430,7 @@ class DisplaySessionActivity : Activity(), SurfaceHolder.Callback, NativeBridge.
 
     override fun onState(json: String) {
         val state = runCatching { JSONObject(json) }.getOrNull() ?: return
+        if (state.optString("event") == "audio.epoch" || state.optString("state") in listOf("disconnected","stopped")) output.silence()
         Handler(Looper.getMainLooper()).post {
             when (state.optString("state")) {
                 "connecting" -> {
@@ -1463,6 +1441,7 @@ class DisplaySessionActivity : Activity(), SurfaceHolder.Callback, NativeBridge.
                 "connected" -> {
                     if (connected || isDestroyed || isFinishing) return@post
                     connected = true
+                    if (client != 0L) runCatching { NativeBridge.setAudio(client, micShareEnabled && inputForeground, audioReceive && inputForeground) }
                     if (state.optBoolean("resumed")) return@post
                     if (tabletOnlyBlackMode) {
                         waitingOverlay.visibility = View.GONE

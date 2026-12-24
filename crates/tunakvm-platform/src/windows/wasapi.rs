@@ -26,6 +26,7 @@ enum Command {
     Configure(AudioSettings, Answer<()>),
     Frame(String, AudioFrame),
     Status(Answer<Value>),
+    Reset(String),
     Wake,
     Stop,
 }
@@ -374,6 +375,14 @@ fn ask<T>(tx: &mpsc::SyncSender<Command>, build: impl FnOnce(Answer<T>) -> Comma
         .map_err(anyhow::Error::msg)
 }
 impl AudioService for NativeAudio {
+    fn reset_peer(&self, peer: &str) {
+        if self.tx.try_send(Command::Reset(peer.into())).is_err() {
+            tracing::warn!(event = "audio_reset_queue_full");
+        }
+    }
+    fn wake(&self) {
+        let _ = self.tx.try_send(Command::Wake);
+    }
     fn devices(&self) -> Result<Vec<AudioDevice>> {
         ask(&self.tx, Command::Devices)
     }
@@ -418,46 +427,339 @@ impl NativeAudio {
     pub fn start(events: tokio::sync::mpsc::Sender<AudioFrame>) -> Result<Arc<Self>> {
         let (tx, rx) = mpsc::sync_channel(512);
         let notify_tx = tx.clone();
-        let (ready, wait) = mpsc::sync_channel(1);
-        let join=thread::Builder::new().name("tunakvm-wasapi".into()).spawn(move||unsafe{let result:Result<()>= (||{
-   CoInitializeEx(None,COINIT_MULTITHREADED).ok()?;struct Com;impl Drop for Com{fn drop(&mut self){unsafe{CoUninitialize()}}}let _com=Com;
-   let e:IMMDeviceEnumerator=CoCreateInstance(&MMDeviceEnumerator,None,CLSCTX_ALL)?;let dirty=Arc::new(AtomicBool::new(false));let notify:IMMNotificationClient=Notification(notify_tx,dirty.clone()).into();e.RegisterEndpointNotificationCallback(&notify)?;
-   struct NotifyGuard(IMMDeviceEnumerator,IMMNotificationClient);impl Drop for NotifyGuard{fn drop(&mut self){unsafe{let _=self.0.UnregisterEndpointNotificationCallback(&self.1);}}}let _notify=NotifyGuard(e.clone(),notify);
-   let _=ready.send(Ok(()));let mut settings=AudioSettings::default();let mut capture:Option<Capture>=None;let mut renders:HashMap<String,Render>=HashMap::new();let mut streams:HashMap<String,Jitter>=HashMap::new();let started=Instant::now();let(mut seq,mut captured,mut rendered,mut rebuilds,mut dropped)=(0u64,0u64,0u64,0u64,0u64);let mut capture_pending=std::collections::VecDeque::<f32>::new();let mut capture_peak=0.0f32;let mut render_peak=0.0f32;let mut last_error=String::new();let mut retry=Instant::now();
-   loop{
-    let active=capture.is_some()||!renders.is_empty()||settings.send_enabled;
-    let command=if active{match rx.recv_timeout(Duration::from_millis(5)){Ok(c)=>Some(c),Err(mpsc::RecvTimeoutError::Timeout)=>None,Err(_)=>break}}else{Some(match rx.recv(){Ok(c)=>c,Err(_)=>break})};
-    if dirty.swap(false,Ordering::AcqRel){capture=None;renders.clear();rebuilds+=1;retry=Instant::now();}
-    match command{
-     Some(Command::Stop)=>break,
-     Some(Command::Devices(a))=>{let _=a.send(endpoints(&e).map_err(|e|e.to_string()));},
-     Some(Command::Status(a))=>{let peers:Vec<_>=streams.iter().map(|(id,j)|json!({"peer":id,"buffer_frames":j.level(),"target_frames":j.target_frames,"ratio":j.ratio,"lost":j.lost,"late":j.late,"underruns":j.underruns})).collect();let _=a.send(Ok(json!({"send_enabled":settings.send_enabled,"receive_enabled":settings.receive_enabled,"mute_local_on_send":settings.mute_local_on_send,"loopback_excludes_self":!settings.microphone,"settings":settings,"streams":peers,"capture_active":capture.is_some(),"outputs":renders.keys().collect::<Vec<_>>(),"capture_peak":capture_peak,"render_peak":render_peak,"captured_frames":captured,"rendered_frames":rendered,"rebuilds":rebuilds,"dropped_capture_packets":dropped,"last_error":last_error})));},
-     Some(Command::Configure(s,a))=>{
-      let outputs_same=settings.peers.keys().chain(s.peers.keys()).all(|id|settings.peers.get(id).and_then(|p|p.output.as_ref())==s.peers.get(id).and_then(|p|p.output.as_ref()));
-      if settings.receive_enabled==s.receive_enabled&&settings.send_enabled==s.send_enabled&&settings.microphone==s.microphone&&settings.input==s.input&&settings.output==s.output&&settings.mute_local_on_send==s.mute_local_on_send&&settings.codec==s.codec&&outputs_same{settings=s;let _=a.send(Ok(()));continue;}
-      let old=settings.clone();capture=None;
-      let prepared=if s.send_enabled{Capture::open(&e,&s).map(Some)}else{Ok(None)};
-      match prepared{
-       Ok(next)=>{capture=next;renders.clear();streams.clear();capture_pending.clear();settings=s;retry=Instant::now();let _=a.send(Ok(()));},
-       Err(error)=>{last_error=error.to_string();if old.send_enabled{capture=Capture::open(&e,&old).ok();}retry=Instant::now()+Duration::from_secs(1);let _=a.send(Err(last_error.clone()));}
-      }
-     },
-     Some(Command::Frame(peer,frame))=>{if settings.receive_enabled&&frame.stream==1{let key=settings.peers.get(&peer).and_then(|s|s.output.clone()).or(settings.output.clone()).unwrap_or_default();if !renders.contains_key(&key)&&Instant::now()>=retry{match Render::open(&e,&if key.is_empty(){None}else{Some(key.clone())}){Ok(r)=>{renders.insert(key,r);},Err(e)=>{last_error=e.to_string();retry=Instant::now()+Duration::from_secs(1);}}}streams.entry(peer).or_default().push(frame.seq,frame.timestamp_us,started.elapsed().as_micros()as u64,frame.samples);}},
-     _=>{}
-    }
-    if settings.send_enabled&&capture.is_none()&&Instant::now()>=retry{match Capture::open(&e,&settings){Ok(c)=>{capture=Some(c);rebuilds+=1;},Err(e)=>{last_error=e.to_string();retry=Instant::now()+Duration::from_secs(1);}}}
-    if let Some(c)=&capture{match c.read(){Ok(samples)=>{capture_peak=capture_peak.max(samples.iter().fold(0.0f32,|a,b|a.max(b.abs())));
-                                capture_pending.extend(samples);while capture_pending.len()>=480{let chunk:Vec<f32>=capture_pending.drain(..480).collect();seq+=1;captured+=(chunk.len()/2)as u64;let frame=AudioFrame{stream:if settings.microphone{2}else{1},seq,timestamp_us:started.elapsed().as_micros()as u64,samples:chunk.to_vec()};if events.try_send(frame).is_err(){dropped+=1;}}},Err(e)=>{last_error=e.to_string();capture=None;retry=Instant::now()+Duration::from_millis(100);}}}
-    let mut failed=vec![];for(key,r)in &renders{let result:Result<()>= (||{let frames=r.available()?.min(960);if frames==0{return Ok(())};let mut mix=vec![0.;frames as usize*2];for(peer,j)in &mut streams{let p=settings.peers.get(peer).cloned().unwrap_or_default();let output=p.output.or(settings.output.clone()).unwrap_or_default();if output==*key{j.render(&mut mix,if p.mute{0.}else{p.gain});}}render_peak=render_peak.max(mix.iter().fold(0.0f32,|a,b|a.max(b.abs())));
-                            r.write(&mix)?;rendered+=frames as u64;Ok(())})();if let Err(e)=result{last_error=e.to_string();failed.push(key.clone());}}
-    for k in failed{renders.remove(&k);rebuilds+=1;}
-   }drop(capture);drop(renders);Ok(())})();if let Err(e)=result{let _=ready.send(Err(e.to_string()));tracing::error!(event="wasapi_end",error=%e);}})?;
-        wait.recv_timeout(Duration::from_secs(5))?
-            .map_err(anyhow::Error::msg)?;
+        let join = thread::Builder::new()
+            .name("tunakvm-wasapi".into())
+            .spawn(move || supervise(events, notify_tx, rx))?;
         Ok(Arc::new(Self {
             tx,
             join: Mutex::new(Some(join)),
         }))
+    }
+}
+fn supervise(
+    events: tokio::sync::mpsc::Sender<AudioFrame>,
+    notify_tx: mpsc::SyncSender<Command>,
+    rx: mpsc::Receiver<Command>,
+) {
+    let mut settings = AudioSettings::default();
+    let mut epoch = 0u64;
+    let mut backoff = 250u64;
+    let mut rebuilds = 0u64;
+    let mut last_error = String::new();
+    loop {
+        let result: Result<()> = (|| unsafe {
+            CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
+            struct Com;
+            impl Drop for Com {
+                fn drop(&mut self) {
+                    unsafe { CoUninitialize() }
+                }
+            }
+            let _com = Com;
+            let e: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+            let dirty = Arc::new(AtomicBool::new(false));
+            let notify: IMMNotificationClient =
+                Notification(notify_tx.clone(), dirty.clone()).into();
+            e.RegisterEndpointNotificationCallback(&notify)?;
+            struct NotifyGuard(IMMDeviceEnumerator, IMMNotificationClient);
+            impl Drop for NotifyGuard {
+                fn drop(&mut self) {
+                    unsafe {
+                        let _ = self.0.UnregisterEndpointNotificationCallback(&self.1);
+                    }
+                }
+            }
+            let _notify = NotifyGuard(e.clone(), notify);
+            backoff = 250;
+            let mut capture: Option<Capture> = None;
+            let mut renders: HashMap<String, Render> = HashMap::new();
+            let mut streams: HashMap<String, Jitter> = HashMap::new();
+            let mut stream_epochs = HashMap::new();
+            let started = Instant::now();
+            let (mut seq, mut captured, mut rendered, mut dropped) = (0u64, 0u64, 0u64, 0u64);
+            let mut capture_pending = std::collections::VecDeque::<f32>::new();
+            let mut capture_peak = 0.0f32;
+            let mut render_peak = 0.0f32;
+            let mut retry = Instant::now();
+            let mut output_retry: HashMap<String, Instant> = HashMap::new();
+            let mut next_silence = Instant::now();
+            let mut silent_frames = 0u64;
+            let mut failures = 0u32;
+            let mut next_report = Instant::now() + Duration::from_secs(10);
+            tracing::info!(event = "audio_devices_ready", rebuilds);
+            loop {
+                let active = capture.is_some() || !renders.is_empty() || settings.send_enabled;
+                let command = if active {
+                    match rx.recv_timeout(Duration::from_millis(5)) {
+                        Ok(c) => Some(c),
+                        Err(mpsc::RecvTimeoutError::Timeout) => None,
+                        Err(_) => break,
+                    }
+                } else {
+                    Some(match rx.recv() {
+                        Ok(c) => c,
+                        Err(_) => break,
+                    })
+                };
+                let changed =
+                    dirty.swap(false, Ordering::AcqRel) || matches!(command, Some(Command::Wake));
+                if changed {
+                    capture = None;
+                    renders.clear();
+                    streams.clear();
+                    stream_epochs.clear();
+                    capture_pending.clear();
+                    output_retry.clear();
+                    rebuilds += 1;
+                    retry = Instant::now() + Duration::from_millis(100);
+                    tracing::info!(event = "audio_endpoint_change", rebuilds);
+                }
+                match command {
+                    Some(Command::Stop) => break,
+                    Some(Command::Reset(peer)) => {
+                        streams.remove(&peer);
+                        stream_epochs.remove(&peer);
+                        if streams.is_empty() {
+                            renders.clear();
+                        }
+                    }
+                    Some(Command::Devices(a)) => {
+                        let _ = a.send(endpoints(&e).map_err(|e| e.to_string()));
+                    }
+                    Some(Command::Status(a)) => {
+                        let peers:Vec<_>=streams.iter().map(|(id,j)|json!({"peer":id,"buffer_frames":j.level(),"target_frames":j.target_frames,"ratio":j.ratio,"lost":j.lost,"late":j.late,"underruns":j.underruns})).collect();
+                        let _=a.send(Ok(json!({"send_enabled":settings.send_enabled,"receive_enabled":settings.receive_enabled,"mute_local_on_send":settings.mute_local_on_send,"loopback_excludes_self":!settings.microphone,"settings":settings,"streams":peers,"capture_active":capture.is_some(),"epoch":epoch,"silence_packets":silent_frames,"waiting_for_device":settings.send_enabled&&capture.is_none(),"outputs":renders.keys().collect::<Vec<_>>(),"capture_peak":capture_peak,"render_peak":render_peak,"captured_frames":captured,"rendered_frames":rendered,"rebuilds":rebuilds,"dropped_capture_packets":dropped,"last_error":last_error})));
+                    }
+                    Some(Command::Configure(s, a)) => {
+                        let outputs_same = settings.peers.keys().chain(s.peers.keys()).all(|id| {
+                            settings.peers.get(id).and_then(|p| p.output.as_ref())
+                                == s.peers.get(id).and_then(|p| p.output.as_ref())
+                        });
+                        if settings.receive_enabled == s.receive_enabled
+                            && settings.send_enabled == s.send_enabled
+                            && settings.microphone == s.microphone
+                            && settings.input == s.input
+                            && settings.output == s.output
+                            && settings.mute_local_on_send == s.mute_local_on_send
+                            && settings.codec == s.codec
+                            && outputs_same
+                        {
+                            settings = s;
+                            let _ = a.send(Ok(()));
+                            continue;
+                        }
+                        capture = None;
+                        renders.clear();
+                        streams.clear();
+                        stream_epochs.clear();
+                        capture_pending.clear();
+                        output_retry.clear();
+                        settings = s;
+                        retry = Instant::now();
+                        failures = 0;
+                        let _ = a.send(Ok(()));
+                    }
+                    Some(Command::Frame(peer, frame))
+                        if settings.receive_enabled && frame.stream == 1 =>
+                    {
+                        if stream_epochs.insert(peer.clone(), frame.epoch) != Some(frame.epoch) {
+                            streams.remove(&peer);
+                        }
+                        let key = settings
+                            .peers
+                            .get(&peer)
+                            .and_then(|s| s.output.clone())
+                            .or(settings.output.clone())
+                            .unwrap_or_default();
+                        if !renders.contains_key(&key)
+                            && output_retry.get(&key).is_none_or(|t| Instant::now() >= *t)
+                        {
+                            match Render::open(
+                                &e,
+                                &if key.is_empty() {
+                                    None
+                                } else {
+                                    Some(key.clone())
+                                },
+                            ) {
+                                Ok(r) => {
+                                    output_retry.remove(&key);
+                                    renders.insert(key.clone(), r);
+                                    streams.remove(&peer);
+                                    tracing::info!(event = "audio_render_ready");
+                                }
+                                Err(error) => {
+                                    last_error = format!("{error:#}");
+                                    tracing::warn!(event="audio_render_retry",error=%last_error);
+                                    output_retry.insert(
+                                        key.clone(),
+                                        Instant::now() + Duration::from_secs(1),
+                                    );
+                                }
+                            }
+                        }
+                        if renders.contains_key(&key) {
+                            streams.entry(peer).or_default().push(
+                                frame.seq,
+                                frame.timestamp_us,
+                                started.elapsed().as_micros() as u64,
+                                frame.samples,
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+                if settings.send_enabled && capture.is_none() && Instant::now() >= retry {
+                    match Capture::open(&e, &settings) {
+                        Ok(c) => {
+                            capture = Some(c);
+                            rebuilds += 1;
+                            epoch += 1;
+                            seq = 0;
+                            failures = 0;
+                            last_error.clear();
+                            capture_pending.clear();
+                            next_silence = Instant::now() + Duration::from_millis(20);
+                            tracing::info!(event = "audio_capture_ready", epoch, rebuilds);
+                        }
+                        Err(error) => {
+                            last_error = format!("{error:#}");
+                            failures += 1;
+                            let delay_ms = 250u64 << failures.min(4);
+                            retry = Instant::now() + Duration::from_millis(delay_ms);
+                            if failures.is_power_of_two() {
+                                tracing::warn!(event="audio_capture_retry",failures,delay_ms,error=%last_error);
+                            }
+                            if failures % 8 == 0 && renders.is_empty() {
+                                return Err(error);
+                            }
+                        }
+                    }
+                }
+                if let Some(c) = &capture {
+                    match c.read() {
+                        Ok(samples) => {
+                            let now = Instant::now();
+                            if !samples.is_empty() {
+                                capture_peak = capture_peak
+                                    .max(samples.iter().fold(0.0f32, |a, b| a.max(b.abs())));
+                                capture_pending.extend(samples);
+                                next_silence = now + Duration::from_millis(20);
+                            } else if !settings.microphone && now >= next_silence {
+                                // Only fill a stalled loopback clock. Never replay a suspend-sized backlog.
+                                let due = (1 + now.duration_since(next_silence).as_millis() / 5)
+                                    .min(4) as usize;
+                                capture_pending.resize(480 * due, 0.);
+                                silent_frames += due as u64;
+                                next_silence += Duration::from_millis(due as u64 * 5);
+                                if next_silence <= now {
+                                    next_silence = now + Duration::from_millis(5);
+                                }
+                            }
+                            while capture_pending.len() >= 480 {
+                                let samples = capture_pending.drain(..480).collect();
+                                seq += 1;
+                                captured += 240;
+                                let frame = AudioFrame {
+                                    epoch,
+                                    stream: if settings.microphone { 2 } else { 1 },
+                                    seq,
+                                    timestamp_us: started.elapsed().as_micros() as u64,
+                                    samples,
+                                };
+                                if events.try_send(frame).is_err() {
+                                    dropped += 1;
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            last_error = format!("{error:#}");
+                            capture = None;
+                            capture_pending.clear();
+                            retry = Instant::now() + Duration::from_millis(100);
+                            tracing::warn!(event="audio_capture_invalidated",epoch,error=%last_error);
+                        }
+                    }
+                }
+                if Instant::now() >= next_report && active {
+                    next_report = Instant::now() + Duration::from_secs(10);
+                    let underruns = streams.values().map(|j| j.underruns).sum::<u64>();
+                    let late = streams.values().map(|j| j.late).sum::<u64>();
+                    tracing::info!(
+                        event = "audio_health",
+                        epoch,
+                        captured,
+                        rendered,
+                        silent_frames,
+                        dropped,
+                        underruns,
+                        late
+                    );
+                }
+                let mut failed = vec![];
+                for (key, r) in &renders {
+                    let result: Result<()> = (|| {
+                        let frames = r.available()?.min(960);
+                        if frames == 0 {
+                            return Ok(());
+                        };
+                        let mut mix = vec![0.; frames as usize * 2];
+                        for (peer, j) in &mut streams {
+                            let p = settings.peers.get(peer).cloned().unwrap_or_default();
+                            let output = p.output.or(settings.output.clone()).unwrap_or_default();
+                            if output == *key {
+                                j.render(&mut mix, if p.mute { 0. } else { p.gain });
+                            }
+                        }
+                        render_peak =
+                            render_peak.max(mix.iter().fold(0.0f32, |a, b| a.max(b.abs())));
+                        r.write(&mix)?;
+                        rendered += frames as u64;
+                        Ok(())
+                    })();
+                    if let Err(e) = result {
+                        last_error = e.to_string();
+                        failed.push(key.clone());
+                    }
+                }
+                for k in failed {
+                    renders.remove(&k);
+                    rebuilds += 1;
+                    output_retry.insert(k, Instant::now() + Duration::from_millis(100));
+                    tracing::warn!(event="audio_render_invalidated",error=%last_error);
+                }
+            }
+            drop(capture);
+            drop(renders);
+            Ok(())
+        })();
+        match result {
+            Ok(_) => break,
+            Err(error) => {
+                last_error = format!("{error:#}");
+                tracing::warn!(event="audio_service_retry",backoff,error=%last_error);
+            }
+        }
+        let deadline = Instant::now() + Duration::from_millis(backoff);
+        backoff = (backoff * 2).min(8000);
+        while Instant::now() < deadline {
+            match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(Command::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                Ok(Command::Wake) | Err(mpsc::RecvTimeoutError::Timeout) => break,
+                Ok(Command::Configure(s, reply)) => {
+                    settings = s;
+                    let _ = reply.send(Ok(()));
+                    break;
+                }
+                Ok(Command::Status(reply)) => {
+                    let _=reply.send(Ok(json!({"settings":settings,"send_enabled":settings.send_enabled,"receive_enabled":settings.receive_enabled,"capture_active":false,"waiting_for_device":true,"last_error":last_error})));
+                }
+                Ok(Command::Devices(reply)) => {
+                    let _ = reply.send(Err(last_error.clone()));
+                }
+                _ => {}
+            }
+        }
     }
 }
 /// Bounded integration stimulus through the same WASAPI render implementation.

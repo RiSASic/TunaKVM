@@ -331,6 +331,13 @@ object MediaBridgeManager : NativeBridge.Callback {
 
     override fun onState(json: String) {
         val obj = runCatching { JSONObject(json) }.getOrNull() ?: return
+        if (obj.optString("event") == "audio.epoch" || obj.optString("state") in listOf("disconnected","stopped")) audio.silence()
+        if (obj.optString("state") in listOf("disconnected","stopped") && micActive) {
+            audio.stop()
+            micActive = false
+            statusText = "连接中断，麦克风共享已关闭"
+            notifyChanged()
+        }
         if (obj.optString("state") == "connected" && client != 0L) {
             runCatching { NativeBridge.setAudio(client, micActive, speakerActive) }
             notifyChanged()

@@ -28,3 +28,4 @@ pub mod temp_p2p;
 pub mod discovery;
 #[cfg(feature = "network")]
 pub mod group;
+pub mod audio;

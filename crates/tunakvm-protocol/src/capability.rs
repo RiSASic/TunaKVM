@@ -20,6 +20,10 @@ pub enum Codec {
 pub struct Features {
     #[serde(default)]
     pub input_control_ack: bool,
+    #[serde(default)]
+    pub audio_epoch: bool,
+    #[serde(default)]
+    pub audio_opus: bool,
     pub virtual_display: bool,
     pub hardware_encode: bool,
     pub hardware_decode: bool,

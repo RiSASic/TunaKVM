@@ -166,37 +166,40 @@ async fn run(
         )?),
     ));
     let (audio_tx, audio_rx) = tokio::sync::mpsc::channel(64);
-    let audio = tunakvm_platform::windows::wasapi::NativeAudio::start(audio_tx)?;
-    app.audio
-        .service
-        .set(audio)
-        .map_err(|_| anyhow::anyhow!("audio initialized twice"))?;
-    let _ = app.audio.factory.set(std::sync::Arc::new(
-        tunakvm_platform::windows::opus::Opus::open,
-    ));
-    if let Err(err) = app.restore_audio_preferences() {
-        tracing::warn!(event="audio_restore_failed", error=%err);
-        let restore = app.clone();
-        tokio::spawn(async move {
-            for seconds in [2, 5, 10, 20] {
-                tokio::time::sleep(std::time::Duration::from_secs(seconds)).await;
-                let app = restore.clone();
-                match tokio::task::spawn_blocking(move || app.restore_audio_preferences()).await {
-                    Ok(Ok(())) => break,
-                    Ok(Err(e)) => tracing::warn!(event="audio_restore_retry", error=%e),
-                    Err(e) => {
-                        tracing::error!(event="audio_restore_worker_failed", error=%e);
-                        break;
-                    }
+    let _ = app.audio.factory.set(std::sync::Arc::new(tunakvm_platform::windows::opus::Opus::open));
+    let restore=app.clone();
+    let audio_setup=tokio::spawn(async move {
+        let mut delay=1;
+        loop{
+            if restore.stopping.load(std::sync::atomic::Ordering::Acquire){return;}
+            if restore.audio.service.get().is_none(){
+                match tunakvm_platform::windows::wasapi::NativeAudio::start(audio_tx.clone()){
+                    Ok(audio)=>{let _=restore.audio.service.set(audio);}
+                    Err(error)=>tracing::warn!(event="audio_worker_retry",%error),
                 }
             }
-        });
-    }
-    let mic_listener = PipeListener::named(r"\\.\pipe\tunakvm-microphone")?;
-    let mic_task = tokio::spawn(tunakvm_core::modules::audio::microphone_bridge(
-        mic_listener,
-        app.clone(),
-    ));
+            if restore.audio.service.get().is_some(){
+                let app=restore.clone();
+                match tokio::task::spawn_blocking(move||app.restore_audio_preferences()).await{
+                    Ok(Ok(()))=>return,
+                    Ok(Err(error))=>tracing::warn!(event="audio_restore_retry",%error),
+                    Err(error)=>tracing::warn!(event="audio_restore_worker_failed",%error),
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
+            delay=(delay*2).min(20);
+        }
+    });
+    let mic_app=app.clone();
+    let mic_task=tokio::spawn(async move{
+        loop{
+            match PipeListener::named(r"\\.\pipe\tunakvm-microphone"){
+                Ok(listener)=>{let _=tunakvm_core::modules::audio::microphone_bridge(listener,mic_app.clone()).await;}
+                Err(error)=>tracing::warn!(event="microphone_pipe_retry",%error),
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        }
+    });
     let audio_task = tokio::spawn(app.clone().audio_events(audio_rx));
     let clipboard_task = if app.config.clipboard.enabled {
         let (tx, rx) = tokio::sync::mpsc::channel(8);
@@ -326,6 +329,7 @@ async fn run(
     tokio::time::sleep(std::time::Duration::from_millis(30)).await;
     let _ = app.shutdown.send(true);
     endpoint.close(0u32.into(), b"shutdown");
+    audio_setup.abort();
     if let Some(service) = app.audio.service.get() {
         service.stop()?;
     }
@@ -457,7 +461,9 @@ fn spawn_windows_wake_and_net_monitors(app: std::sync::Arc<tunakvm_core::runtime
                     let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) }
                         as *const tunakvm_core::runtime::App;
                     if !ptr.is_null() {
-                        unsafe { &*ptr }.trigger_reconnect("windows_power_resume");
+                        let app=unsafe { &*ptr };
+                        if let Some(audio)=app.audio.service.get(){audio.wake();}
+                        app.trigger_reconnect("windows_power_resume");
                     }
                 }
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
