@@ -800,7 +800,6 @@ impl NativeClipboard {
                     )?;
                     h.store(window.0 as usize, Ordering::Release);
                     AddClipboardFormatListener(window)?;
-                    let _ = ready.send(Ok(()));
                     let mut own: Option<IDataObject> = None;
                     let mut sequence = GetClipboardSequenceNumber();
                     let mut ownseq = 0;
@@ -830,6 +829,7 @@ impl NativeClipboard {
                         SetTimer(Some(window), 1, 25, None) != 0,
                         "clipboard timer failed"
                     );
+                    let _ = ready.send(Ok(()));
                     let run: Result<()> = (|| {
                         let mut msg = MSG::default();
                         loop {
@@ -928,7 +928,7 @@ impl NativeClipboard {
                                                         event = "clipboard_read_retry",
                                                         seq,
                                                         retries,
-                                                        ?code
+                                                        code = code.unwrap_or_default()
                                                     );
                                                 }
                                                 false
@@ -1302,4 +1302,76 @@ pub fn inspect_formats() -> Result<serde_json::Value> {
         OleUninitialize();
         result
     }
+}
+
+/// Run only from a disposable noninteractive window station.
+#[test]
+#[ignore = "requires a private, empty Windows clipboard"]
+fn isolated_ole_roundtrip() -> Result<()> {
+    anyhow::ensure!(
+        std::env::var("TUNA_PRIVATE_CLIPBOARD").as_deref() == Ok("1"),
+        "private clipboard required"
+    );
+    anyhow::ensure!(
+        unsafe { CountClipboardFormats() } == 0,
+        "refuse to overwrite a populated clipboard"
+    );
+    struct Memory(Vec<u8>);
+    impl ReadAt for Memory {
+        fn read_at(&self, _: u32, offset: u64, length: u32) -> Result<Vec<u8>> {
+            Ok(
+                self.0[offset as usize..(offset as usize + length as usize).min(self.0.len())]
+                    .to_vec(),
+            )
+        }
+    }
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let service = NativeClipboard::start(tx, false)?;
+    let (ready, go) = mpsc::channel();
+    let busy = thread::spawn(move || unsafe {
+        OpenClipboard(None).unwrap();
+        ready.send(()).unwrap();
+        thread::sleep(std::time::Duration::from_millis(180));
+        CloseClipboard().unwrap();
+    });
+    go.recv_timeout(std::time::Duration::from_secs(2))?;
+    let bytes: Vec<_> = "甲🎵\r\n"
+        .repeat(32000)
+        .encode_utf16()
+        .chain(Some(0))
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    service.publish(
+        ClipboardOffer {
+            generation: "synthetic-1".into(),
+            files: vec![],
+            formats: vec![FormatEntry {
+                name: "CF_UNICODETEXT".into(),
+                id: 0,
+                hash: clipboard_format_hash(&bytes),
+                size: bytes.len() as u64,
+            }],
+        },
+        Arc::new(Memory(bytes.clone())),
+    )?;
+    busy.join().unwrap();
+    let local = unsafe { snapshot((GetClipboardSequenceNumber(), None))? };
+    assert!(local
+        .formats
+        .iter()
+        .any(|(name, b)| name == "CF_UNICODETEXT" && b == &bytes));
+    thread::sleep(std::time::Duration::from_millis(200));
+    assert!(rx.try_recv().is_err(), "remote write echoed");
+    offer_formats("乙🖥")?;
+    for _ in 0..100 {
+        if let Ok(s) = rx.try_recv() {
+            assert!(s.formats.iter().any(|(name, _)| name == "HTML Format"));
+            assert!(s.formats.iter().any(|(name, _)| name == "CF_UNICODETEXT"));
+            assert!(s.formats.iter().any(|(name, _)| name == "PNG"));
+            service.stop()?;
+            return Ok(());
+        }
+        thread::sleep(std::time::Duration::from_millis(25));
+    }
+    bail!("missed local change")
 }

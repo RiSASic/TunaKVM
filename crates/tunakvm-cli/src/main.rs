@@ -157,7 +157,7 @@ async fn main() -> Result<()> {
 
     #[cfg(windows)]
     {
-        use tunakvm_platform::windows::{input, ipc};
+        use tunakvm_platform::windows::input;
         if a.first().is_some_and(|s| s == "video") && a.get(1).is_some_and(|s| s == "pattern") {
             anyhow::ensure!(a.len()>=8,"video pattern x y width height --auto-exit-secs 1..60 [--input-witness] [--ready-report path]");
             let (mut seconds, mut witness, mut report) = (None, false, None);

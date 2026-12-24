@@ -436,6 +436,12 @@ impl NativeAudio {
         }))
     }
 }
+fn audio_code(error: &anyhow::Error) -> i32 {
+    error
+        .downcast_ref::<windows::core::Error>()
+        .map(|e| e.code().0)
+        .unwrap_or_default()
+}
 fn supervise(
     events: tokio::sync::mpsc::Sender<AudioFrame>,
     notify_tx: mpsc::SyncSender<Command>,
@@ -590,7 +596,7 @@ fn supervise(
                                 }
                                 Err(error) => {
                                     last_error = format!("{error:#}");
-                                    tracing::warn!(event="audio_render_retry",error=%last_error);
+                                    tracing::warn!(event="audio_render_retry",code=audio_code(&error),error=%last_error);
                                     output_retry.insert(
                                         key.clone(),
                                         Instant::now() + Duration::from_secs(1),
@@ -628,7 +634,7 @@ fn supervise(
                             let delay_ms = 250u64 << failures.min(4);
                             retry = Instant::now() + Duration::from_millis(delay_ms);
                             if failures.is_power_of_two() {
-                                tracing::warn!(event="audio_capture_retry",failures,delay_ms,error=%last_error);
+                                tracing::warn!(event="audio_capture_retry",code=audio_code(&error),failures,delay_ms,error=%last_error);
                             }
                             if failures % 8 == 0 && renders.is_empty() {
                                 return Err(error);
@@ -677,7 +683,7 @@ fn supervise(
                             capture = None;
                             capture_pending.clear();
                             retry = Instant::now() + Duration::from_millis(100);
-                            tracing::warn!(event="audio_capture_invalidated",epoch,error=%last_error);
+                            tracing::warn!(event="audio_capture_invalidated",code=audio_code(&error),epoch,error=%last_error);
                         }
                     }
                 }
@@ -719,14 +725,14 @@ fn supervise(
                     })();
                     if let Err(e) = result {
                         last_error = e.to_string();
-                        failed.push(key.clone());
+                        failed.push((key.clone(), audio_code(&e)));
                     }
                 }
-                for k in failed {
+                for (k, code) in failed {
                     renders.remove(&k);
                     rebuilds += 1;
                     output_retry.insert(k, Instant::now() + Duration::from_millis(100));
-                    tracing::warn!(event="audio_render_invalidated",error=%last_error);
+                    tracing::warn!(event="audio_render_invalidated",code,error=%last_error);
                 }
             }
             drop(capture);
@@ -737,7 +743,7 @@ fn supervise(
             Ok(_) => break,
             Err(error) => {
                 last_error = format!("{error:#}");
-                tracing::warn!(event="audio_service_retry",backoff,error=%last_error);
+                tracing::warn!(event="audio_service_retry",code=audio_code(&error),backoff,error=%last_error);
             }
         }
         let deadline = Instant::now() + Duration::from_millis(backoff);

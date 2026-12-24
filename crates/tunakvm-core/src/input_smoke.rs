@@ -5,6 +5,13 @@ use tunakvm_protocol::capability::Codec;
 
 #[test]
 fn android_sink_needs_live_ui_even_when_quic_stays_online() -> Result<()> {
+    with_android(false)
+}
+#[test]
+fn android_clipboard_and_audio_over_real_quic() -> Result<()> {
+    with_android(true)
+}
+fn with_android(media: bool) -> Result<()> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -33,6 +40,7 @@ fn android_sink_needs_live_ui_even_when_quic_stays_online() -> Result<()> {
         );
         tokio::spawn(app.clone().network(ep));
         let (tx, mut rx) = mpsc::unbounded_channel();
+        let (data_tx, mut data_rx) = mpsc::unbounded_channel();
         let client = Client::start(
             &rt,
             ClientConfig {
@@ -51,9 +59,108 @@ fn android_sink_needs_live_ui_even_when_quic_stays_online() -> Result<()> {
             Arc::new(move |v| {
                 let _ = tx.send(v);
             }),
-            Arc::new(|_, _| Ok(())),
+            Arc::new(move |mime, bytes| {
+                data_tx.send((mime.to_owned(), bytes))?;
+                Ok(())
+            }),
         )?;
         wait_until(|| app.is_peer_connected(&id)).await?;
+        if media {
+            use tunakvm_platform::services::{
+                AudioFrame, ClipboardOffer, ClipboardService, ClipboardSnapshot, ReadAt,
+            };
+            struct Sink(mpsc::UnboundedSender<Vec<u8>>);
+            impl ClipboardService for Sink {
+                fn publish(&self, offer: ClipboardOffer, reader: Arc<dyn ReadAt>) -> Result<()> {
+                    let f = &offer.formats[0];
+                    self.0.send(reader.read_at(f.id, 0, f.size as u32)?)?;
+                    Ok(())
+                }
+                fn stop(&self) -> Result<()> {
+                    Ok(())
+                }
+                fn clear_cache(&self) -> Result<()> {
+                    Ok(())
+                }
+            }
+            let (sink, mut received) = mpsc::unbounded_channel();
+            assert!(app.clipboard.service.set(Arc::new(Sink(sink))).is_ok());
+            let text = "中文🎵\r\n".repeat(512);
+            let wide: Vec<u8> = text
+                .encode_utf16()
+                .chain(Some(0))
+                .flat_map(u16::to_le_bytes)
+                .collect();
+            client
+                .control
+                .send(Command::Clipboard {
+                    mime: "text/plain".into(),
+                    bytes: text.as_bytes().to_vec(),
+                })
+                .await
+                .unwrap();
+            let timeout = Duration::from_secs(5);
+            assert_eq!(
+                tokio::time::timeout(timeout, received.recv())
+                    .await?
+                    .unwrap(),
+                wide
+            );
+            client
+                .control
+                .send(Command::Audio {
+                    send: false,
+                    receive: true,
+                })
+                .await
+                .unwrap();
+            tokio::time::timeout(timeout, async {
+                let (mut ack, mut audio) = (false, false);
+                while !(ack && audio) {
+                    let event = rx.recv().await.unwrap();
+                    ack |= event["event"] == "clipboard.applied";
+                    audio |= event["event"] == "audio.settings";
+                }
+            })
+            .await?;
+            let (clips, clip_rx) = mpsc::channel(1);
+            let exports = tokio::spawn(app.clone().clipboard_events(clip_rx));
+            clips
+                .send(ClipboardSnapshot {
+                    roots: vec![],
+                    formats: vec![("CF_UNICODETEXT".into(), wide)],
+                })
+                .await?;
+            assert_eq!(
+                tokio::time::timeout(timeout, data_rx.recv())
+                    .await?
+                    .unwrap(),
+                ("text/plain".into(), text.into_bytes())
+            );
+            exports.abort();
+            app.audio.settings.lock().unwrap().send_enabled = true;
+            let (send, frames) = mpsc::channel(4);
+            let task = tokio::spawn(app.clone().audio_events(frames));
+            for (epoch, seq, level) in [(1, 30000, 0.), (2, 1, 0.5)] {
+                send.send(AudioFrame {
+                    stream: 1,
+                    epoch,
+                    seq,
+                    timestamp_us: 1,
+                    samples: vec![level; 480],
+                })
+                .await?;
+                let (mime, pcm) = tokio::time::timeout(timeout, data_rx.recv())
+                    .await?
+                    .unwrap();
+                assert!(mime.starts_with("audio/pcm"));
+                assert_eq!(pcm.len(), 960);
+                assert_eq!(pcm.iter().all(|x| *x == 0), level == 0.);
+            }
+            task.abort();
+            client.stop();
+            return Ok(());
+        }
         app.switch(&id)?;
         let next = |mut receiver: mpsc::UnboundedReceiver<Value>| async move {
             while let Some(event) = receiver.recv().await {

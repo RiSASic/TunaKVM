@@ -191,10 +191,12 @@ impl Native {
         );
         self.commands
             .try_send(NativeCommand { action, generation })
-            .map_err(|_| anyhow::anyhow!("injection queue full or closed"))
+            .map_err(|_| {self.safety.overflows.fetch_add(1,Ordering::Relaxed);anyhow::anyhow!("injection queue full or closed")})
     }
     fn emit(&self, event: DesktopEvent) {
+        self.safety.high_water.fetch_max(self.events.max_capacity()-self.events.capacity(),Ordering::Relaxed);
         if self.events.try_send(event).is_err() {
+            self.safety.overflows.fetch_add(1,Ordering::Relaxed);
             self.revoke();
         }
     }

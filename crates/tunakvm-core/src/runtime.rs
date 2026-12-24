@@ -784,9 +784,11 @@ impl App {
     // Serialize capture changes with lease ownership, including disconnect cleanup.
     fn release_locked(&self, s: &mut State, reason: &str, notify_receiver: bool) -> Result<()> {
         // Invalidate native interception before attempting any peer notification.
+        let started=Instant::now();
         let forwarding = self.platform.set_forwarding(false);
-        if s.lease.take().is_some() {
-            tracing::info!(event="input_release", reason, epoch=s.lease_epoch);
+        if let Some(lease)=s.lease.take() {
+            let age_ms=started.saturating_duration_since(lease.deadline-tunakvm_protocol::lease::TTL).as_millis() as u64;
+            tracing::info!(event="input_release", reason, epoch=s.lease_epoch,age_ms,granted=lease.granted(),unclip_us=started.elapsed().as_micros() as u64);
         }
         if let Some((id, epoch)) = s.focus.take().or_else(|| s.pending_focus.take()) {
             if let Some(p) = s.peers.get(&id) {
@@ -1607,6 +1609,7 @@ impl App {
             Control::ClipboardAck { generation } => {
                 if let Some((id, at)) = self.clipboard.sent.lock().unwrap().as_ref() {
                     if *id == generation {
+                        tracing::info!(event="clipboard_ack",rtt_ms=at.elapsed().as_millis() as u64);
                         *self.clipboard.ack_ms.lock().unwrap() =
                             Some(at.elapsed().as_secs_f64() * 1000.);
                     }

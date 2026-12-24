@@ -1,6 +1,7 @@
 //! Three independent loops: Win32 callbacks, ordered injection and fail-open
 //! supervision. No callback takes a mutex or waits for an executor.
 use super::*;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
 use windows::Win32::System::StationsAndDesktops::*;
 
@@ -17,7 +18,7 @@ pub(super) struct Safety {
     pub installed: AtomicBool,
     pub dirty: AtomicBool,
     pub locked: AtomicBool,
-    pub cleanup_pending:AtomicBool,
+    pub cleanup_pending: AtomicBool,
     pub stop: AtomicBool,
     pub hook_alive: AtomicU64,
     inject_alive: AtomicU64,
@@ -26,6 +27,9 @@ pub(super) struct Safety {
     moved: AtomicBool,
     third_party: AtomicU64,
     peak_us: AtomicU64,
+    bins: [AtomicU64; 8],
+    pub overflows: AtomicU64,
+    pub high_water: AtomicUsize,
     debug: AtomicU64,
 }
 impl Safety {
@@ -86,8 +90,8 @@ impl Drop for WorkerGuard<'_> {
     fn drop(&mut self) {
         self.0.latched.store(true, Release);
         self.0.revoke();
-        if thread::panicking() && unsafe{GetCurrentThreadId()}==self.0.injector.load(Acquire) {
-            let _=self.0.ledger.recover();
+        if thread::panicking() && unsafe { GetCurrentThreadId() } == self.0.injector.load(Acquire) {
+            let _ = self.0.ledger.recover();
         }
         let _ = self.0.events.try_send(DesktopEvent::Emergency);
     }
@@ -206,13 +210,13 @@ impl Native {
                         let current = n.input_generation();
                         if generation != current || cleanup {
                             generation = current;
-                            let failed=n.release().is_err();
-                            n.safety.cleanup_pending.store(failed,Release);
+                            let failed = n.release().is_err();
+                            n.safety.cleanup_pending.store(failed, Release);
                             if failed && !cleanup {
                                 n.revoke();
-                                tracing::warn!(event="input_cleanup_retry");
+                                tracing::warn!(event = "input_cleanup_retry");
                             }
-                            cleanup=failed;
+                            cleanup = failed;
                             edges = EdgeDetector::default();
                             if cleanup {
                                 n.blocked.store(true, Release);
@@ -298,6 +302,33 @@ impl Native {
                         }
                         if now >= next_log {
                             let peak_us = s.peak_us.swap(0, AcqRel);
+                            let bins = s.bins.each_ref().map(|x| x.swap(0, Relaxed));
+                            let samples = bins.iter().sum::<u64>();
+                            let overflows = s.overflows.swap(0, Relaxed);
+                            let queued = s.high_water.swap(0, Relaxed);
+                            if samples > 0 || overflows > 0 || queued > 0 {
+                                let mut acc = 0;
+                                let index = bins
+                                    .iter()
+                                    .position(|v| {
+                                        acc += v;
+                                        acc * 100 >= samples * 99
+                                    })
+                                    .unwrap_or(7);
+                                let p99_upper_us = if samples == 0 {
+                                    0
+                                } else {
+                                    [2, 5, 10, 25, 100, 500, 1000, peak_us][index]
+                                };
+                                tracing::info!(
+                                    event = "hook_health",
+                                    peak_us,
+                                    p99_upper_us,
+                                    samples,
+                                    overflows,
+                                    queued
+                                );
+                            }
                             if peak_us > 1000 {
                                 tracing::warn!(event = "slow_hook", peak_us);
                             }
@@ -440,13 +471,17 @@ impl EdgeDetector {
             .candidate
             .is_some_and(|(_, at)| now.duration_since(at) >= n.dwell)
         {
-            let axis=if i<2{1}else{0};
-            let pos=if i<2{p.y}else{p.x};
-            let (lo,hi)=if let Some(rect)=bounds{(rect[axis],rect[axis+2])}else{
-                (topology.iter().map(|m|m.rect[axis]).min().unwrap_or(0),
-                 topology.iter().map(|m|m.rect[axis+2]).max().unwrap_or(1))
+            let axis = if i < 2 { 1 } else { 0 };
+            let pos = if i < 2 { p.y } else { p.x };
+            let (lo, hi) = if let Some(rect) = bounds {
+                (rect[axis], rect[axis + 2])
+            } else {
+                (
+                    topology.iter().map(|m| m.rect[axis]).min().unwrap_or(0),
+                    topology.iter().map(|m| m.rect[axis + 2]).max().unwrap_or(1),
+                )
             };
-            let fraction=(pos-lo) as f64/(hi-lo-1).max(1) as f64;
+            let fraction = (pos - lo) as f64 / (hi - lo - 1).max(1) as f64;
             self.reset();
             n.emit(DesktopEvent::NativeEdge {
                 generation,
@@ -461,9 +496,10 @@ impl EdgeDetector {
 struct Sample<'a>(&'a Safety, Instant);
 impl Drop for Sample<'_> {
     fn drop(&mut self) {
-        self.0
-            .peak_us
-            .fetch_max(self.1.elapsed().as_micros() as u64, Relaxed);
+        let us = self.1.elapsed().as_micros() as u64;
+        let i = [2, 5, 10, 25, 100, 500, 1000].partition_point(|&x| x < us);
+        self.0.bins[i].fetch_add(1, Relaxed);
+        self.0.peak_us.fetch_max(us, Relaxed);
     }
 }
 // Return true only when the callback deliberately consumes a physical event.
@@ -574,7 +610,12 @@ fn physical_key(n: &Native, k: &KBDLLHOOKSTRUCT, msg: u32) -> bool {
             n.safety.physical.fetch_and(!(1 << i), Release);
         }
     }
-    if down && ctrl && alt && vk == VK_F12.0 && (n.safety.requested.load(Acquire) || n.safety.receiving.load(Acquire)) {
+    if down
+        && ctrl
+        && alt
+        && vk == VK_F12.0
+        && (n.safety.requested.load(Acquire) || n.safety.receiving.load(Acquire))
+    {
         n.escape();
         return true;
     }

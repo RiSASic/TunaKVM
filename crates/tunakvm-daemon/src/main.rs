@@ -1,4 +1,6 @@
 #[cfg(windows)]
+mod diagnostics;
+#[cfg(windows)]
 use anyhow::Context;
 use anyhow::Result;
 #[cfg(windows)]
@@ -38,7 +40,11 @@ fn main() -> Result<()> {
         .unwrap_or_else(|_| "info".into())
         .parse::<tracing_subscriber::filter::Targets>()
         .context("RUST_LOG module filter")?;
-    tracing_subscriber::registry()
+    let (health,_health_guard)=match diagnostics::open(){
+        Ok((layer,guard))=>(Some(layer),Some(guard)),
+        Err(error)=>{eprintln!("health log unavailable: {error}");(None,None)}
+    };
+    tracing_subscriber::registry().with(health)
         .with(
             tracing_subscriber::fmt::layer()
                 .json()
@@ -131,6 +137,7 @@ async fn run(
         }
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
+    tracing::info!(event="watchdog_ready");
     let listener = PipeListener::new()?;
     let (stop, _) = tokio::sync::watch::channel(false);
     let app = tunakvm_core::runtime::App::new(
