@@ -114,6 +114,7 @@ pub fn is_dial_initiator(local_fingerprint: &str, peer_fingerprint: &str) -> boo
 }
 
 struct PeerState {
+    outbound: bool,
     session_token: u64,
     capabilities: tunakvm_protocol::capability::Capabilities,
     connection: quinn::Connection,
@@ -485,7 +486,7 @@ impl App {
         tokio::spawn(async move {
             const INITIATOR_INTERVAL: Duration = Duration::from_millis(1500);
             use crate::endpoints::MAX_RETRY_DELAY;
-            const RESPONDER_PROBE_INITIAL: Duration = Duration::from_secs(3);
+            const RESPONDER_PROBE_INITIAL: Duration = Duration::from_millis(800);
 
             let is_initiator = is_dial_initiator(&a.node_id, &peer.fingerprint);
             let mut route = 0usize;
@@ -514,25 +515,16 @@ impl App {
                 // Stagger simultaneous online notifications so peers do not replace each other’s session.
                 let server_online = a.server.routes.lock().unwrap().get(&peer.fingerprint)
                     .is_some_and(|r| r.online && !r.addresses.is_empty());
-                let grace = if server_online { Duration::from_millis(500) } else { MAX_RETRY_DELAY };
+                // A blocked inbound UDP path should not cost the full offline retry cap.
+                // A wakeup recomputes the remaining grace rather than opening parallel dials.
+                let grace = Duration::from_millis(if server_online { 500 } else { 750 });
                 if !is_initiator && since.elapsed() < grace {
-                    let remaining = grace.saturating_sub(since.elapsed());
-                    let wait = remaining.min(Duration::from_millis(500));
-                    let mut woke_by_event = false;
                     tokio::select! {
                         _ = stop.changed() => break,
-                        _ = a.reconnect_notify.notified() => {
-                            // Only break grace early if already offline for > 1.5s and
-                            // an OS wake/network event explicitly asked for immediate retry.
-                            if since.elapsed() >= Duration::from_millis(1500) {
-                                woke_by_event = true;
-                            }
-                        }
-                        _ = tokio::time::sleep(wait) => {}
+                        _ = a.reconnect_notify.notified() => {},
+                        _ = tokio::time::sleep(grace.saturating_sub(since.elapsed())) => {}
                     }
-                    if !woke_by_event {
-                        continue;
-                    }
+                    continue;
                 }
 
                 // Double-check before dialing in case an inbound connection arrived.
@@ -551,6 +543,7 @@ impl App {
                     continue;
                 }
                 let address = crate::endpoints::next_address(&addresses, &mut route);
+                let mut established_at=None;
                 let attempt_started = Instant::now();
                 let result = async {
                     // Quinn clones retain their default client config across trust reloads.
@@ -558,6 +551,7 @@ impl App {
                         .map(|ctx| ctx.endpoint.clone()).unwrap_or_else(|| e.clone());
                     let c = crate::endpoints::dial_pinned(&e, address, &peer.fingerprint).await?;
                     route = 0;
+                    established_at=Some(Instant::now());
                     a.clone().connection(c, true).await
                 }
                 .await;
@@ -580,6 +574,13 @@ impl App {
 
                 // If a session died immediately (<1s), enforce full backoff without 0ms wake-burst
                 // to prevent rapid reconnect flapping in the UI.
+                if let Some(at)=established_at {
+                    offline_since=None;
+                    responder_backoff=RESPONDER_PROBE_INITIAL;
+                    if at.elapsed()>=Duration::from_secs(1) {
+                        continue;
+                    }
+                }
                 let short_lived = attempt_started.elapsed() < Duration::from_secs(1);
                 let sleep_dur = if is_initiator {
                     INITIATOR_INTERVAL
@@ -1318,6 +1319,18 @@ impl App {
             let _change = change.lock().unwrap();
             token = self.session_counter.fetch_add(1, Ordering::SeqCst);
             let mut s = self.state.lock().unwrap();
+            // Crossed handshakes can complete in opposite orders. Both sides retain
+            // the connection opened by the elected initiator. A genuine same-direction
+            // replacement or a restart after the handshake window still preempts.
+            if s.peers.get(&peer).is_some_and(|old| {
+                old.live() && old.outbound != outbound
+                    && old.connected_at.elapsed() < Duration::from_secs(1)
+                    && outbound != is_dial_initiator(&self.node_id,&peer)
+            }) {
+                connection.close(3u32.into(), b"duplicate crossed handshake");
+                tracing::info!(event="session_duplicate_skipped",token);
+                return Ok(());
+            }
             if s.owns_input(&peer) {
                 let _ = self.release_locked(&mut s, "session_replaced", true);
             }
@@ -1338,6 +1351,7 @@ impl App {
             s.peers.insert(
                 peer.clone(),
                 PeerState {
+                    outbound,
                     session_token: token,
                     capabilities,
                     connection: connection.clone(),
