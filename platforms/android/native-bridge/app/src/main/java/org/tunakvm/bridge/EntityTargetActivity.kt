@@ -179,7 +179,7 @@ class EntityTargetActivity : Activity(), NativeBridge.Callback {
             .put("receive_input_only", true)
             .put("input_sink", true)
         runCatching {
-            client = NativeBridge.connect(cfg.toString(), this)
+            client = FeatureSession.connect(cfg.toString(), this)
             networkCallback = NetworkDiscoveryHelper.registerNetworkCallback(this) {
                 if (client != 0L) NativeBridge.reconnectNow(client)
             }
@@ -193,7 +193,7 @@ class EntityTargetActivity : Activity(), NativeBridge.Callback {
         NetworkDiscoveryHelper.unregisterNetworkCallback(this, networkCallback)
         networkCallback = null
         if (client != 0L) {
-            NativeBridge.disconnect(client)
+            FeatureSession.disconnect(client)
             client = 0L
         }
         TunaKvmForegroundService.stop(this)
@@ -205,7 +205,7 @@ class EntityTargetActivity : Activity(), NativeBridge.Callback {
         NetworkDiscoveryHelper.unregisterNetworkCallback(this, networkCallback)
         networkCallback = null
         if (client != 0L) {
-            NativeBridge.disconnect(client)
+            FeatureSession.disconnect(client)
             client = 0L
         }
         TunaKvmForegroundService.stop(this)

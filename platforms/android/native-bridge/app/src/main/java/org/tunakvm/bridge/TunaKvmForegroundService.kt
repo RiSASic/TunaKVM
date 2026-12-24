@@ -39,10 +39,28 @@ class TunaKvmForegroundService : Service() {
         }
 
         fun stop(context: Context) {
+            if (EntityControlManager.wanted(context) || MediaBridgeManager.isAnyActive()) return
             context.stopService(Intent(context, TunaKvmForegroundService::class.java))
         }
     }
 
+    private val main = android.os.Handler(android.os.Looper.getMainLooper())
+    private val networkChanged = Runnable { EntityControlManager.networkChanged() }
+    private val callback = object:android.net.ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network:android.net.Network) {
+            main.removeCallbacks(networkChanged)
+            main.postDelayed(networkChanged,250)
+        }
+    }
+    override fun onCreate() {
+        super.onCreate()
+        getSystemService(android.net.ConnectivityManager::class.java).registerDefaultNetworkCallback(callback)
+    }
+    override fun onDestroy() {
+        runCatching { getSystemService(android.net.ConnectivityManager::class.java).unregisterNetworkCallback(callback) }
+        main.removeCallbacks(networkChanged)
+        super.onDestroy()
+    }
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -97,7 +115,7 @@ class TunaKvmForegroundService : Service() {
             .build()
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            var svcType = ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC or
+            var svcType = ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
             if (withMic && checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
                 svcType = svcType or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
@@ -105,6 +123,10 @@ class TunaKvmForegroundService : Service() {
             startForeground(NOTIFICATION_ID, notification, svcType)
         } else {
             startForeground(NOTIFICATION_ID, notification)
+        }
+        if (intent == null) {
+            EntityControlManager.restore(this)
+            if (!EntityControlManager.wanted(this)) { stopSelf(); return START_NOT_STICKY }
         }
         return START_STICKY
     }

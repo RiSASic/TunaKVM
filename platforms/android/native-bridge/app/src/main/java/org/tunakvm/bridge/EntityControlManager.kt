@@ -26,7 +26,31 @@ object EntityControlManager : NativeBridge.Callback {
         private set
 
     private var client: Long = 0L
-    private var generation=0L
+    private val state = OnlineState()
+    private var visible = false
+    private fun prefs(ctx: Context) = ctx.getSharedPreferences("online_v1", Context.MODE_PRIVATE)
+    fun wanted(ctx:Context) = prefs(ctx).contains("target")
+    private val retry = Runnable { appContext?.let { restore(it) } }
+    fun foreground(active: Boolean) {
+        visible = active
+        input.foreground(active)
+        if (active) networkChanged()
+    }
+    fun networkChanged() {
+        if (state.shouldReconnect(connected) && client != 0L) NativeBridge.reconnectNow(client)
+        else if (!enabled) appContext?.let { restore(it) }
+    }
+    fun restore(context: Context) {
+        val id = prefs(context).getString("target", null) ?: return
+        if (enabled || FeatureSession.busy()) return
+        HostStore.list(context).firstOrNull { it.fingerprint == id }?.let { start(context,it) }
+    }
+    fun share(target: String): Long = if (enabled && hostFingerprint == target) client else 0L
+    fun suspendForFeature() {
+        val ctx = appContext ?: return
+        if (enabled) stop(ctx, false)
+    }
+    fun resumeAfterFeature() { mainHandler.post { appContext?.let { restore(it) } } }
     private var appContext: Context? = null
     private val input = EntityInputLease { client }
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -52,14 +76,17 @@ object EntityControlManager : NativeBridge.Callback {
 
     @Synchronized
     fun start(context: Context, host: SavedHost): Boolean {
-        stop(context)
-        if (MediaBridgeManager.isAnyActive()) {
+        if (enabled && host.fingerprint == hostFingerprint) return true
+        if (MediaBridgeManager.isAnyActive() || FeatureSession.busy()) {
             statusMessage="请先停止独立媒体通道再开启键鼠控制"
             notifyChanged()
             return false
         }
-        DisplayPeer.close()
-        input.foreground(true)
+        mainHandler.removeCallbacks(retry)
+        if (enabled) stop(context, false)
+        state.select(host.fingerprint)
+        prefs(context).edit().putString("target",host.fingerprint).commit()
+        input.foreground(visible)
         val app = context.applicationContext
         appContext = app
         hostAlias = host.alias
@@ -80,16 +107,24 @@ object EntityControlManager : NativeBridge.Callback {
             .put("input_sink", true)
 
         val handle = runCatching {
-            val ticket=generation
+            val ticket=state.ticket
             NativeBridge.connect(cfg.toString(), object: NativeBridge.Callback by this {
+                override fun onData(mime: String, bytes: ByteArray) {
+                    if (!state.accepts(ticket)) return
+                    if (mime.startsWith("audio/pcm")) MediaBridgeManager.onData(mime,bytes)
+                    else receive(ticket,mime,bytes)
+                }
                 override fun onState(json: String) {
-                    mainHandler.post { if (ticket==generation && enabled) consumeState(json) }
+                    mainHandler.post { if (state.accepts(ticket) && enabled) consumeState(json) }
                 }
             })
         }.getOrDefault(0L)
 
         if (handle == 0L) {
-            statusMessage = "启动控制通道失败"
+            state.select("")
+            mainHandler.postDelayed(retry, 15000)
+            TunaKvmForegroundService.start(app,host.alias,"连接初始化失败，正在重试")
+            statusMessage = "连接初始化失败，正在重试"
             enabled = false
             notifyChanged()
             return false
@@ -98,14 +133,17 @@ object EntityControlManager : NativeBridge.Callback {
         client = handle
         enabled = true
         statusMessage = "正在等待 ${host.alias} 建立控制连接…"
-        TunaKvmForegroundService.start(app, host.alias, "允许 ${host.alias} 键鼠控制本平板")
+        TunaKvmForegroundService.start(app, host.alias, "已上线 · 网络恢复后自动重连")
         notifyChanged()
         return true
     }
 
     @Synchronized
-    fun stop(context: Context) {
-        generation++
+    fun stop(context: Context, forget: Boolean = true) {
+        mainHandler.removeCallbacks(retry)
+        if (forget) prefs(context).edit().remove("target").commit()
+        if (MediaBridgeManager.isAnyActive() && enabled) MediaBridgeManager.stopAll(context)
+        state.select("")
         input.foreground(false)
         val handle = client
         client = 0L
@@ -116,16 +154,18 @@ object EntityControlManager : NativeBridge.Callback {
             runCatching { NativeBridge.disconnect(handle) }
         }
         TunaKvmAccessibilityService.instance?.hideCursor()
-        if (!MediaBridgeManager.isAnyActive()) {
+        if (forget && !MediaBridgeManager.isAnyActive()) {
             TunaKvmForegroundService.stop(context.applicationContext)
         }
         notifyChanged()
     }
 
-    override fun onData(mime: String, bytes: ByteArray) {
+    override fun onData(mime: String, bytes: ByteArray) = receive(state.ticket,mime,bytes)
+    private fun receive(ticket:Long,mime:String,bytes:ByteArray) {
         if (mime == "text/plain") {
             val ctx = appContext ?: return
             mainHandler.post {
+                if (!state.accepts(ticket)) return@post
                 runCatching {
                     (ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager)
                         .setPrimaryClip(ClipData.newPlainText("TunaKVM", bytes.toString(Charsets.UTF_8)))
@@ -144,6 +184,7 @@ object EntityControlManager : NativeBridge.Callback {
             return
         }
         val obj = runCatching { JSONObject(json) }.getOrNull() ?: return
+        if (MediaBridgeManager.isAnyActive()) MediaBridgeManager.onState(json)
         val st = obj.optString("state")
         if (st == "connected") {
             connected = true
@@ -188,6 +229,8 @@ object MediaBridgeManager : NativeBridge.Callback {
         private set
 
     private var client: Long = 0L
+    private var borrowed=false
+    private var targetId=""
     private val audio = TouchpadAudio()
     private val mainHandler = Handler(Looper.getMainLooper())
     private val listeners = CopyOnWriteArrayList<() -> Unit>()
@@ -214,12 +257,18 @@ object MediaBridgeManager : NativeBridge.Callback {
 
     @Synchronized
     private fun ensureClient(context: Context, host: SavedHost): Boolean {
+        if (client != 0L && targetId == host.fingerprint) return true
         if (EntityControlManager.enabled) {
-            statusText="请先关闭实体键鼠控制通道"
-            notifyChanged()
-            return false
+            val shared = EntityControlManager.share(host.fingerprint)
+            if (shared == 0L) { statusText="请先切换上线目标"; notifyChanged(); return false }
+            borrowed=true
+            client=shared
+            targetId=host.fingerprint
+            targetAlias=host.alias
+            return true
         }
-        if (client != 0L && targetAlias == host.alias) return true
+        if (FeatureSession.busy()) return false
+        targetId=host.fingerprint
         if (client != 0L) {
             runCatching { NativeBridge.disconnect(client) }
             client = 0L
@@ -312,7 +361,10 @@ object MediaBridgeManager : NativeBridge.Callback {
         speakerActive = false
         val handle = client
         client = 0L
-        if (handle != 0L) runCatching { NativeBridge.disconnect(handle) }
+        if (handle != 0L) runCatching {
+            if (borrowed) NativeBridge.setAudio(handle,false,false) else NativeBridge.disconnect(handle)
+        }
+        borrowed=false
         statusText = "待机"
         if (!EntityControlManager.enabled) {
             TunaKvmForegroundService.stop(context.applicationContext)

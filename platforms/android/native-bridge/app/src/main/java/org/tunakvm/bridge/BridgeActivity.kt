@@ -53,7 +53,7 @@ class BridgeActivity : Activity(), SurfaceHolder.Callback, NativeBridge.Callback
     override fun surfaceCreated(holder: SurfaceHolder) {
         config?.let {
             val nativeConfig = JSONObject(it.toString()).apply { remove("decoder_name") }
-            runCatching { client = NativeBridge.connect(nativeConfig.toString(), this) }
+            runCatching { client = FeatureSession.connect(nativeConfig.toString(), this) }
                 .onFailure { error -> Log.e("TunaKVM", "native connect failed", error) }
         }
     }
@@ -62,7 +62,7 @@ class BridgeActivity : Activity(), SurfaceHolder.Callback, NativeBridge.Callback
     private fun send(frame: JSONObject) { if (client != 0L) NativeBridge.sendInput(client, frame.toString()) }
     private fun reclaim() {
         videoAllowed = false
-        if (client != 0L) { runCatching { send(JSONObject().put("type", "INPUT_RELEASE_ALL")) }; NativeBridge.disconnect(client); client = 0L }
+        if (client != 0L) { runCatching { send(JSONObject().put("type", "INPUT_RELEASE_ALL")) }; FeatureSession.disconnect(client); client = 0L }
         synchronized(codecLock) { decoder?.let { runCatching { it.stop() }; it.release() }; decoder = null; decoderMime = null }
         synchronized(audioLock) { audioTrack?.let { runCatching { it.stop() }; it.release() }; audioTrack = null }
         Log.i("TunaKVM", JSONObject().put("event", "reclaimed").put("rendered", rendered).toString())

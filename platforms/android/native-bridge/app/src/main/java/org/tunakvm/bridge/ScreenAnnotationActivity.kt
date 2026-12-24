@@ -264,7 +264,7 @@ class ScreenAnnotationActivity : Activity(), NativeBridge.Callback {
                 .toString()
             var errMsg: String? = null
             val handle = try {
-                NativeBridge.connect(cfg, this)
+                FeatureSession.connect(cfg, this)
             } catch (t: Throwable) {
                 errMsg = t.message ?: t.javaClass.simpleName
                 0L
@@ -282,14 +282,14 @@ class ScreenAnnotationActivity : Activity(), NativeBridge.Callback {
     private fun disconnectAndFinish() {
         val c = client
         client = 0L
-        if (c != 0L) Thread { runCatching { NativeBridge.disconnect(c) } }.start()
+        if (c != 0L) Thread { runCatching { FeatureSession.disconnect(c) } }.start()
         finish()
     }
 
     override fun onDestroy() {
         val c = client
         client = 0L
-        if (c != 0L) Thread { runCatching { NativeBridge.disconnect(c) } }.start()
+        if (c != 0L) Thread { runCatching { FeatureSession.disconnect(c) } }.start()
         super.onDestroy()
     }
 

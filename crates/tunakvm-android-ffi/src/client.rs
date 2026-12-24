@@ -107,11 +107,11 @@ pub fn classify_error(err: &anyhow::Error) -> (&'static str, String) {
 impl Client {
     pub fn stop(&self) {
         let _ = self.stop.send(true);
-        self.reconnect_notify.notify_waiters();
+        self.reconnect_notify.notify_one();
     }
 
     pub fn trigger_reconnect(&self) {
-        self.reconnect_notify.notify_waiters();
+        self.reconnect_notify.notify_one();
     }
 
     pub fn start(
@@ -166,10 +166,12 @@ impl Client {
                     routes.push(*addr);
                 }
             }
+            let mut failures=0u32;
             let mut index = 0;
             loop {
                 c.address = routes[index];
                 state(json!({"state":"connecting","address":c.address.to_string()}));
+                let started=tokio::time::Instant::now();
                 let result = tokio::select! {
                     _ = stopped.changed() => break,
                     _ = wait_deadline(deadline) => break,
@@ -179,6 +181,11 @@ impl Client {
                 // Always release input state on disconnect so no keys remain stuck.
                 gate.store(0, std::sync::atomic::Ordering::Release);
                 while rx.try_recv().is_ok() {}
+                while commands.try_recv().is_ok() {}
+                if started.elapsed()>=Duration::from_secs(30){failures=0}
+                let jitter=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().subsec_nanos()%401;
+                let delay=retry_delay(failures,jitter);
+                failures=failures.saturating_add(1);
                 let (stage, error_detail) = match result {
                     Ok(()) => ("disconnected", None),
                     Err(e) => {
@@ -194,8 +201,8 @@ impl Client {
                 tokio::select! {
                     _ = stopped.changed() => break,
                     _ = wait_deadline(deadline) => break,
-                    _ = notify.notified() => {},
-                    _ = tokio::time::sleep(Duration::from_millis(1500)) => {}
+                    _ = notify.notified() => {failures=0;},
+                    _ = tokio::time::sleep(delay) => {}
                 }
             }
             gate.store(0, std::sync::atomic::Ordering::Release);
@@ -236,6 +243,11 @@ async fn session(
         peer_fingerprint(&connection)? == fingerprint(trusted),
         "tls_cert_failed: pinned peer mismatch"
     );
+    struct CloseOnCancel(quinn::Connection);
+    impl Drop for CloseOnCancel {
+        fn drop(&mut self){self.0.close(0u32.into(), b"offline");}
+    }
+    let _close=CloseOnCancel(connection.clone());
     let (mut writer, mut reader) = tokio::time::timeout(Duration::from_secs(2), connection.open_bi())
         .await
         .map_err(|_| anyhow::anyhow!("session_failed: open control stream timed out"))??;
@@ -474,7 +486,7 @@ async fn session(
                     }
                 },
                 _=tick.tick()=>{
-                    ensure!(last.elapsed()<Duration::from_millis(2500),"host heartbeat timeout");
+                    ensure!(last.elapsed()<Duration::from_millis(5000),"host heartbeat timeout");
                     write_frame(&mut writer,&json!({"type":"heartbeat","seq":sequence})).await?;sequence+=1;
                 },
                 changed=requested.changed()=>{
@@ -619,4 +631,15 @@ fn cache_roster(dir: &std::path::Path, local: &[u8], remote: &[u8], payload: Val
     std::fs::write(&tmp,serde_json::to_vec(&next)?)?;
     std::fs::rename(tmp,path)?;
     Ok(())
+}
+
+fn retry_delay(failures:u32,jitter:u32)->Duration {
+    Duration::from_millis(((1000u64<<failures.min(5))+u64::from(jitter)).min(30000))
+}
+#[test]
+fn retry_growth_and_cap(){
+    for (attempt,seconds) in [1,2,4,8,16,30,30].into_iter().enumerate(){
+        assert_eq!(retry_delay(attempt as u32,0),Duration::from_secs(seconds));
+    }
+    assert_eq!(retry_delay(u32::MAX,400),Duration::from_secs(30));
 }

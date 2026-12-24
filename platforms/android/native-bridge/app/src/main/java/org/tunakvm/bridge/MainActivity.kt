@@ -73,6 +73,8 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        EntityControlManager.foreground(true)
+        EntityControlManager.restore(this)
         EntityControlManager.addListener(stateListener)
         MediaBridgeManager.addListener(stateListener)
         renderActiveTab()
@@ -80,7 +82,7 @@ class MainActivity : Activity() {
 
     override fun onPause() {
         EntityControlManager.removeListener(stateListener)
-        if (EntityControlManager.enabled) EntityControlManager.stop(this)
+        EntityControlManager.foreground(false)
         MediaBridgeManager.removeListener(stateListener)
         super.onPause()
     }
@@ -327,18 +329,18 @@ class MainActivity : Activity() {
             }
             val info = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.VERTICAL }
             info.addView(TextView(this@MainActivity).apply {
-                text = "电脑控制本机"
+                text = "上线 / 离线"
                 textSize = 14f
                 typeface = Typeface.DEFAULT_BOLD
                 setTextColor(textPrimary)
             })
             val accOk = TunaKvmAccessibilityService.isRunning()
             val detail = when {
-                !accOk -> "需要开启无障碍服务后才能接收电脑键鼠控制"
+                !accOk -> "上线不需要无障碍，接收键鼠需开启无障碍"
                 EntityControlManager.enabled && EntityControlManager.connected ->
                     "运行中 · ${EntityControlManager.hostAlias} 可直接操控本机（已接收 ${EntityControlManager.injectedEvents} 事件，离开前台即释放）"
                 EntityControlManager.enabled -> EntityControlManager.statusMessage
-                else -> "仅前台允许控制，离开此页面所在应用即释放"
+                else -> "上线后自动重连，仅在前台接收控制"
             }
             info.addView(TextView(this@MainActivity).apply {
                 text = detail
@@ -349,15 +351,9 @@ class MainActivity : Activity() {
             row.addView(info, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
 
             val toggle = Switch(this@MainActivity).apply {
-                isChecked = EntityControlManager.enabled
+                isChecked = EntityControlManager.wanted(this@MainActivity)
                 setOnCheckedChangeListener { _, checked ->
                     if (checked) {
-                        if (!TunaKvmAccessibilityService.isRunning()) {
-                            isChecked = false
-                            statusMessage = "请先在「权限与设置」中开启无障碍服务"
-                            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-                            return@setOnCheckedChangeListener
-                        }
                         if (host == null) {
                             isChecked = false
                             statusMessage = "请先配对一台电脑"

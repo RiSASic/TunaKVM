@@ -352,6 +352,9 @@ class CameraBridgeActivity : Activity(), TextureView.SurfaceTextureListener {
     }
 
     private fun applyRepeatingParameters() {
+        try { configureRepeating() } catch (_: Exception) { closeCamera() }
+    }
+    private fun configureRepeating() {
         val session = captureSession ?: return
         val builder = previewRequestBuilder ?: return
         val chars = currentCharacteristics ?: return
@@ -392,9 +395,7 @@ class CameraBridgeActivity : Activity(), TextureView.SurfaceTextureListener {
             if (torchEnabled && hasFlash && !useFront) CaptureRequest.FLASH_MODE_TORCH else CaptureRequest.FLASH_MODE_OFF
         )
 
-        runCatching {
-            session.setRepeatingRequest(builder.build(), null, bgHandler)
-        }
+        session.setRepeatingRequest(builder.build(), null, bgHandler)
     }
 
     private fun triggerTapToFocus(viewX: Float, viewY: Float) {
@@ -507,7 +508,13 @@ class CameraBridgeActivity : Activity(), TextureView.SurfaceTextureListener {
         return picked
     }
 
+    private val lifetime = CameraLifetime()
+    private var ownedSurface: Surface? = null
     private fun openCameraIfReady() {
+        if (ownedSurface != null) return
+        try { openPreview() } catch (_: Exception) { closeCamera() }
+    }
+    private fun openPreview() {
         if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) return
         val st = textureView.surfaceTexture ?: return
         if (cameraDevice != null) return
@@ -563,10 +570,13 @@ class CameraBridgeActivity : Activity(), TextureView.SurfaceTextureListener {
             configureTransform(textureView.width, textureView.height)
         }
 
+        val ticket = lifetime.next()
         val previewSurface = Surface(st)
+        ownedSurface = previewSurface
         runCatching {
             mgr.openCamera(camId, object : CameraDevice.StateCallback() {
                 override fun onOpened(camera: CameraDevice) {
+                    lifetime.guard(ticket,{camera.close()},::closeCamera) {
                     cameraDevice = camera
                     val req = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
                         addTarget(previewSurface)
@@ -577,20 +587,29 @@ class CameraBridgeActivity : Activity(), TextureView.SurfaceTextureListener {
                     @Suppress("DEPRECATION")
                     camera.createCaptureSession(listOf(previewSurface), object : CameraCaptureSession.StateCallback() {
                         override fun onConfigured(session: CameraCaptureSession) {
+                            lifetime.guard(ticket,{session.close()},::closeCamera) {
                             captureSession = session
-                            applyRepeatingParameters()
+                            configureRepeating()
                             runOnUiThread {
                                 val lens = if (useFront) "前置" else "后置"
                                 topStatusText.text = "$lens · ${chosenSize.width}×${chosenSize.height} @ ${targetFps}fps → $hostAlias"
                             }
                         }
-                        override fun onConfigureFailed(session: CameraCaptureSession) {}
+                        }
+                        override fun onConfigureFailed(session: CameraCaptureSession) {
+                            runCatching { session.close() }
+                            lifetime.guard(ticket,{},::closeCamera,::closeCamera)
+                        }
                     }, bgHandler)
+                    }
                 }
-                override fun onDisconnected(camera: CameraDevice) { closeCamera() }
-                override fun onError(camera: CameraDevice, error: Int) { closeCamera() }
+                override fun onDisconnected(camera: CameraDevice) {
+                    runCatching { camera.close() }
+                    lifetime.guard(ticket,{},::closeCamera,::closeCamera)
+                }
+                override fun onError(camera: CameraDevice, error: Int) = onDisconnected(camera)
             }, bgHandler)
-        }
+        }.onFailure { closeCamera() }
     }
 
     private fun configureTransform(viewWidth: Int, viewHeight: Int) {
@@ -637,6 +656,9 @@ class CameraBridgeActivity : Activity(), TextureView.SurfaceTextureListener {
     }
 
     private fun closeCamera() {
+        lifetime.next()
+        runCatching { ownedSurface?.release() }
+        ownedSurface = null
         runCatching { captureSession?.close() }
         captureSession = null
         previewRequestBuilder = null

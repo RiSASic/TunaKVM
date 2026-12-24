@@ -25,7 +25,7 @@ internal class DisplayPeer private constructor(val cert: String, context: Contex
             current = null
             peer.main.removeCallbacks(peer.expire)
             peer.sink = null
-            NativeBridge.disconnect(peer.handle)
+            FeatureSession.disconnect(peer.handle)
             TunaKvmForegroundService.stop(peer.app)
         }
 
@@ -37,7 +37,7 @@ internal class DisplayPeer private constructor(val cert: String, context: Contex
             peer.displayRequested = true
             peer.sink = callback
             if (existing == null) {
-                peer.handle = NativeBridge.connect(config, peer)
+                peer.handle = FeatureSession.connect(config, peer)
                 check(peer.handle != 0L)
                 current = peer
             } else if (peer.online) {
@@ -57,7 +57,7 @@ internal class DisplayPeer private constructor(val cert: String, context: Contex
                 peer.spec = null
                 peer.stopDisplay()
             }
-            peer.main.postDelayed(peer.expire, 120_000)
+            if (rebuilding) peer.main.postDelayed(peer.expire, 120_000) else close()
         }
     }
 
