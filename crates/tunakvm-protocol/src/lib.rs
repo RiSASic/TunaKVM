@@ -20,6 +20,7 @@ pub mod annotation;
 pub mod capability;
 pub mod display;
 pub mod input;
+pub mod lease;
 pub mod media;
 pub mod temp_p2p;
 

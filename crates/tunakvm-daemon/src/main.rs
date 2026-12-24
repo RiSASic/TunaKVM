@@ -7,11 +7,17 @@ fn main() -> Result<()> {
     tunakvm_platform::windows::input::dpi_init()?;
     let mut args = std::env::args().skip(1);
     let (mut config, mut lifetime, mut test_rpc) = (None, None, false);
+    let mut debug_watchdog=None;
     while let Some(a) = args.next() {
         match a.as_str() {
             "--config" => config = Some(args.next().context("--config requires path")?),
             "--auto-exit-secs" => {
                 lifetime = Some(args.next().context("missing lifetime")?.parse::<u64>()?)
+            }
+            "--debug-watchdog-secs" => {
+                let seconds=args.next().context("missing watchdog duration")?.parse::<u64>()?;
+                anyhow::ensure!((1..=3600).contains(&seconds),"debug-watchdog-secs outside 1..3600");
+                debug_watchdog=Some(seconds);
             }
             "--enable-test-rpc" => test_rpc = true,
             _ => anyhow::bail!("unknown option {a}"),
@@ -45,13 +51,14 @@ fn main() -> Result<()> {
         .thread_stack_size(512 * 1024)
         .enable_all()
         .build()?
-        .block_on(run(config, lifetime, test_rpc))
+        .block_on(run(config, lifetime, test_rpc, debug_watchdog))
 }
 #[cfg(windows)]
 async fn run(
     config: tunakvm_core::config::Config,
     seconds: Option<u64>,
     test_rpc: bool,
+    debug_watchdog: Option<u64>,
 ) -> Result<()> {
     use tunakvm_platform::{
         traits::Desktop,
@@ -69,6 +76,7 @@ async fn run(
             .filter_map(|s| s.hotkey.clone())
             .collect(),
     )?;
+    if let Some(seconds)=debug_watchdog {native.debug_watchdog(seconds);}
     struct Guard(std::sync::Arc<Native>);
     impl Drop for Guard {
         fn drop(&mut self) {
@@ -210,23 +218,23 @@ async fn run(
         serde_json::to_value(app.capabilities()?)?,
         app.shutdown.subscribe(),
     ));
-    let events = tokio::spawn(app.clone().events(rx));
-    let network = tokio::spawn(app.clone().network(endpoint.clone()));
+    let mut events = tokio::spawn(app.clone().events(rx));
+    let mut network = tokio::spawn(app.clone().network(endpoint.clone()));
     spawn_windows_wake_and_net_monitors(app.clone());
     let mut ipc = tokio::spawn(tunakvm_core::ipc::serve(listener, app.clone()));
-    // Active capture is sampled at 1 ms; idle state uses a 250 ms safety/latch check.
+    // Active capture is sampled at 1 ms. The native lease watchdog also runs while idle.
     let motion_app = app.clone();
     let motion_native = native.clone();
-    let motion = tokio::spawn(async move {
+    let mut motion = tokio::spawn(async move {
         loop {
             if !motion_app.remote_active() {
                 motion_app.focus_notify.notified().await;
                 continue;
             }
             tokio::select! {_=tokio::time::sleep(std::time::Duration::from_millis(1))=>{},_=motion_app.focus_notify.notified()=>{continue;}}
-            if motion_native.status().emergency_latched {
+            if motion_native.disabled() {
                 let _ = motion_app.release("emergency_latch");
-                break;
+                continue;
             }
             let (dx, dy) = motion_native.take_motion();
             if dx != 0 || dy != 0 {
@@ -305,6 +313,9 @@ async fn run(
         r=&mut ipc=>match r {Ok(Ok(()))=>None,Ok(Err(e))=>Some(e),Err(e)=>Some(e.into())},
         _=stop.changed()=>None,
         r=watchdog_liveness=>r.err(),
+        r=&mut events=>Some(anyhow::anyhow!("desktop event worker stopped: {r:?}")),
+        r=&mut network=>Some(anyhow::anyhow!("network worker stopped: {r:?}")),
+        r=&mut motion=>Some(anyhow::anyhow!("motion worker stopped: {r:?}")),
     };
 
     app.stopping

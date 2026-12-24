@@ -98,6 +98,10 @@ pub struct DesktopStatus {
     pub emergency_latched: bool,
 }
 pub trait Desktop: Send + Sync {
+    fn input_generation(&self) -> u64 { 0 }
+    fn input_ready(&self) -> bool { !self.status().emergency_latched }
+    fn input_routes(&self, _available: bool) {}
+    fn arm_input(&self, _generation: u64, _deadline: std::time::Instant, _receiving: bool) -> Result<()> { Ok(()) }
     fn topology(&self) -> Result<Vec<Monitor>>;
     fn set_edges(&self, edges: Vec<String>) -> Result<()>;
     fn place_cursor(&self, x: i32, y: i32) -> Result<()>;

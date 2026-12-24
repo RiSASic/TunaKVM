@@ -16,6 +16,7 @@ object NativeBridge {
     @JvmStatic external fun discoverDetailed(requestJson: String): String
     @JvmStatic external fun pairWithKey(config: String): String
     @JvmStatic external fun requestInputFocus(client: Long, active: Boolean): Boolean
+    @JvmStatic external fun inputReply(client: Long, session: Long, epoch: Long, seq: Long, fraction: Double): Boolean
     @JvmStatic external fun requestHostStream(client: Long, mode: String, width: Int, height: Int): Boolean
     @JvmStatic external fun setAudio(client: Long, sendEnabled: Boolean, receiveEnabled: Boolean): Boolean
     @JvmStatic external fun sendAudioPcm(client: Long, pcm: ByteArray): Boolean

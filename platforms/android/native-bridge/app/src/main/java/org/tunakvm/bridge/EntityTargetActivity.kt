@@ -49,7 +49,13 @@ class EntityTargetActivity : Activity(), NativeBridge.Callback {
 
     override fun onResume() {
         super.onResume()
+        input.foreground(true)
         refreshServiceStatus()
+    }
+
+    override fun onPause() {
+        input.foreground(false)
+        super.onPause()
     }
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
@@ -117,7 +123,7 @@ class EntityTargetActivity : Activity(), NativeBridge.Callback {
         ).apply { bottomMargin = dp(14) })
 
         cursorDebug = TextView(this).apply {
-            text = "等待电脑鼠标滑入本机…（开启无障碍服务后可切回桌面或任意 App，后台常驻生效）"
+            text = "等待电脑鼠标滑入本机…（请保持此页面在前台）"
             textSize = 12f
             setTextColor(Color.parseColor("#CBD5E1"))
             background = rounded(Color.parseColor("#1E293B"), Color.parseColor("#334155"))
@@ -147,7 +153,7 @@ class EntityTargetActivity : Activity(), NativeBridge.Callback {
     private fun refreshServiceStatus() {
         val active = TunaKvmAccessibilityService.isRunning()
         if (active) {
-            serviceBadge.text = "✅ 无障碍键鼠注入与悬浮光标服务已就绪（可后台切至任意 App 使用）"
+            serviceBadge.text = "✅ 无障碍键鼠注入与悬浮光标服务已就绪（离开前台自动释放）"
             serviceBadge.setTextColor(Color.parseColor("#A7F3D0"))
             serviceBadge.background = rounded(Color.parseColor("#064E3B"), Color.parseColor("#10B981"))
         } else {
@@ -171,6 +177,7 @@ class EntityTargetActivity : Activity(), NativeBridge.Callback {
             .put("height", h)
             .put("auto_exit_secs", 0)
             .put("receive_input_only", true)
+            .put("input_sink", true)
         runCatching {
             client = NativeBridge.connect(cfg.toString(), this)
             networkCallback = NetworkDiscoveryHelper.registerNetworkCallback(this) {
@@ -224,54 +231,15 @@ class EntityTargetActivity : Activity(), NativeBridge.Callback {
         }
     }
 
-    private var activeEpoch = -1L
-    private var lastSequence = -1L
+    private val input = EntityInputLease { client }
     private fun consumeState(json: String) {
         val state = runCatching { JSONObject(json) }.getOrNull() ?: return
         val svc = TunaKvmAccessibilityService.instance
-        if (state.optString("state") in listOf("disconnected", "stopped")) activeEpoch = -1L
-
-        when (state.optString("event")) {
-            "remote.input" -> {
-                val seq = state.optLong("seq", -1L)
-                if (activeEpoch < 0 || state.optLong("epoch", -1L) != activeEpoch || seq <= lastSequence) return
-                lastSequence = seq
-                val pkt = state.optJSONObject("packet") ?: return
-                eventCount++
-                svc?.acceptPacket(pkt)
-                if (eventCount % 15L == 0L) {
-                    Handler(Looper.getMainLooper()).post {
-                        cursorDebug.text = "电脑控制中 · 光标 (${svc?.cursorX?.toInt() ?: 0}, ${svc?.cursorY?.toInt() ?: 0}) · 已接收 $eventCount 条输入事件"
-                    }
-                }
-                return
-            }
-            "remote.control" -> {
-                val payload = state.optJSONObject("payload") ?: return
-                when (payload.optString("type")) {
-                    "focus" -> {
-                        val active = payload.optBoolean("active", false)
-                        activeEpoch = if (active) payload.optLong("epoch", -1L) else -1L
-                        lastSequence = -1L
-                        if (active) svc?.showCursor() else svc?.hideCursor()
-                        Handler(Looper.getMainLooper()).post {
-                            cursorDebug.text = if (active) "电脑键鼠已切入本机！" else "控制权已返回电脑（待机中）"
-                        }
-                    }
-                    "key" -> if (activeEpoch >= 0 && payload.optLong("epoch") == activeEpoch) payload.optJSONObject("packet")?.let { svc?.acceptPacket(it) }
-                    "place" -> {
-                        if (activeEpoch < 0 || payload.optLong("epoch") != activeEpoch) return
-                        svc?.placeAt(payload.optInt("x", 400).toFloat(), payload.optInt("y", 400).toFloat())
-                    }
-                }
-                return
-            }
-            "input.released" -> {
-                activeEpoch = -1L
-                svc?.hideCursor()
-            }
+        if (input.consume(state)) {
+            eventCount++
+            if (eventCount % 15L == 1L) cursorDebug.text = "已接收 $eventCount 条输入事件"
         }
-
+        if (!state.has("state")) return
         Handler(Looper.getMainLooper()).post {
             when (state.optString("state")) {
                 "connecting" -> statusText.text = "正在连接 $hostAlias…"

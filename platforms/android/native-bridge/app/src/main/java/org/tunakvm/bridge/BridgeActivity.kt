@@ -100,7 +100,7 @@ class BridgeActivity : Activity(), SurfaceHolder.Callback, NativeBridge.Callback
                 runCatching { val canvas=surface.holder.lockCanvas(); if(canvas!=null) { canvas.drawColor(android.graphics.Color.BLACK);surface.holder.unlockCanvasAndPost(canvas) } }
             }
         }
-        if (JSONObject(json).optString("state") == "connected") {
+        if (JSONObject(json).optString("event") == "input.granted") {
             Handler(Looper.getMainLooper()).post { intent.getStringExtra("test_input_json")?.let { frame -> if (client != 0L) NativeBridge.sendInput(client, frame) } }
         }
     }

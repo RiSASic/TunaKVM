@@ -80,6 +80,7 @@ class MainActivity : Activity() {
 
     override fun onPause() {
         EntityControlManager.removeListener(stateListener)
+        if (EntityControlManager.enabled) EntityControlManager.stop(this)
         MediaBridgeManager.removeListener(stateListener)
         super.onPause()
     }
@@ -337,7 +338,7 @@ class MainActivity : Activity() {
                 EntityControlManager.enabled && EntityControlManager.connected ->
                     "运行中 · ${EntityControlManager.hostAlias} 可直接操控本机（已接收 ${EntityControlManager.injectedEvents} 事件，可退回桌面）"
                 EntityControlManager.enabled -> EntityControlManager.statusMessage
-                else -> "开启后允许已授权电脑在后台直接控制本平板"
+                else -> "仅前台允许控制，离开此页面所在应用即释放"
             }
             info.addView(TextView(this@MainActivity).apply {
                 text = detail

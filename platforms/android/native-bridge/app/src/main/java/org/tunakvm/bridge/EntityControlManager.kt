@@ -10,11 +10,7 @@ import org.json.JSONObject
 import java.nio.ByteBuffer
 import java.util.concurrent.CopyOnWriteArrayList
 
-/**
- * 后台「电脑控制本机」开关管理器：
- * 用户打开开关后即可离开页面，在后台接收已授权电脑的键鼠控制与剪贴板同步；
- * 关闭开关立即撤销租约并清空按键状态。
- */
+/** Foreground input receiver. Only a live UI and accessibility service may renew. */
 object EntityControlManager : NativeBridge.Callback {
     @Volatile var enabled: Boolean = false
         private set
@@ -31,8 +27,7 @@ object EntityControlManager : NativeBridge.Callback {
 
     private var client: Long = 0L
     private var appContext: Context? = null
-    private var activeEpoch: Long = -1L
-    private var lastSequence: Long = -1L
+    private val input = EntityInputLease { client }
     private val mainHandler = Handler(Looper.getMainLooper())
     private val listeners = CopyOnWriteArrayList<() -> Unit>()
 
@@ -53,13 +48,13 @@ object EntityControlManager : NativeBridge.Callback {
     @Synchronized
     fun start(context: Context, host: SavedHost): Boolean {
         stop(context)
+        DisplayPeer.close()
+        input.foreground(true)
         val app = context.applicationContext
         appContext = app
         hostAlias = host.alias
         hostFingerprint = host.fingerprint
         injectedEvents = 0L
-        activeEpoch = -1L
-        lastSequence = -1L
 
         val dm = app.resources.displayMetrics
         val cfg = JSONObject()
@@ -72,13 +67,14 @@ object EntityControlManager : NativeBridge.Callback {
             .put("height", dm.heightPixels.coerceIn(480, 2160))
             .put("auto_exit_secs", 0)
             .put("receive_input_only", true)
+            .put("input_sink", true)
 
         val handle = runCatching {
             NativeBridge.connect(cfg.toString(), this)
         }.getOrDefault(0L)
 
         if (handle == 0L) {
-            statusMessage = "启动后台控制通道失败"
+            statusMessage = "启动控制通道失败"
             enabled = false
             notifyChanged()
             return false
@@ -94,12 +90,11 @@ object EntityControlManager : NativeBridge.Callback {
 
     @Synchronized
     fun stop(context: Context) {
+        input.foreground(false)
         val handle = client
         client = 0L
         enabled = false
         connected = false
-        activeEpoch = -1L
-        lastSequence = -1L
         statusMessage = "已关闭"
         if (handle != 0L) {
             runCatching { NativeBridge.disconnect(handle) }
@@ -136,33 +131,11 @@ object EntityControlManager : NativeBridge.Callback {
             notifyChanged()
         } else if (st == "disconnected" || st == "stopped") {
             connected = false
-            activeEpoch = -1L
             TunaKvmAccessibilityService.instance?.hideCursor()
             statusMessage = if (enabled) "与 $hostAlias 断开，正在自动重连…" else "已关闭"
             notifyChanged()
         }
-        when (obj.optString("event")) {
-            "remote.focus", "input.granted" -> {
-                activeEpoch = obj.optLong("epoch", activeEpoch + 1)
-                lastSequence = -1L
-                TunaKvmAccessibilityService.instance?.showCursor()
-                notifyChanged()
-            }
-            "remote.input" -> {
-                val svc = TunaKvmAccessibilityService.instance ?: return
-                val seq = obj.optLong("seq", -1L)
-                val ep = obj.optLong("epoch", activeEpoch)
-                if (activeEpoch >= 0 && ep == activeEpoch && seq >= 0 && seq <= lastSequence) return
-                if (seq >= 0) lastSequence = seq
-                val pkt = obj.optJSONObject("packet") ?: return
-                injectedEvents++
-                svc.acceptPacket(pkt)
-            }
-            "remote.release", "input.released" -> {
-                activeEpoch = -1L
-                TunaKvmAccessibilityService.instance?.hideCursor()
-            }
-        }
+        if (enabled && input.consume(obj)) injectedEvents++
     }
 
     override fun onVideoFrame(
@@ -235,6 +208,7 @@ object MediaBridgeManager : NativeBridge.Callback {
             .put("codecs", JSONArray().put("h264"))
             .put("width", 1280)
             .put("height", 720)
+            .put("receive_input_only", true)
             .put("auto_exit_secs", 0)
         val handle = runCatching { NativeBridge.connect(cfg.toString(), this) }.getOrDefault(0L)
         if (handle == 0L) {

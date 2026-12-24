@@ -150,7 +150,7 @@ impl VideoService for NativeVideo {
             .get(id)
             .map(|e| text(&e.name))
             .unwrap_or(id.into());
-        Ok(super::input::topology()?
+        Ok(super::input::cached_topology()?
             .into_iter()
             .find(|m| m.name == name)
             .context("display not active")?

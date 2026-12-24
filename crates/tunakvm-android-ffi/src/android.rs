@@ -601,3 +601,15 @@ pub extern "system" fn Java_org_tunakvm_bridge_NativeBridge_requestInputFocus(
     let result = command(id, super::client::Command::Focus(active != 0));
     boolean_result(&mut env, result)
 }
+
+/// ACK only after the accessibility UI thread confirmed the matching probe.
+/// seq=0 relinquishes control (fraction < 0 for a failed readiness check).
+#[no_mangle]
+pub extern "system" fn Java_org_tunakvm_bridge_NativeBridge_inputReply(
+    _env: JNIEnv, _class: JClass, id: jlong, session: jlong, epoch: jlong,
+    seq: jlong, fraction: jni::sys::jdouble,
+) -> jboolean {
+    command(id, super::client::Command::InputReply {
+        session: session as u64, epoch: epoch as u64, seq: seq as u64, fraction,
+    }).is_ok() as jboolean
+}

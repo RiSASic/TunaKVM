@@ -519,7 +519,7 @@ class RemoteTouchpadActivity : Activity(), NativeBridge.Callback {
                 .put("width", 1920)
                 .put("height", 1080)
                 .put("auto_exit_secs", 0)
-                .put("receive_input_only", true)
+                .put("receive_input_only", false)
                 .toString()
             var errMsg: String? = null
             val handle = try {
@@ -530,9 +530,8 @@ class RemoteTouchpadActivity : Activity(), NativeBridge.Callback {
             }
             if (handle != 0L) {
                 client = handle
-                online = true
-                runCatching { NativeBridge.requestInputFocus(handle, true) }
-                runOnUiThread { statusText.text = "触控板已连接 · $hostAlias" }
+
+                runOnUiThread { statusText.text = "等待控制确认 · $hostAlias" }
             } else {
                 val detail = errMsg?.take(90) ?: "请确认电脑端 TunaKVM 已开启"
                 runOnUiThread { statusText.text = "连接失败 · $hostAlias ($detail)" }
@@ -568,7 +567,12 @@ class RemoteTouchpadActivity : Activity(), NativeBridge.Callback {
     override fun onState(json: String) {
         runCatching {
             val obj = JSONObject(json)
-            online = obj.optBoolean("online", online)
+            if (obj.optString("state") in listOf("connecting","disconnected","stopped") ||
+                obj.optString("event") == "input.released") online = false
+            if (obj.optString("event") == "input.granted") {
+                online = true
+                runOnUiThread { statusText.text = "触控板已连接 · $hostAlias" }
+            }
         }
     }
 

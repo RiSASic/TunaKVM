@@ -1,6 +1,9 @@
 //! Certificate-pinned QUIC sink with bounded queues, staged error diagnostics, and explicit reconnects.
 use anyhow::{bail, ensure, Context, Result};
 use serde::Deserialize;
+use std::sync::atomic::{AtomicU64,Ordering};
+use tunakvm_protocol::lease::Lease;
+static SESSION: AtomicU64=AtomicU64::new(1);
 use serde_json::{json, Value};
 use std::{path::PathBuf, sync::Arc, time::Duration};
 use tokio::sync::{mpsc, watch, Notify};
@@ -24,6 +27,8 @@ pub struct ClientConfig {
     #[serde(default)]
     pub receive_input_only: bool,
     #[serde(default)]
+    pub input_sink: bool,
+    #[serde(default)]
     pub alternatives: Vec<std::net::SocketAddr>,
 }
 
@@ -32,6 +37,7 @@ pub type StateCallback = Arc<dyn Fn(Value) + Send + Sync>;
 
 pub enum Command {
     Focus(bool),
+    InputReply { session:u64, epoch:u64, seq:u64, fraction:f64 },
     Audio { send: bool, receive: bool },
     Pcm(Vec<u8>),
     Clipboard { mime: String, bytes: Vec<u8> },
@@ -135,7 +141,7 @@ impl Client {
         let (input, mut rx) = mpsc::channel(256);
         let (control, mut commands) = mpsc::channel(32);
         let (stop, mut stopped) = watch::channel(false);
-        let input_gate = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let input_gate = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let reconnect_notify = Arc::new(Notify::new());
         let gate = input_gate.clone();
         let notify = reconnect_notify.clone();
@@ -232,8 +238,8 @@ async fn session(
     writer.set_priority(i32::MAX)?;
     let caps = Capabilities {
         platform: "android".into(),
-        roles: vec![Role::DisplaySink, Role::InputSource],
-        features: Features::default(),
+        roles: if c.input_sink {vec![Role::Host]} else {vec![Role::DisplaySink, Role::InputSource]},
+        features: Features {input_control_ack:true,..Default::default()},
         codecs: c.codecs.clone(),
         max_displays: 1,
     };
@@ -276,7 +282,9 @@ async fn session(
     let host: Capabilities = serde_json::from_value(hello["capabilities"].clone())
         .context("protocol_incompatible: invalid host capabilities")?;
     host.validate()?;
-    input_gate.store(!c.receive_input_only, std::sync::atomic::Ordering::Release);
+    let session_id=SESSION.fetch_add(1,Ordering::Relaxed);
+    input_gate.store(false, Ordering::Release);
+    if !host.features.input_control_ack {state(json!({"event":"input.refused","reason":"missing input_control_ack"}));}
     state(json!({"state":"connected","host":host,"peer_node_id":fingerprint(trusted)}));
 
     let video_connection = connection.clone();
@@ -407,16 +415,6 @@ async fn session(
                         datagram_state(json!({"event":"audio.error","error":"PCM callback failed"}));
                     }
                 }
-            } else if packet.first() == Some(&b'{') {
-                // Mode 4 (Entity Device): host forwards real-time pointer motion/button/wheel datagrams.
-                if let Ok(v) = serde_json::from_slice::<Value>(&packet) {
-                    if let Some(pkt) = v.get("packet") {
-                        datagram_state(json!({
-                            "event": "remote.input",
-                            "packet": pkt, "epoch":v["epoch"], "seq":v["seq"],
-                        }));
-                    }
-                }
             }
         }
         #[allow(unreachable_code)]
@@ -441,7 +439,12 @@ async fn session(
         let mut allow_video = !c.receive_input_only;
         let mut audio_seq = 0u64;
         let audio_clock = std::time::Instant::now();
-        if input_gate.load(std::sync::atomic::Ordering::Acquire) {
+        let mut pulse=tokio::time::interval(Duration::from_millis(15));
+        pulse.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut lease=None;
+        let mut receiving=None;
+        if !c.receive_input_only && !c.input_sink && host.features.input_control_ack {
+            lease=Some(Lease::new(std::time::Instant::now()));
             write_frame(
                 &mut writer,
                 &json!({"type":"focus","epoch":epoch,"active":true}),
@@ -450,12 +453,49 @@ async fn session(
         }
         loop {
             tokio::select! {
+                _=pulse.tick()=>{
+                    let now=std::time::Instant::now();
+                    if let Some(l)=lease.as_mut(){
+                        if now>=l.deadline {
+                            lease=None;
+                            input_gate.store(false,Ordering::Release);
+                            while rx.try_recv().is_ok(){}
+                            state(json!({"event":"input.released","reason":"lease_timeout"}));
+                            write_frame(&mut writer,&json!({"type":"focus","epoch":epoch,"active":false})).await?;
+                        } else if let Some(seq)=l.probe(now) {
+                            write_frame(&mut writer,&json!({"type":"input_probe","epoch":epoch,"seq":seq})).await?;
+                        }
+                    }
+                },
                 _=tick.tick()=>{
                     ensure!(last.elapsed()<Duration::from_millis(2500),"host heartbeat timeout");
                     write_frame(&mut writer,&json!({"type":"heartbeat","seq":sequence})).await?;sequence+=1;
                 },
                 command=commands.recv()=>{match command.context("client command channel closed")?{
-                    Command::Focus(active)=>{allow_video = active && !c.receive_input_only; input_gate.store(active,std::sync::atomic::Ordering::Release);while rx.try_recv().is_ok(){}epoch+=1;write_frame(&mut writer,&json!({"type":"focus","epoch":epoch,"active":active})).await?;state(json!({"event":"input.focus","requested":active}));},
+                    Command::Focus(active)=>{
+                        if c.input_sink || !host.features.input_control_ack || active==lease.is_some() {continue}
+                        allow_video=active && !c.receive_input_only;
+                        input_gate.store(false,Ordering::Release);
+                        while rx.try_recv().is_ok(){}
+                        if active {epoch+=1;}
+                        lease=active.then(||Lease::new(std::time::Instant::now()));
+                        write_frame(&mut writer,&json!({"type":"focus","epoch":epoch,"active":active})).await?;
+                        state(json!({"event":"input.focus","requested":active}));
+                    },
+                    Command::InputReply{session,epoch,seq,fraction}=>{
+                        if session!=session_id || receiving!=Some(epoch){continue}
+                        let reply=if seq>0 {
+                            json!({"type":"input_ack","epoch":epoch,"seq":seq})
+                        }else{
+                            receiving=None;
+                            if (0.0..=1.0).contains(&fraction) {
+                                json!({"type":"return_focus","epoch":epoch,"fraction":fraction})
+                            } else {
+                                json!({"type":"force_release_all_keys","epoch":epoch})
+                            }
+                        };
+                        write_frame(&mut writer,&reply).await?;
+                    },
                     Command::Audio{send,receive}=>{audio_send.store(send,std::sync::atomic::Ordering::Release);audio_receive.store(receive,std::sync::atomic::Ordering::Release);state(json!({"event":"audio.settings","send_enabled":send,"receive_enabled":receive}));},
                     Command::Pcm(bytes)=>{if !audio_send.load(std::sync::atomic::Ordering::Acquire){state(json!({"event":"audio.rejected","reason":"sending disabled"}));continue;}ensure!(!bytes.is_empty()&&bytes.len()%4==0&&bytes.len()<=1152,"PCM datagram size/alignment");audio_seq+=1;let mut packet=b"LKA1".to_vec();packet.extend(2u32.to_le_bytes());packet.extend(audio_seq.to_le_bytes());packet.extend((audio_clock.elapsed().as_micros()as u64).to_le_bytes());packet.push(0);packet.extend(bytes);if let Err(e)=connection.send_datagram(packet.into()){state(json!({"event":"audio.error","error":e.to_string()}));}},
                     Command::Clipboard{mime,bytes}=>{ensure!(bytes.len()<=16*1024*1024,"clipboard byte limit");let(name,bytes)=if mime=="text/plain"{let text=String::from_utf8(bytes)?;("CF_UNICODETEXT",text.encode_utf16().chain(Some(0)).flat_map(u16::to_le_bytes).collect::<Vec<_>>())}else{ensure!(mime=="image/png","unsupported clipboard MIME");("PNG",bytes)};let generation=format!("{}-{}",fingerprint(cert),sequence);sequence+=1;let end=bytes.iter().rposition(|b|*b!=0).map(|i|i+1).unwrap_or(0);let hash=blake3::hash(&bytes[..end]).to_hex().to_string();let size=bytes.len();{let mut sources=sources.lock().unwrap();sources.clear();sources.insert(generation.clone(),bytes);}write_frame(&mut writer,&json!({"type":"clipboard_offer","offer":{"generation":generation,"files":[],"formats":[{"id":0,"name":name,"size":size,"hash":hash}]}})).await?;},
@@ -491,11 +531,27 @@ async fn session(
                         Some("clipboard_offer")=>{let offer=v["offer"].clone();let c=connection.clone();let callback=data.clone();let report=state.clone();tokio::spawn(async move{let result:Result<()>=async{let generation=offer["generation"].as_str().context("clipboard generation")?;for format in offer["formats"].as_array().context("clipboard formats")?.iter().take(16){let name=format["name"].as_str().unwrap_or("");if !["CF_UNICODETEXT","PNG","TunaKVM.DibPng"].contains(&name){continue}let size=format["size"].as_u64().context("clipboard size")?as usize;ensure!(size<=16*1024*1024,"clipboard size limit");let mut out=Vec::with_capacity(size);while out.len()<size{let(mut w,mut r)=c.open_bi().await?;write_frame(&mut w,&json!({"channel":"file","request":{"generation":generation,"id":format["id"],"offset":out.len(),"length":262144}})).await?;w.finish()?;let reply:Value=read_frame(&mut r).await?;ensure!(reply["error"].is_null(),"clipboard read rejected");let n=reply["length"].as_u64().context("clipboard block length")?as usize;ensure!(n>0&&n<=262144&&n<=size-out.len(),"clipboard block size");let mut block=vec![0;n];r.read_exact(&mut block).await?;ensure!(reply["hash"]==blake3::hash(&block).to_hex().as_str(),"clipboard block integrity");out.extend(block);}if name=="CF_UNICODETEXT"{ensure!(out.len()%2==0,"UTF16 alignment");let units:Vec<_>=out.chunks_exact(2).map(|b|u16::from_le_bytes(b.try_into().unwrap())).take_while(|u|*u!=0).collect();callback("text/plain",String::from_utf16(&units)?.into_bytes())?;}else{callback("image/png",out)?;}}Ok(())}.await;if let Err(e)=result{report(json!({"event":"clipboard.error","error":e.to_string()}));}});},
                         Some("module_reply")=>state(v.clone()),
                         Some("heartbeat")=>last=tokio::time::Instant::now(),
-                        Some("focus") | Some("place") | Some("key") | Some("unified_input") => {
-                            state(json!({"event":"remote.control","payload":v}));
+                        Some("input_ack") if v["epoch"]==epoch=>{
+                            if let Some(l)=lease.as_mut(){
+                                if l.ack(v["seq"].as_u64().unwrap_or_default(),std::time::Instant::now()) && !input_gate.swap(true,Ordering::AcqRel) {
+                                    state(json!({"event":"input.granted","epoch":epoch}));
+                                }
+                            }
                         }
-                        Some("force_release_all_keys")=>{input_gate.store(false,std::sync::atomic::Ordering::Release);while rx.try_recv().is_ok(){}state(json!({"event":"input.released"}));},
-                        Some("exit_takeover")=>{if v["session"].as_u64()==Some(video_session){input_gate.store(false,std::sync::atomic::Ordering::Release);while rx.try_recv().is_ok(){}state(json!({"event":"video.stopped","session":v["session"]}));}},
+                        Some("focus"|"input_probe"|"place"|"key") if c.input_sink && host.features.input_control_ack=>{
+                            let e=v["epoch"].as_u64().context("missing input epoch")?;
+                            if v["type"]=="focus" && v["active"]==true {receiving=Some(e);}
+                            if receiving!=Some(e){continue}
+                            if v["type"]=="focus" && v["active"]==false {receiving=None;}
+                            state(json!({"event":"remote.control","session":session_id,"payload":v}));
+                        }
+                        Some("force_release_all_keys") if v["epoch"]==epoch=>{
+                            lease=None;
+                            input_gate.store(false,Ordering::Release);
+                            while rx.try_recv().is_ok(){}
+                            state(json!({"event":"input.released"}));
+                        },
+                        Some("exit_takeover")=>{if v["session"].as_u64()==Some(video_session){lease=None;input_gate.store(false,std::sync::atomic::Ordering::Release);while rx.try_recv().is_ok(){}state(json!({"event":"video.stopped","session":v["session"]}));}},
                         Some("module_request")=>{
                             if v["method"]=="group.roster.sync" {
                                 let result = cache_roster(&c.identity_dir, cert, trusted, v["params"]["roster"].clone());
@@ -506,7 +562,13 @@ async fn session(
                             }
                             let requested=match v["params"]["spec"]["codec"].as_str(){Some("h264")=>Some(Codec::H264),Some("hevc")=>Some(Codec::Hevc),_=>None};
                             let supported=allow_video&&v["method"]=="video.enter"&&v["params"]["owner"]==fingerprint(trusted)&&requested.is_some_and(|codec|c.codecs.contains(&codec)&&host.codecs.contains(&codec));
-                            if supported{video_session=v["params"]["session"].as_u64().context("video session missing")?;state(json!({"event":"video.spec","session":video_session,"spec":v["params"]["spec"]}));input_gate.store(true,std::sync::atomic::Ordering::Release);while rx.try_recv().is_ok(){}epoch+=1;write_frame(&mut writer,&json!({"type":"focus","epoch":epoch,"active":true})).await?;}
+                            if supported{video_session=v["params"]["session"].as_u64().context("video session missing")?;state(json!({"event":"video.spec","session":video_session,"spec":v["params"]["spec"]}));if host.features.input_control_ack {
+                                input_gate.store(false,Ordering::Release);
+                                while rx.try_recv().is_ok(){}
+                                epoch+=1;
+                                lease=Some(Lease::new(std::time::Instant::now()));
+                                write_frame(&mut writer,&json!({"type":"focus","epoch":epoch,"active":true})).await?;
+                            }}
                             write_frame(&mut writer,&json!({"type":"module_reply","id":v["id"],"result":if supported{json!({"ready":true})}else{Value::Null},"error":if supported{Value::Null}else{json!("host codec or method unsupported")}})).await?;
                         },
                         _=>{},

@@ -1,4 +1,5 @@
 use crate::config::Config;
+use tunakvm_protocol::lease::Lease;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -65,6 +66,8 @@ pub enum Control {
     Heartbeat {
         seq: u64,
     },
+    InputProbe { epoch: u64, seq: u64 },
+    InputAck { epoch: u64, seq: u64 },
     Focus {
         epoch: u64,
         active: bool,
@@ -146,6 +149,9 @@ struct State {
     lease_epoch: u64,
     buttons: std::collections::BTreeSet<u8>,
     peers: HashMap<String, PeerState>,
+    pending_focus: Option<(String, u64)>,
+    lease: Option<Lease>,
+    generation: u64,
     focus: Option<(String, u64)>,
     sent: KeyBitmap,
     last_release: String,
@@ -157,7 +163,8 @@ struct State {
 }
 impl State {
     fn owns_input(&self, peer: &str) -> bool {
-        self.focus.as_ref().is_some_and(|(id, _)| id == peer)
+        self.pending_focus.as_ref().is_some_and(|(id,_)| id==peer)
+            || self.focus.as_ref().is_some_and(|(id, _)| id == peer)
             || self
                 .peers
                 .get(peer)
@@ -239,6 +246,7 @@ impl App {
                 lease_epoch: 0,
                 buttons: Default::default(),
                 peers: HashMap::new(),
+                pending_focus: None, lease: None, generation: 0,
                 focus: None,
                 sent: KeyBitmap::default(),
                 last_release: "startup".into(),
@@ -629,6 +637,7 @@ impl App {
                 vec![Role::InputSource]
             },
             features: Features {
+                input_control_ack: true,
                 virtual_display: ready
                     .as_ref()
                     .is_some_and(|v| v["virtual_display"].as_bool().unwrap_or(v["ready"] == true)),
@@ -760,7 +769,12 @@ impl App {
     }
     // Serialize capture changes with lease ownership, including disconnect cleanup.
     fn release_locked(&self, s: &mut State, reason: &str, notify_receiver: bool) -> Result<()> {
-        if let Some((id, epoch)) = s.focus.take() {
+        // Invalidate native interception before attempting any peer notification.
+        let forwarding = self.platform.set_forwarding(false);
+        if s.lease.take().is_some() {
+            tracing::info!(event="input_release", reason, epoch=s.lease_epoch);
+        }
+        if let Some((id, epoch)) = s.focus.take().or_else(|| s.pending_focus.take()) {
             if let Some(p) = s.peers.get(&id) {
                 let keys = s.sent.pressed().into_iter().map(|k| Packet::Key {
                     vk: k.vk,
@@ -799,7 +813,6 @@ impl App {
         s.buttons.clear();
         s.last_release = reason.into();
         self.focus_notify.notify_one();
-        let forwarding = self.platform.set_forwarding(false);
         let released = forwarding.and(self.platform.release());
         if restore_edges && !self.takeover_active() {
             let mut edges: Vec<_> = self.peer_edges.lock().unwrap().values().cloned().collect();
@@ -872,6 +885,12 @@ impl App {
             .get(target)
             .filter(|p| p.live())
             .context("target is not connected")?;
+        if !p.capabilities.features.input_control_ack {
+            tracing::warn!(event="input_refused",target,reason="missing input_control_ack");
+            bail!("target lacks input_control_ack; exclusive control refused");
+        }
+        let mut lease = Lease::new(Instant::now());
+        let seq = lease.probe(Instant::now()).context("input lease expired")?;
         p.sender
             .try_send(Control::Focus {
                 epoch,
@@ -879,15 +898,56 @@ impl App {
                 return_edge: Some(crate::modules::mode::opposite(&self.peer_edge(target)).into()),
             })
             .context("focus queue full")?;
-        s.focus = Some((target.into(), epoch));
-        if let Err(e) = self.platform.set_forwarding(true) {
-            let _ = self.release_locked(&mut s, "capture_error", true);
-            return Err(e);
+        let queued = p.sender.try_send(Control::InputProbe { epoch, seq });
+        s.pending_focus = Some((target.into(), epoch));
+        s.generation = self.platform.input_generation();
+        s.lease = Some(lease);
+        if queued.is_err() {
+            self.release_locked(&mut s, "probe_queue_full", true)?;
+            bail!("input probe queue full");
         }
-        self.focus_notify.notify_one();
-        tracing::info!(event = "focus", target, epoch);
+        tracing::info!(event="focus_pending",target,epoch);
         Ok(())
     }
+
+    fn update_routes(&self, s: &State) {
+        self.platform.input_routes(s.peers.values().any(|p| p.live() && p.capabilities.features.input_control_ack));
+    }
+
+    fn lease_tick(&self, peer: &str, token: u64) {
+        let mut s = self.state.lock().unwrap();
+        if !s.owns_input(peer) || !s.peers.get(peer).is_some_and(|p| p.session_token==token) {
+            return;
+        }
+        let now = Instant::now();
+        let reason = if s.lease.as_ref().is_none_or(|l| now>=l.deadline) {
+            "input_lease_timeout"
+        } else if s.generation != self.platform.input_generation() {
+            "native_revoked"
+        } else if !self.server_allows(peer,"allow_input") || !self.platform.input_ready() {
+            "input_unavailable"
+        } else {
+            if let Some((_,epoch))=s.focus.as_ref().or(s.pending_focus.as_ref()).cloned() {
+                if let Some(seq)=s.lease.as_mut().and_then(|l| l.probe(now)) {
+                    let _=s.peers[peer].sender.try_send(Control::InputProbe { epoch, seq });
+                }
+            }
+            return;
+        };
+        let _ = self.release_locked(&mut s, reason, true);
+        drop(s);
+        self.stop_input_overlay(peer);
+    }
+
+    fn stop_input_overlay(&self, peer: &str) {
+        let sessions: Vec<_> = self.video.active.lock().unwrap().values()
+            .filter(|a| a.peer==peer && a.spec.presentation=="takeover")
+            .map(|a| a.session).collect();
+        for id in sessions {
+            let _=VIDEO_OWNER.sync_scope(peer.to_owned(), || self.stop_video_session(id));
+        }
+    }
+
     fn assigned_input_bounds(&self, peer: &str) -> Option<[i32; 4]> {
         let active = self
             .video
@@ -1005,6 +1065,7 @@ impl App {
             "video_active":self.video.active.lock().unwrap().values().any(|a| &a.peer == id),
             "address":p.connection.remote_address(),"rtt_ms":p.connection.rtt().as_secs_f64()*1000.,"connected_ms":p.connected_at.elapsed().as_millis()})).collect::<Vec<_>>();
         let mut value = json!({"node_id":self.node_id,"listen":self.config.listen,"listening":!self.stopping.load(Ordering::SeqCst),"controlled_by":s.peers.iter().find(|(_,p)|p.live() && p.receive_epoch.is_some()).map(|(id,_)|id),"online":!peers.is_empty(),"peers":peers,"focus":s.focus.as_ref().map(|x|x.0.as_str()).unwrap_or("local"),"sent_keys":s.sent.count(),"last_release":s.last_release,"last_disconnect_error":s.last_disconnect_error,"disconnect_release_us":s.last_release_us,"last_heartbeat_release_ms":s.last_heartbeat_release_ms,"last_reconnect_gap_ms":s.last_gap_ms,"input":self.platform.status(),"working_set_bytes":self.platform.memory_bytes()?,"test_rpc":self.test_rpc});
+        value["pending_focus"] = json!(s.pending_focus.as_ref().map(|(id,_)|id));
         drop(s);
         value["auto_edge_switch"] = json!(self.auto_edge_switch.load(Ordering::Relaxed));
         value["mode"] = self.mode_status();
@@ -1046,7 +1107,7 @@ impl App {
                     DesktopEvent::Toggle => {
                         let target = {
                             let s = self.state.lock().unwrap();
-                            if s.focus.is_some() {
+                            if s.focus.is_some() || s.pending_focus.is_some() {
                                 "local".into()
                             } else {
                                 s.peers.keys().next().cloned().unwrap_or("local".into())
@@ -1088,7 +1149,7 @@ impl App {
                             if let Some(t) = target {
                                 self.switch(&t)?;
                                 let s = self.state.lock().unwrap();
-                                let Some((_, epoch)) = s.focus.as_ref().filter(|(id, _)| id == &t)
+                                let Some((_, epoch)) = s.focus.as_ref().or(s.pending_focus.as_ref()).filter(|(id, _)| id == &t)
                                 else {
                                     return Ok(());
                                 };
@@ -1253,6 +1314,7 @@ impl App {
                     connected_at: Instant::now(),
                 },
             );
+            self.update_routes(&s);
             old.map(|o| (o.session_token, o.connection))
         };
         if let Some((old_token, old_conn)) = preempted_old {
@@ -1386,7 +1448,15 @@ impl App {
         let video_loop = self.clone().video_streams(connection.clone(), peer.clone());
         let file_loop = self.clone().file_streams(connection.clone());
         let mut stop = self.shutdown.subscribe();
-        let result: Result<()> = tokio::select! {_=clipboard_loop=>Ok(()),r=video_loop=>r,r=read_loop=>r,r=write_loop=>r,r=data_loop=>r,r=file_loop=>r,_=stop.changed()=>Ok(())};
+        let ticker = async {
+            let mut timer = tokio::time::interval(Duration::from_millis(15));
+            timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                timer.tick().await;
+                self.lease_tick(&peer, token);
+            }
+        };
+        let result: Result<()> = tokio::select! {_=ticker=>Ok(()),_=clipboard_loop=>Ok(()),r=video_loop=>r,r=read_loop=>r,r=write_loop=>r,r=data_loop=>r,r=file_loop=>r,_=stop.changed()=>Ok(())};
         // Only clean up peer state if this session is still the active owner (not preempted).
         let disconnected = Instant::now();
         let _change = change.lock().unwrap();
@@ -1401,6 +1471,7 @@ impl App {
                     let _ = self.release_locked(&mut s, "disconnected", false);
                 }
                 s.peers.remove(&peer);
+                self.update_routes(&s);
                 s.last_disconnect = Some(disconnected);
                 s.last_disconnect_error = result
                     .as_ref()
@@ -1616,6 +1687,26 @@ impl App {
             Control::ClipboardOffer { .. } => bail!("unexpected clipboard dispatch"),
             Control::TestHeartbeatPause { .. } => bail!("test pause is local writer only"),
             Control::Heartbeat { .. } => {}
+            Control::InputAck { epoch, seq } => {
+                if !s.pending_focus.as_ref().or(s.focus.as_ref()).is_some_and(|(id,e)|id==peer && *e==epoch) {return Ok(())}
+                let lease=s.lease.as_mut().context("missing input lease")?;
+                if !lease.ack(seq,Instant::now()) {return Ok(())}
+                self.platform.arm_input(s.generation,lease.deadline,false)?;
+                if s.pending_focus.is_some() {
+                    self.platform.set_forwarding(true)?;
+                    s.focus=s.pending_focus.take();
+                    self.focus_notify.notify_one();
+                    tracing::info!(event="focus_granted",peer,epoch);
+                }
+            }
+            Control::InputProbe { epoch, seq } => {
+                if p.receive_epoch!=Some(epoch) {return Ok(())}
+                let lease=s.lease.as_mut().context("missing receiver lease")?;
+                if !lease.receive(seq,Instant::now()) {return Ok(())}
+                anyhow::ensure!(self.platform.input_ready() && self.server_allows(peer,"allow_input"), "input unavailable");
+                self.platform.arm_input(s.generation,lease.deadline,true)?;
+                p.sender.try_send(Control::InputAck { epoch, seq }).context("input ACK queue full")?;
+            }
             Control::Focus { epoch, active, return_edge } => {
                 if p.last_epoch
                     .is_some_and(|last| epoch < last || (active && epoch == last))
@@ -1631,7 +1722,7 @@ impl App {
                     }
                     return Ok(());
                 }
-                if self.platform.status().emergency_latched
+                if !s.peers[peer].capabilities.features.input_control_ack || !self.platform.input_ready()
                     || !self.server_allows(peer,"allow_input")
                     || (self.takeover_active()
                         && !self
@@ -1646,6 +1737,8 @@ impl App {
                     return Ok(());
                 }
                 self.release_locked(s, "incoming_focus", !renewing)?;
+                s.generation = self.platform.input_generation();
+                s.lease = Some(Lease::new(Instant::now()));
                 let p = s.peers.get_mut(peer).unwrap();
                 p.return_edge = return_edge.filter(|e| matches!(e.as_str(),"left"|"right"|"top"|"bottom"));
                 p.receive_epoch = Some(epoch);
@@ -1660,7 +1753,7 @@ impl App {
             }
             Control::ForceReleaseAllKeys { epoch } => {
                 if s.focus
-                    .as_ref()
+                    .as_ref().or(s.pending_focus.as_ref())
                     .is_some_and(|(id, current)| id == peer && epoch == Some(*current))
                     || (epoch.is_none() && p.receive_epoch.is_some())
                 {
@@ -2470,7 +2563,7 @@ mod reconnect_stability_tests {
             if explicit { y.peer_edges.lock().unwrap().insert(x.node_id.clone(),back.into()); }
             tx.send(DesktopEvent::Edge { side:side.into(), fraction:0.5 }).await?;
             let entry = crate::modules::mode::edge_point([0,0,1920,1080],side,0.5,true);
-            wait_until(|| *dy.cursor.lock().unwrap()==entry && dy.edges.lock().unwrap().as_slice()==[back]).await?;
+            wait_until(|| dx.forwarding.load(Ordering::SeqCst) && *dy.cursor.lock().unwrap()==entry && dy.edges.lock().unwrap().as_slice()==[back]).await?;
             assert!(dx.forwarding.load(Ordering::SeqCst));
             ty.send(DesktopEvent::Edge { side:back.into(), fraction:0.5 }).await?;
             wait_until(|| x.focus_target()=="local").await?;
@@ -2756,6 +2849,7 @@ mod reconnect_stability_tests {
             })
         };
         app.switch(&a)?;
+        wait_until(|| app.focus_target()==a).await?;
         press()?;
         app.switch(&b)?;
         wait_until(|| remote.packets.lock().unwrap().len() >= 4).await?;
@@ -2803,6 +2897,7 @@ mod reconnect_stability_tests {
         assert!(app.status()?["controlled_by"].is_null());
         assert!(app.is_peer_connected(&b));
         app.switch(&b)?;
+        wait_until(|| app.focus_target()==b).await?;
         app.received(
             &b,
             token,
@@ -2831,6 +2926,7 @@ mod reconnect_stability_tests {
         } else {
             endpoints[1].close(0u32.into(), b"restart");
         }
+        tokio::time::timeout(Duration::from_millis(1000), wait_until(|| !desktop.forwarding.load(Ordering::SeqCst))).await??;
         wait_until(|| !app.state.lock().unwrap().peers.contains_key(&b)).await?;
         assert_eq!(app.focus_target(), "local");
         assert!(!desktop.forwarding.load(Ordering::SeqCst));

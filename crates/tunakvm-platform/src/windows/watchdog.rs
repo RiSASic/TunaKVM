@@ -8,8 +8,6 @@ use windows::{
         Foundation::*,
         Media::Audio::{Endpoints::*, *},
         System::{Com::*, Threading::*},
-        UI::Input::KeyboardAndMouse::*,
-        UI::WindowsAndMessaging::ClipCursor,
     },
 };
 fn wide(s: &str) -> Vec<u16> {
@@ -52,6 +50,7 @@ pub fn monitor(pid: u32, seconds: Option<u64>, audio: &Path, ready: &Path) -> Re
             }
         }
         let _handle = Handle(process);
+        let ledger = super::input::ledger::Ledger::map(pid, false)?;
         // Snapshot only the inactive dedicated output. Never detach a pre-existing screen.
         let displays = super::video::idle_outputs();
         std::fs::write(ready, b"ready")?;
@@ -66,23 +65,8 @@ pub fn monitor(pid: u32, seconds: Option<u64>, audio: &Path, ready: &Path) -> Re
         );
         let started = Instant::now();
         let mut errors = Vec::<String>::new();
-        if let Err(e) = ClipCursor(None) {
-            errors.push(format!("cursor: {e}"));
-        }
-        let events: Vec<INPUT> = (1..=254u16)
-            .map(|vk| INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 {
-                    ki: KEYBDINPUT {
-                        wVk: VIRTUAL_KEY(vk),
-                        dwFlags: KEYEVENTF_KEYUP,
-                        ..Default::default()
-                    },
-                },
-            })
-            .collect();
-        if SendInput(&events, std::mem::size_of::<INPUT>() as i32) != events.len() as u32 {
-            errors.push("SendInput incomplete (possibly UIPI)".into());
+        if let Err(e) = ledger.recover() {
+            errors.push(format!("input recovery: {e:#}"));
         }
         if audio.exists() {
             let result = (|| -> Result<()> {

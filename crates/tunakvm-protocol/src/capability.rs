@@ -18,6 +18,8 @@ pub enum Codec {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Features {
+    #[serde(default)]
+    pub input_control_ack: bool,
     pub virtual_display: bool,
     pub hardware_encode: bool,
     pub hardware_decode: bool,

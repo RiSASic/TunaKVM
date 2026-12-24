@@ -1,0 +1,610 @@
+//! Three independent loops: Win32 callbacks, ordered injection and fail-open
+//! supervision. No callback takes a mutex or waits for an executor.
+use super::*;
+use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
+use windows::Win32::System::StationsAndDesktops::*;
+
+#[derive(Default)]
+pub(super) struct Safety {
+    clock: OnceLock<Instant>,
+    deadline: AtomicU64,
+    pub generation: AtomicU64,
+    pub captured: AtomicU32,
+    pub routes: AtomicBool,
+    pub receiving: AtomicBool,
+    pub installed: AtomicBool,
+    pub dirty: AtomicBool,
+    pub locked: AtomicBool,
+    pub stop: AtomicBool,
+    pub hook_alive: AtomicU64,
+    inject_alive: AtomicU64,
+    physical: AtomicU32,
+    point: AtomicU64,
+    moved: AtomicBool,
+    third_party: AtomicU64,
+    peak_us: AtomicU64,
+    debug: AtomicU64,
+}
+impl Safety {
+    pub fn now(&self) -> u64 {
+        1 + self.clock.get_or_init(Instant::now).elapsed().as_micros() as u64
+    }
+    pub fn healthy(&self) -> bool {
+        let now = self.now();
+        [
+            self.hook_alive.load(Acquire),
+            self.inject_alive.load(Acquire),
+        ]
+        .iter()
+        .all(|t| now.saturating_sub(*t) < 400_000)
+    }
+    pub fn valid(&self) -> bool {
+        self.now() < self.deadline.load(Acquire)
+    }
+    pub fn arm(&self, deadline: Instant, receiving: bool) -> Result<()> {
+        let now = self.now();
+        let remaining = deadline
+            .saturating_duration_since(Instant::now())
+            .as_micros() as u64;
+        anyhow::ensure!(remaining > 0, "expired input grant");
+        self.receiving.store(receiving, Release);
+        self.deadline.store(now + remaining, Release);
+        Ok(())
+    }
+}
+
+pub(super) fn desktop_active() -> bool {
+    unsafe {
+        let Ok(d) = GetThreadDesktop(GetCurrentThreadId()) else {
+            return false;
+        };
+        let mut active = 0i32;
+        GetUserObjectInformationW(
+            HANDLE(d.0),
+            UOI_IO,
+            Some((&mut active as *mut i32).cast()),
+            4,
+            None,
+        )
+        .is_ok()
+            && active != 0
+    }
+}
+
+pub(super) struct WorkerGuard<'a>(pub &'a Native);
+impl Drop for WorkerGuard<'_> {
+    fn drop(&mut self) {
+        self.0.latched.store(true, Release);
+        self.0.revoke();
+        let _ = self.0.events.try_send(DesktopEvent::Emergency);
+    }
+}
+const MODIFIERS: [u16; 8] = [0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0x5b, 0x5c];
+
+impl Native {
+    pub fn disabled(&self)->bool {self.latched.load(Acquire)}
+    pub fn debug_watchdog(&self, seconds: u64) {
+        self.safety
+            .debug
+            .store(self.safety.now() + seconds * 1_000_000, Release);
+        tracing::warn!(event = "debug_watchdog_armed", seconds);
+    }
+    pub(super) fn refresh_async(&self) {
+        unsafe {
+            let _ = PostThreadMessageW(
+                self.thread_id.load(Acquire),
+                WM_APP + 7,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    }
+    pub(super) unsafe fn refresh_hooks(&self) -> Result<()> {
+        let install = self.safety.routes.load(Acquire) && !self.latched.load(Acquire);
+        if install == self.safety.installed.load(Acquire) {
+            return Ok(());
+        }
+        GUARD.with(|cell| -> Result<()> {
+            let mut guard = cell.borrow_mut();
+            let hooks = guard.as_mut().context("no window")?;
+            if install {
+                let module = GetModuleHandleW(None)?;
+                hooks.keyboard =
+                    SetWindowsHookExW(WH_KEYBOARD_LL, Some(key_hook), Some(module.into()), 0)?;
+                hooks.mouse =
+                    SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), Some(module.into()), 0)?;
+            } else {
+                UnhookWindowsHookEx(hooks.mouse)?;
+                hooks.mouse = HHOOK::default();
+                UnhookWindowsHookEx(hooks.keyboard)?;
+                hooks.keyboard = HHOOK::default();
+                PHYSICAL.with(|k| *k.borrow_mut() = KeyBitmap::default());
+                self.safety.physical.store(0, Release);
+                self.safety.captured.store(0, Release);
+            }
+            self.safety.installed.store(install, Release);
+            tracing::info!(event = "input_hooks", install);
+            Ok(())
+        })
+    }
+    pub(super) fn release_modifiers(&self) {
+        let mask = self.safety.physical.load(Acquire);
+        for (i, vk) in MODIFIERS.into_iter().enumerate() {
+            if mask & (1 << i) != 0 {
+                unsafe {
+                    if let Ok(up) = packet_input(&Packet::Key {
+                        vk,
+                        scan: 0,
+                        extended: matches!(vk, 0xa3 | 0xa5 | 0x5b | 0x5c),
+                        down: false,
+                    }) {
+                        let _ = SendInput(&[up], std::mem::size_of::<INPUT>() as i32);
+                    }
+                }
+            }
+        }
+    }
+    pub(super) fn revoke(&self) {
+        self.safety.generation.fetch_add(1, AcqRel);
+        self.safety.deadline.store(0, Release);
+        self.forwarding.store(false, Release);
+        self.safety.receiving.store(false, Release);
+        self.safety.moved.store(false, Release);
+        self.dx.store(0, Release);
+        self.dy.store(0, Release);
+        if self.ledger.clipped.swap(false, AcqRel) && unsafe { ClipCursor(None) }.is_err() {
+            self.ledger.clipped.store(true, Release);
+        }
+    }
+    pub(super) fn escape(&self) {
+        self.revoke();
+        self.release_modifiers();
+        super::super::video::emergency_stop();
+        let _ = self.events.try_send(DesktopEvent::Emergency);
+    }
+
+    pub(super) fn start_workers(
+        self: &Arc<Self>,
+        rx: std::sync::mpsc::Receiver<NativeCommand>,
+    ) -> Result<()> {
+        self.safety.now();
+        let mut workers = self.workers.lock().unwrap();
+        let n = self.clone();
+        workers.push(
+            thread::Builder::new()
+                .name("tunakvm-inject".into())
+                .spawn(move || {
+                    let _guard = WorkerGuard(&n);
+                    n.injector.store(unsafe { GetCurrentThreadId() }, Release);
+                    let _ = disable_thread_ime();
+                    let mut generation = n.input_generation();
+                    let mut cleanup = false;
+                    let mut edges = EdgeDetector::default();
+                    while !n.safety.stop.load(Acquire) {
+                        n.safety.inject_alive.store(n.safety.now(), Release);
+                        let cmd = rx.recv_timeout(Duration::from_millis(8));
+                        let current = n.input_generation();
+                        if generation != current || cleanup {
+                            generation = current;
+                            cleanup = n.release().is_err();
+                            edges = EdgeDetector::default();
+                            if cleanup {
+                                n.blocked.store(true, Release);
+                                continue;
+                            }
+                        }
+                        let Ok(cmd) = cmd else { continue };
+                        if cmd.generation != generation {
+                            continue;
+                        }
+                        let result = match cmd.action {
+                            NativeAction::Place(x, y) => n.place_cursor(x, y),
+                            _ if !n.safety.valid() || !n.safety.receiving.load(Acquire) => continue,
+                            NativeAction::Unified(frame, bounds) => n.inject_mapped(&frame, bounds),
+                            NativeAction::Inject(p, bounds) => {
+                                let result = match bounds {
+                                    Some(rect) => n.inject_in_display(&p, rect),
+                                    None => n.inject(&p),
+                                };
+                                if result.is_ok() && n.input_generation() == generation {
+                                    if let Packet::Motion { dx, dy } = p {
+                                        let mut pt = POINT::default();
+                                        if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+                                            edges.check(&n, pt, Some((dx, dy)), bounds);
+                                        }
+                                    }
+                                }
+                                result
+                            }
+                        };
+                        if let Err(error) = result {
+                            n.revoke();
+                            tracing::warn!(event="inject_failed",%error);
+                        }
+                    }
+                    let _ = n.release();
+                })?,
+        );
+        let n = self.clone();
+        workers.push(
+            thread::Builder::new()
+                .name("tunakvm-lease".into())
+                .spawn(move || {
+                    let _guard = WorkerGuard(&n);
+                    let mut next_log = 0;
+                    let mut next_check = 0;
+                    while !n.safety.stop.load(Acquire) {
+                        let s = &n.safety;
+                        let now = s.now();
+                        let deadline = s.deadline.load(Acquire);
+                        let debug = s.debug.load(Acquire);
+                        if debug != 0 && now >= debug {
+                            s.debug.store(0, Release);
+                            n.latched.store(true, Release);
+                            n.escape();
+                            n.refresh_async();
+                            tracing::warn!(event = "debug_watchdog_fired");
+                        } else if deadline != 0 {
+                            let reason = if now >= deadline {
+                                Some("lease_timeout")
+                            } else if !s.healthy() {
+                                Some("worker_unresponsive")
+                            } else if now >= next_check {
+                                next_check = now + 40_000;
+                                (!desktop_active()
+                                    || (s.receiving.load(Acquire) && check_integrity().is_err()))
+                                .then_some("desktop_unavailable")
+                            } else {
+                                None
+                            };
+                            if let Some(reason) = reason {
+                                if s.deadline
+                                    .compare_exchange(deadline, 0, AcqRel, Acquire)
+                                    .is_ok()
+                                {
+                                    n.revoke();
+                                    tracing::warn!(event = "native_input_revoked", reason);
+                                }
+                            }
+                        } else if n.ledger.clipped.load(Acquire) {
+                            n.revoke();
+                        }
+                        if now >= next_log {
+                            let peak_us = s.peak_us.swap(0, AcqRel);
+                            if peak_us > 1000 {
+                                tracing::warn!(event = "slow_hook", peak_us);
+                            }
+                            let count = s.third_party.swap(0, AcqRel);
+                            if count > 0 {
+                                tracing::info!(event = "injected_bypass", count);
+                            }
+                            next_log = now + 1_000_000;
+                        }
+                        thread::sleep(Duration::from_millis(4));
+                    }
+                })?,
+        );
+        let n = self.clone();
+        workers.push(
+            thread::Builder::new()
+                .name("tunakvm-edges".into())
+                .spawn(move || {
+                    let _guard = WorkerGuard(&n);
+                    let mut edges = EdgeDetector::default();
+                    let mut generation = n.input_generation();
+                    while !n.safety.stop.load(Acquire) {
+                        if n.safety.dirty.swap(false, AcqRel) {
+                            match topology() {
+                                Ok(v) => *n.topology.lock().unwrap() = v,
+                                Err(error) => {
+                                    tracing::warn!(event="topology_refresh_failed",%error);
+                                    n.revoke();
+                                }
+                            }
+                        }
+                        if generation != n.input_generation() {
+                            generation = n.input_generation();
+                            edges.reset();
+                        }
+                        if n.safety.moved.swap(false, AcqRel)
+                            && !n.forwarding.load(Acquire)
+                            && !n.safety.receiving.load(Acquire)
+                        {
+                            let xy = n.safety.point.load(Acquire);
+                            edges.check(
+                                &n,
+                                POINT {
+                                    x: xy as i32,
+                                    y: (xy >> 32) as i32,
+                                },
+                                None,
+                                None,
+                            );
+                        }
+                        thread::sleep(Duration::from_millis(if n.safety.installed.load(Acquire) {
+                            3
+                        } else {
+                            50
+                        }));
+                    }
+                })?,
+        );
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct EdgeDetector {
+    candidate: Option<(usize, Instant)>,
+    last: Option<POINT>,
+    leave_first: bool,
+}
+impl EdgeDetector {
+    fn reset(&mut self) {
+        *self = Self {
+            leave_first: true,
+            ..Self::default()
+        };
+    }
+    fn check(
+        &mut self,
+        n: &Native,
+        p: POINT,
+        motion: Option<(i32, i32)>,
+        bounds: Option<[i32; 4]>,
+    ) {
+        let previous = self.last.replace(p);
+        let topology = n.topology.lock().unwrap();
+        let rect = bounds.or_else(|| {
+            topology
+                .iter()
+                .map(|m| m.rect)
+                .find(|[l, t, r, b]| p.x >= *l && p.x < *r && p.y >= *t && p.y < *b)
+        });
+        let Some([l, t, r, b]) = rect else {
+            self.candidate = None;
+            return;
+        };
+        let (dx, dy) = motion.unwrap_or((0, 0));
+        let edges = n.edges.lock().unwrap();
+        let sides = ["left", "right", "top", "bottom"];
+        let touching = [p.x <= l + 2, p.x >= r - 3, p.y <= t + 2, p.y >= b - 3];
+        let adjacent = [(l - 1, p.y), (r, p.y), (p.x, t - 1), (p.x, b)];
+        let Some(i) = (0..4).find(|&i| {
+            touching[i]
+                && edges.iter().any(|e| e == sides[i])
+                && (bounds.is_some()
+                    || !topology.iter().any(|m| {
+                        let [x, y, right, bottom] = m.rect;
+                        let (a, b) = adjacent[i];
+                        a >= x && a < right && b >= y && b < bottom
+                    }))
+        }) else {
+            self.candidate = None;
+            self.leave_first = false;
+            return;
+        };
+        if self.leave_first {
+            return;
+        }
+        if motion.is_some() && ![dx < 0, dx > 0, dy < 0, dy > 0][i] {
+            self.candidate = None;
+            return;
+        }
+        if motion.is_none()
+            && n.max_edge_speed > 0
+            && previous.is_some_and(|old| {
+                old.x.abs_diff(p.x).max(old.y.abs_diff(p.y)) > n.max_edge_speed as u32
+            })
+        {
+            self.candidate = None;
+            return;
+        }
+        let now = Instant::now();
+        if !matches!(self.candidate,Some((side,_)) if side==i) {
+            self.candidate = Some((i, now));
+        }
+        if self
+            .candidate
+            .is_some_and(|(_, at)| now.duration_since(at) >= n.dwell)
+        {
+            let fraction = if i < 2 {
+                (p.y - t) as f64 / (b - t).max(1) as f64
+            } else {
+                (p.x - l) as f64 / (r - l).max(1) as f64
+            };
+            self.reset();
+            n.emit(DesktopEvent::Edge {
+                side: sides[i].into(),
+                fraction: fraction.clamp(0., 1.),
+            });
+        }
+    }
+}
+
+struct Sample<'a>(&'a Safety, Instant);
+impl Drop for Sample<'_> {
+    fn drop(&mut self) {
+        self.0
+            .peak_us
+            .fetch_max(self.1.elapsed().as_micros() as u64, Relaxed);
+    }
+}
+// Return true only when the callback deliberately consumes a physical event.
+unsafe extern "system" fn key_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 {
+        if let Some(n) = SHARED.get() {
+            let k = &*(l.0 as *const KBDLLHOOKSTRUCT);
+            if key_event(n, k, w.0 as u32) {
+                return LRESULT(1);
+            }
+        }
+    }
+    CallNextHookEx(None, code, w, l)
+}
+fn bypass(n: &Native, marker: usize, injected: bool) -> bool {
+    if marker == MARKER {
+        return true;
+    }
+    if injected {
+        n.safety.third_party.fetch_add(1, Relaxed);
+        if n.forwarding.load(Acquire) {
+            n.revoke();
+        }
+        return true;
+    }
+    n.latched.load(Acquire) || !n.safety.routes.load(Acquire) || n.safety.receiving.load(Acquire)
+}
+fn key_event(n: &Native, k: &KBDLLHOOKSTRUCT, msg: u32) -> bool {
+    let _sample = Sample(&n.safety, Instant::now());
+    if bypass(
+        n,
+        k.dwExtraInfo,
+        k.flags.0 & (LLKHF_INJECTED.0 | LLKHF_LOWER_IL_INJECTED.0) != 0,
+    ) {
+        return false;
+    }
+    let down = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
+    let vk = k.vkCode as u16;
+    let stroke = KeyStroke {
+        vk,
+        scan: k.scanCode as u16,
+        extended: k.flags.0 & LLKHF_EXTENDED.0 != 0,
+    };
+    let (ctrl, alt, shift, win, repeat) = PHYSICAL.with(|cell| {
+        let mut keys = cell.borrow_mut();
+        let repeat = keys.down(vk);
+        keys.update(stroke, down);
+        n.safety.captured.store(keys.count(), Relaxed);
+        (
+            keys.down(0xa2) || keys.down(0xa3) || keys.down(17),
+            keys.down(0xa4) || keys.down(0xa5) || keys.down(18),
+            keys.down(0xa0) || keys.down(0xa1) || keys.down(16),
+            keys.down(0x5b) || keys.down(0x5c),
+            repeat,
+        )
+    });
+    if let Some(i) = MODIFIERS.iter().position(|v| *v == vk) {
+        if down {
+            n.safety.physical.fetch_or(1 << i, Release);
+        } else {
+            n.safety.physical.fetch_and(!(1 << i), Release);
+        }
+    }
+    if down && ctrl && alt && vk == VK_F12.0 {
+        n.escape();
+        return true;
+    }
+    if down && ctrl && alt && vk == VK_F11.0 {
+        if !repeat {
+            n.emit(DesktopEvent::Toggle)
+        }
+        return true;
+    }
+    if down && !repeat {
+        let flags = alt as u32 | ((ctrl as u32) << 1) | ((shift as u32) << 2) | ((win as u32) << 3);
+        if let Some(index) = n
+            .scene_hotkeys
+            .iter()
+            .position(|s| s.key == vk as u32 && s.modifiers & 15 == flags)
+        {
+            unsafe {
+                let _ = PostThreadMessageW(
+                    n.thread_id.load(Acquire),
+                    WM_APP + 8,
+                    WPARAM(index),
+                    LPARAM(0),
+                );
+            }
+            return true;
+        }
+    }
+    if n.forwarding.load(Acquire) && n.safety.valid() {
+        n.emit(DesktopEvent::Input(Packet::Key {
+            vk,
+            scan: stroke.scan,
+            extended: stroke.extended,
+            down,
+        }));
+        return n.forwarding.load(Acquire);
+    }
+    false
+}
+unsafe extern "system" fn mouse_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 {
+        if let Some(n) = SHARED.get() {
+            let m = &*(l.0 as *const MSLLHOOKSTRUCT);
+            if mouse_event(n, m, w) {
+                return LRESULT(1);
+            }
+        }
+    }
+    CallNextHookEx(None, code, w, l)
+}
+fn mouse_event(n: &Native, m: &MSLLHOOKSTRUCT, w: WPARAM) -> bool {
+    let _sample = Sample(&n.safety, Instant::now());
+    if bypass(
+        n,
+        m.dwExtraInfo,
+        m.flags & (LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED) != 0,
+    ) {
+        return false;
+    }
+    if !n.forwarding.load(Acquire) {
+        if w.0 as u32 == WM_MOUSEMOVE {
+            n.safety
+                .point
+                .store(m.pt.x as u32 as u64 | ((m.pt.y as u64) << 32), Relaxed);
+            n.safety.moved.store(true, Release);
+        }
+        return false;
+    }
+    if !n.safety.valid() {
+        return false;
+    }
+    let p = match w.0 as u32 {
+        WM_LBUTTONDOWN => Some(Packet::Button {
+            button: 0,
+            down: true,
+        }),
+        WM_LBUTTONUP => Some(Packet::Button {
+            button: 0,
+            down: false,
+        }),
+        WM_RBUTTONDOWN => Some(Packet::Button {
+            button: 1,
+            down: true,
+        }),
+        WM_RBUTTONUP => Some(Packet::Button {
+            button: 1,
+            down: false,
+        }),
+        WM_MBUTTONDOWN => Some(Packet::Button {
+            button: 2,
+            down: true,
+        }),
+        WM_MBUTTONUP => Some(Packet::Button {
+            button: 2,
+            down: false,
+        }),
+        WM_XBUTTONDOWN | WM_XBUTTONUP => Some(Packet::Button {
+            button: if m.mouseData >> 16 == 1 { 3 } else { 4 },
+            down: w.0 as u32 == WM_XBUTTONDOWN,
+        }),
+        WM_MOUSEWHEEL => Some(Packet::Wheel {
+            vertical: (m.mouseData >> 16) as i16 as i32,
+            horizontal: 0,
+        }),
+        WM_MOUSEHWHEEL => Some(Packet::Wheel {
+            vertical: 0,
+            horizontal: (m.mouseData >> 16) as i16 as i32,
+        }),
+        _ => None,
+    };
+    if let Some(packet) = p {
+        n.emit(DesktopEvent::Input(packet));
+        return n.forwarding.load(Acquire);
+    }
+    // WM_MOUSEMOVE must pass through for WM_INPUT delivery.
+    false
+}

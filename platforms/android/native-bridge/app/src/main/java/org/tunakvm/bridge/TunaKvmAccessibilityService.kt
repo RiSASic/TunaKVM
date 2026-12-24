@@ -70,51 +70,51 @@ class TunaKvmAccessibilityService : AccessibilityService() {
         super.onDestroy()
     }
 
+    val cursorReady get() = cursorVisible && cursorView?.parent != null
+
     fun showCursor() {
-        mainHandler.post {
-            if (cursorVisible) return@post
-            val wm = windowManager ?: return@post
-            val dm = resources.displayMetrics
-            screenW = dm.widthPixels.toFloat().coerceAtLeast(320f)
-            screenH = dm.heightPixels.toFloat().coerceAtLeast(320f)
-            val view = CursorOverlayView(this)
-            val params = WindowManager.LayoutParams(
-                44,
-                44,
-                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
-                PixelFormat.TRANSLUCENT
-            ).apply {
-                gravity = Gravity.TOP or Gravity.START
-                x = cursorX.toInt()
-                y = cursorY.toInt()
-            }
-            runCatching {
-                wm.addView(view, params)
-                cursorView = view
-                cursorParams = params
-                cursorVisible = true
-            }
+        check(Looper.myLooper() == Looper.getMainLooper())
+        if (cursorVisible) return
+        val wm = windowManager ?: return
+        val dm = resources.displayMetrics
+        screenW = dm.widthPixels.toFloat().coerceAtLeast(320f)
+        screenH = dm.heightPixels.toFloat().coerceAtLeast(320f)
+        val view = CursorOverlayView(this)
+        val params = WindowManager.LayoutParams(
+            44,
+            44,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = cursorX.toInt()
+            y = cursorY.toInt()
+        }
+        runCatching {
+            wm.addView(view, params)
+            cursorView = view
+            cursorParams = params
+            cursorVisible = true
         }
     }
 
     fun hideCursor() {
-        mainHandler.post {
-            pending.removeAll { !it.release }
-            releaseKeys()
-            leftDown = false
-            endContinuation()
-            if (!cursorVisible) return@post
-            runCatching {
-                cursorView?.let { windowManager?.removeView(it) }
-            }
-            cursorView = null
-            cursorParams = null
-            cursorVisible = false
-            leftDown = false
+        check(Looper.myLooper() == Looper.getMainLooper())
+        pending.removeAll { !it.release }
+        releaseKeys()
+        leftDown = false
+        endContinuation()
+        if (!cursorVisible) return
+        runCatching {
+            cursorView?.let { windowManager?.removeView(it) }
         }
+        cursorView = null
+        cursorParams = null
+        cursorVisible = false
+        leftDown = false
     }
 
     private var drag: GestureDescription.StrokeDescription? = null
