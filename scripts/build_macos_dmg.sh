@@ -77,17 +77,27 @@ done
 
 echo "==> 4.5/5 对辅助进程与 TunaKVM.app 执行完整 Bundle 密封签名与校验"
 SIGN_ID="${APPLE_SIGNING_IDENTITY:-}"
+SIGN_KEYCHAIN=""
+LOCAL_CERT_USED=false
 if [[ -z "$SIGN_ID" ]]; then
-  if security find-identity -v -p codesigning 2>/dev/null | grep -q "TunaKVM Local Signing" \
-     || security find-identity -v -p codesigning /Library/Keychains/System.keychain 2>/dev/null | grep -q "TunaKVM Local Signing"; then
+  LOCAL_HASH="$(security find-identity -p codesigning /Library/Keychains/System.keychain 2>/dev/null | awk '/"TunaKVM Local Signing"/{print $2; exit}' || true)"
+  if [[ -n "$LOCAL_HASH" ]]; then
+    SIGN_ID="$LOCAL_HASH"
+    SIGN_KEYCHAIN="/Library/Keychains/System.keychain"
+    LOCAL_CERT_USED=true
+  elif security find-identity -v -p codesigning 2>/dev/null | grep -q "TunaKVM Local Signing"; then
     SIGN_ID="TunaKVM Local Signing"
+    LOCAL_CERT_USED=true
   else
     SIGN_ID="-"
   fi
 fi
-echo "    使用签名身份: $SIGN_ID"
+echo "    使用签名身份: $SIGN_ID${SIGN_KEYCHAIN:+ (keychain: $SIGN_KEYCHAIN)}"
 SIGN_ARGS=(--force --sign "$SIGN_ID")
-if [[ "$SIGN_ID" != "-" && "$SIGN_ID" != "TunaKVM Local Signing" ]]; then
+if [[ -n "$SIGN_KEYCHAIN" ]]; then
+  SIGN_ARGS+=(--keychain "$SIGN_KEYCHAIN")
+fi
+if [[ "$SIGN_ID" != "-" && "$LOCAL_CERT_USED" != "true" ]]; then
   SIGN_ARGS+=(--options runtime --timestamp)
 fi
 for bin in tunakvm-daemon tunakvm-cli tunakvm-macos-displayd tunakvm-macos-bridge; do

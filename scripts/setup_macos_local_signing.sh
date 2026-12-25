@@ -28,10 +28,15 @@ if [[ -z "$USER_NAME" || "$USER_NAME" == "root" || ! -d "$USER_HOME" ]]; then
   exit 2
 fi
 
-if ! /usr/bin/security find-identity -v -p codesigning /Library/Keychains/System.keychain 2>/dev/null | grep -q "$CERT_NAME"; then
+find_cert_hash() {
+  /usr/bin/security find-identity -p codesigning /Library/Keychains/System.keychain 2>/dev/null \
+    | awk -v name="\"$CERT_NAME\"" 'index($0, name) { print $2; exit }'
+}
+
+CERT_HASH="$(find_cert_hash || true)"
+if [[ -z "$CERT_HASH" ]]; then
   TMP="$(/usr/bin/mktemp -d)"
   chmod 700 "$TMP"
-  trap 'rm -rf "$TMP"' EXIT
   PASS="$(/usr/bin/openssl rand -hex 16)"
   cat > "$TMP/cert.cnf" <<'EOF'
 [ req ]
@@ -56,18 +61,19 @@ EOF
     -inkey "$TMP/key.pem" -in "$TMP/cert.pem" \
     -passout "pass:$PASS" -out "$TMP/cert.p12" >/dev/null 2>&1
 
+  # Import into System.keychain allowing /usr/bin/codesign without interactive trust prompt.
+  # Signing by SHA-1 hash generates a stable leaf-certificate Designated Requirement for TCC
+  # without calling SecTrustSettingsSetTrustSettings (which macOS blocks under osascript).
   /usr/bin/security import "$TMP/cert.p12" \
     -k /Library/Keychains/System.keychain \
     -P "$PASS" -T /usr/bin/codesign >/dev/null
-  /usr/bin/security add-trusted-cert -d -r trustRoot -p codeSign \
-    -k /Library/Keychains/System.keychain "$TMP/cert.pem"
 
-  # Best-effort import into user's unlocked login keychain so future non-root builds can also reuse it.
-  LOGIN_KC="$USER_HOME/Library/Keychains/login.keychain-db"
-  if [[ -f "$LOGIN_KC" ]]; then
-    /usr/bin/sudo -u "$USER_NAME" /usr/bin/security import "$TMP/cert.p12" \
-      -k "$LOGIN_KC" -P "$PASS" -T /usr/bin/codesign >/dev/null 2>&1 || true
-  fi
+  CERT_HASH="$(find_cert_hash || true)"
+fi
+
+if [[ -z "$CERT_HASH" ]]; then
+  echo "ERROR: Failed to locate imported certificate identity '$CERT_NAME'" >&2
+  exit 3
 fi
 
 # Atomically re-sign a staging copy to avoid mutating pages of the running executable in place.
@@ -84,11 +90,11 @@ trap cleanup_stage EXIT
 RES="$STAGING/Contents/Resources"
 for bin in tunakvm-daemon tunakvm-cli tunakvm-macos-displayd tunakvm-macos-bridge; do
   if [[ -x "$RES/$bin" ]]; then
-    /usr/bin/codesign --force --sign "$CERT_NAME" --keychain /Library/Keychains/System.keychain \
+    /usr/bin/codesign --force --sign "$CERT_HASH" --keychain /Library/Keychains/System.keychain \
       --identifier "io.tunakvm.desktop.$bin" "$RES/$bin"
   fi
 done
-/usr/bin/codesign --force --sign "$CERT_NAME" --keychain /Library/Keychains/System.keychain \
+/usr/bin/codesign --force --sign "$CERT_HASH" --keychain /Library/Keychains/System.keychain \
   --deep --identifier io.tunakvm.desktop "$STAGING"
 /usr/bin/codesign --verify --deep --strict "$STAGING"
 chown -R "$USER_NAME:admin" "$STAGING"
