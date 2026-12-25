@@ -35,6 +35,11 @@ class TunaKvmClient {
     await invoke<void>('reset_macos_privacy_permissions');
   }
 
+  public async setupMacosLocalSigning(): Promise<void> {
+    if (!isTauriRuntime()) return;
+    await invoke<void>('setup_macos_local_signing');
+  }
+
   public async checkGithubUpdate(): Promise<{
     current_version: string;
     latest_version: string;

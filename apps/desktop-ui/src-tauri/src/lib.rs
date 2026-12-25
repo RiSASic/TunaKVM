@@ -42,6 +42,34 @@ fn reset_macos_privacy_permissions() -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn setup_macos_local_signing(
+    app: AppHandle,
+    manager: State<'_, Arc<DaemonManager>>,
+) -> Result<(), String> {
+    let bundle = tokio::task::spawn_blocking(system::run_macos_local_signing_setup)
+        .await
+        .map_err(|e| format!("配置任务异常: {e}"))?
+        .map_err(|e| format!("{e:#}"))?;
+    let _ = manager.stop().await;
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(r#"sleep 1; /usr/bin/open -n -a "$1""#)
+            .arg("tunakvm-relaunch")
+            .arg(&bundle)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+        tray::request_exit(app, false);
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (app, bundle);
+    Ok(())
+}
+
+#[tauri::command]
 async fn check_github_update() -> Result<UpdateInfo, String> {
     tokio::task::spawn_blocking(system::check_github_update)
         .await
@@ -390,6 +418,7 @@ pub fn run() {
             get_local_host_info,
             open_macos_privacy_settings,
             reset_macos_privacy_permissions,
+            setup_macos_local_signing,
             check_github_update,
             open_external_url,
             ensure_daemon_running,

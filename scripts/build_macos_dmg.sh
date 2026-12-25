@@ -60,11 +60,13 @@ cp -f target/release/tunakvm-daemon "$RES_DIR/tunakvm-daemon"
 cp -f target/release/tunakvm-cli "$RES_DIR/tunakvm-cli"
 cp -f platforms/macos/.build/release/tunakvm-macos-displayd "$RES_DIR/tunakvm-macos-displayd"
 cp -f platforms/macos/.build/release/tunakvm-macos-bridge "$RES_DIR/tunakvm-macos-bridge"
+cp -f scripts/setup_macos_local_signing.sh "$RES_DIR/setup_macos_local_signing.sh"
 chmod 755 \
   "$RES_DIR/tunakvm-daemon" \
   "$RES_DIR/tunakvm-cli" \
   "$RES_DIR/tunakvm-macos-displayd" \
-  "$RES_DIR/tunakvm-macos-bridge"
+  "$RES_DIR/tunakvm-macos-bridge" \
+  "$RES_DIR/setup_macos_local_signing.sh"
 
 for required in tunakvm-daemon tunakvm-cli tunakvm-macos-displayd tunakvm-macos-bridge; do
   if [[ ! -x "$RES_DIR/$required" ]]; then

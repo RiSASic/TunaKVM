@@ -200,6 +200,118 @@ pub fn reset_macos_privacy_permissions() -> Result<()> {
 }
 
 #[cfg(target_os = "macos")]
+pub fn current_macos_app_bundle() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
+    let contents = exe.parent()?.parent()?;
+    let bundle = contents.parent()?;
+    (bundle.extension().and_then(|s| s.to_str()) == Some("app")).then(|| bundle.to_path_buf())
+}
+
+pub fn get_macos_signing_status() -> Option<serde_json::Value> {
+    #[cfg(target_os = "macos")]
+    {
+        let bundle = current_macos_app_bundle()?;
+        let out = Command::new("/usr/bin/codesign")
+            .args(["-dv", "--verbose=2"])
+            .arg(&bundle)
+            .output()
+            .ok()?;
+        let info = String::from_utf8_lossy(&out.stderr);
+        let adhoc = info.lines().any(|l| l.trim() == "Signature=adhoc");
+        let authority = info
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("Authority="))
+            .unwrap_or("")
+            .to_string();
+        let stable = out.status.success() && !adhoc && !authority.is_empty();
+        let autostart = login::status().enabled;
+        let helper_ready = bundle
+            .join("Contents/Resources/setup_macos_local_signing.sh")
+            .is_file();
+        Some(serde_json::json!({
+            "stable": stable,
+            "adhoc": adhoc,
+            "authority": authority,
+            "autostart": autostart,
+            "helper_ready": helper_ready,
+            "bundle_path": bundle.to_string_lossy(),
+        }))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn sh_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r#"'\''"#))
+}
+
+#[cfg(target_os = "macos")]
+fn applescript_quote(s: &str) -> String {
+    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// Invokes the bundled macOS privileged setup script via macOS's native Administrator / Touch ID dialog.
+/// Returns the app bundle path on success so the caller can stop the daemon and relaunch the newly signed app.
+pub fn run_macos_local_signing_setup() -> Result<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::io::Write;
+        let bundle = current_macos_app_bundle()
+            .context("当前未从 TunaKVM.app 应用程序包启动，请先将应用拖入「应用程序」目录后再运行")?;
+        let script = bundle.join("Contents/Resources/setup_macos_local_signing.sh");
+        anyhow::ensure!(script.is_file(), "安装包内缺少签名配置脚本，请更新到最新版本");
+
+        let user = std::env::var("USER").context("无法获取当前 macOS 用户名")?;
+        let home = std::env::var("HOME").context("无法获取当前用户主目录")?;
+        let uid_out = Command::new("/usr/bin/id").arg("-u").output()?;
+        let uid = String::from_utf8_lossy(&uid_out.stdout).trim().to_string();
+        anyhow::ensure!(!uid.is_empty(), "无法获取当前用户 UID");
+
+        let shell_cmd = format!(
+            "/bin/bash {} {} {} {} {}",
+            sh_single_quote(&script.to_string_lossy()),
+            sh_single_quote(&bundle.to_string_lossy()),
+            sh_single_quote(&user),
+            sh_single_quote(&uid),
+            sh_single_quote(&home),
+        );
+        let prompt = "TunaKVM 需要管理员权限安装本地受信签名证书并配置后台自启服务，完成后升级应用不再丢失系统权限。";
+        let applescript = format!(
+            "do shell script {} with administrator privileges with prompt {}",
+            applescript_quote(&shell_cmd),
+            applescript_quote(prompt),
+        );
+
+        let mut child = Command::new("/usr/bin/osascript")
+            .arg("-")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("无法拉起 macOS 管理员授权窗口")?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(applescript.as_bytes())?;
+        }
+        let out = child.wait_with_output()?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            if err.contains("-128") || err.contains("User canceled") {
+                bail!("已取消管理员授权");
+            }
+            bail!("配置永久签名与后台服务失败: {}", err.trim());
+        }
+        Ok(bundle)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        bail!("仅 macOS 支持本地永久签名与后台服务一键配置")
+    }
+}
+
+#[cfg(target_os = "macos")]
 mod login {
     use super::*;
     const LABEL: &str = "io.tunakvm.desktop.login";

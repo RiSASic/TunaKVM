@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# Optional one-time macOS setup script (requires sudo in user's Terminal):
-# 1. Creates & trusts a persistent local "TunaKVM Local Signing" code-signing certificate
-#    in System.keychain so future TunaKVM.app rebuilds retain macOS TCC permissions.
-# 2. Re-signs /Applications/TunaKVM.app with that certificate and resets stale ad-hoc TCC entries.
-# 3. Registers the Aqua-session LaunchAgent for background login autostart.
+# Bundled macOS privileged setup helper invoked from TunaKVM -> 环境检查
+# (via macOS native Administrator / Touch ID authorization dialog) or sudo:
+# 1. Creates & trusts a persistent local "TunaKVM Local Signing" code-signing cert in System.keychain.
+# 2. Atomically re-signs a staging copy of TunaKVM.app, verifies codesign, and swaps it in place.
+# 3. Resets stale ad-hoc TCC entries so the user's grants bind to the permanent certificate.
+# 4. Registers the Aqua-session LaunchAgent for background login autostart.
 set -euo pipefail
 
 if [[ "$(uname -s)" != "Darwin" ]]; then
@@ -12,15 +13,26 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
 fi
 
 CERT_NAME="TunaKVM Local Signing"
-APP_BUNDLE="/Applications/TunaKVM.app"
-USER_NAME="${SUDO_USER:-$(id -un)}"
-USER_HOME="$(dscl . -read "/Users/$USER_NAME" NFSHomeDirectory | awk '{print $2}')"
-USER_UID="$(id -u "$USER_NAME")"
+APP_BUNDLE="${1:-/Applications/TunaKVM.app}"
+USER_NAME="${2:-${SUDO_USER:-$(stat -f '%Su' /dev/console 2>/dev/null || id -un)}}"
+USER_UID="${3:-$(id -u "$USER_NAME")}"
+USER_HOME="${4:-$(dscl . -read "/Users/$USER_NAME" NFSHomeDirectory | awk '{print $2}')}"
 
-if ! security find-identity -v -p codesigning /Library/Keychains/System.keychain 2>/dev/null | grep -q "$CERT_NAME"; then
-  echo "==> Creating persistent local code-signing certificate: $CERT_NAME"
-  TMP="$(mktemp -d)"
+# Basic path safety: only sign a real TunaKVM.app bundle.
+if [[ ! -d "$APP_BUNDLE" || "$(basename "$APP_BUNDLE")" != "TunaKVM.app" ]]; then
+  echo "ERROR: Invalid TunaKVM.app path: $APP_BUNDLE" >&2
+  exit 2
+fi
+if [[ -z "$USER_NAME" || "$USER_NAME" == "root" || ! -d "$USER_HOME" ]]; then
+  echo "ERROR: Unable to resolve desktop user account" >&2
+  exit 2
+fi
+
+if ! /usr/bin/security find-identity -v -p codesigning /Library/Keychains/System.keychain 2>/dev/null | grep -q "$CERT_NAME"; then
+  TMP="$(/usr/bin/mktemp -d)"
+  chmod 700 "$TMP"
   trap 'rm -rf "$TMP"' EXIT
+  PASS="$(/usr/bin/openssl rand -hex 16)"
   cat > "$TMP/cert.cnf" <<'EOF'
 [ req ]
 default_bits       = 2048
@@ -36,30 +48,63 @@ basicConstraints = critical, CA:false
 keyUsage         = critical, digitalSignature
 extendedKeyUsage = critical, codeSigning
 EOF
-  openssl req -x509 -newkey rsa:2048 -nodes \
+  /usr/bin/openssl req -x509 -newkey rsa:2048 -nodes \
     -keyout "$TMP/key.pem" -out "$TMP/cert.pem" \
     -days 3650 -config "$TMP/cert.cnf" >/dev/null 2>&1
-  openssl pkcs12 -export -legacy \
+  # Use Apple's /usr/bin/openssl (LibreSSL) which exports macOS-compatible PKCS#12 directly.
+  /usr/bin/openssl pkcs12 -export \
     -inkey "$TMP/key.pem" -in "$TMP/cert.pem" \
-    -passout pass:tunakvm -out "$TMP/cert.p12" >/dev/null 2>&1
-  sudo security import "$TMP/cert.p12" -k /Library/Keychains/System.keychain -P tunakvm -T /usr/bin/codesign
-  sudo security add-trusted-cert -d -r trustRoot -p codeSign -k /Library/Keychains/System.keychain "$TMP/cert.pem"
-  echo "    Certificate installed and trusted in System.keychain."
-else
-  echo "==> Certificate '$CERT_NAME' already present in System.keychain."
+    -passout "pass:$PASS" -out "$TMP/cert.p12" >/dev/null 2>&1
+
+  /usr/bin/security import "$TMP/cert.p12" \
+    -k /Library/Keychains/System.keychain \
+    -P "$PASS" -T /usr/bin/codesign >/dev/null
+  /usr/bin/security add-trusted-cert -d -r trustRoot -p codeSign \
+    -k /Library/Keychains/System.keychain "$TMP/cert.pem"
+
+  # Best-effort import into user's unlocked login keychain so future non-root builds can also reuse it.
+  LOGIN_KC="$USER_HOME/Library/Keychains/login.keychain-db"
+  if [[ -f "$LOGIN_KC" ]]; then
+    /usr/bin/sudo -u "$USER_NAME" /usr/bin/security import "$TMP/cert.p12" \
+      -k "$LOGIN_KC" -P "$PASS" -T /usr/bin/codesign >/dev/null 2>&1 || true
+  fi
 fi
 
-if [[ -d "$APP_BUNDLE" ]]; then
-  echo "==> Signing $APP_BUNDLE with '$CERT_NAME'"
-  RES="$APP_BUNDLE/Contents/Resources"
-  for bin in tunakvm-daemon tunakvm-cli tunakvm-macos-displayd tunakvm-macos-bridge; do
-    [[ -x "$RES/$bin" ]] && sudo codesign --force --sign "$CERT_NAME" --identifier "io.tunakvm.desktop.$bin" "$RES/$bin"
-  done
-  sudo codesign --force --sign "$CERT_NAME" --deep --identifier io.tunakvm.desktop "$APP_BUNDLE"
-  codesign --verify --deep --strict --verbose=2 "$APP_BUNDLE"
-  sudo -u "$USER_NAME" tccutil reset All io.tunakvm.desktop || true
-fi
+# Atomically re-sign a staging copy to avoid mutating pages of the running executable in place.
+PARENT_DIR="$(dirname "$APP_BUNDLE")"
+STAGING="$PARENT_DIR/.TunaKVM.resign.$$.app"
+BACKUP="$PARENT_DIR/.TunaKVM.backup.$$.app"
+cleanup_stage() {
+  rm -rf "$STAGING" "$BACKUP"
+  [[ -n "${TMP:-}" ]] && rm -rf "$TMP"
+}
+trap cleanup_stage EXIT
 
+/usr/bin/ditto "$APP_BUNDLE" "$STAGING"
+RES="$STAGING/Contents/Resources"
+for bin in tunakvm-daemon tunakvm-cli tunakvm-macos-displayd tunakvm-macos-bridge; do
+  if [[ -x "$RES/$bin" ]]; then
+    /usr/bin/codesign --force --sign "$CERT_NAME" --keychain /Library/Keychains/System.keychain \
+      --identifier "io.tunakvm.desktop.$bin" "$RES/$bin"
+  fi
+done
+/usr/bin/codesign --force --sign "$CERT_NAME" --keychain /Library/Keychains/System.keychain \
+  --deep --identifier io.tunakvm.desktop "$STAGING"
+/usr/bin/codesign --verify --deep --strict "$STAGING"
+chown -R "$USER_NAME:admin" "$STAGING"
+
+mv "$APP_BUNDLE" "$BACKUP"
+if ! mv "$STAGING" "$APP_BUNDLE"; then
+  mv "$BACKUP" "$APP_BUNDLE" || true
+  echo "ERROR: Failed to replace $APP_BUNDLE" >&2
+  exit 3
+fi
+rm -rf "$BACKUP"
+
+# Clear stale ad-hoc TCC records so macOS binds future grants to the persistent certificate.
+/usr/bin/sudo -u "$USER_NAME" /usr/bin/tccutil reset All io.tunakvm.desktop >/dev/null 2>&1 || true
+
+# Register Aqua-session LaunchAgent for background login autostart.
 PLIST="$USER_HOME/Library/LaunchAgents/io.tunakvm.desktop.login.plist"
 mkdir -p "$(dirname "$PLIST")"
 cat > "$PLIST" <<EOF
@@ -67,14 +112,16 @@ cat > "$PLIST" <<EOF
 <plist version="1.0"><dict>
 <key>Label</key><string>io.tunakvm.desktop.login</string>
 <key>AssociatedBundleIdentifiers</key><array><string>io.tunakvm.desktop</string></array>
-<key>ProgramArguments</key><array><string>/Applications/TunaKVM.app/Contents/MacOS/tunakvm-desktop-ui</string><string>--minimized</string></array>
+<key>ProgramArguments</key><array><string>$APP_BUNDLE/Contents/MacOS/tunakvm-desktop-ui</string><string>--minimized</string></array>
 <key>LimitLoadToSessionType</key><string>Aqua</string>
 <key>RunAtLoad</key><true/>
 <key>KeepAlive</key><dict><key>Crashed</key><true/></dict>
 </dict></plist>
 EOF
 chown "$USER_NAME:staff" "$PLIST"
-plutil -lint "$PLIST"
-sudo -u "$USER_NAME" launchctl bootout "gui/$USER_UID/io.tunakvm.desktop.login" 2>/dev/null || true
-sudo -u "$USER_NAME" launchctl bootstrap "gui/$USER_UID" "$PLIST" || true
-echo "==> Done! LaunchAgent registered and persistent local signing configured."
+/usr/bin/plutil -lint "$PLIST" >/dev/null
+/usr/bin/sudo -u "$USER_NAME" /bin/launchctl enable "gui/$USER_UID/io.tunakvm.desktop.login" >/dev/null 2>&1 || true
+if ! /usr/bin/sudo -u "$USER_NAME" /bin/launchctl print "gui/$USER_UID/io.tunakvm.desktop.login" >/dev/null 2>&1; then
+  /usr/bin/sudo -u "$USER_NAME" /bin/launchctl bootstrap "gui/$USER_UID" "$PLIST" >/dev/null 2>&1 || true
+fi
+echo "OK"

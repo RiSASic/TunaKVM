@@ -64,7 +64,7 @@ fn audio_summary(devices: &Value) -> Option<Value> {
 }
 
 pub async fn check() -> Value {
-    let (permissions, audio, usb, windows) = tokio::join!(
+    let (permissions, audio, usb, windows, signing) = tokio::join!(
         query("permissions.get"),
         query("audio.list-devices"),
         async {
@@ -74,7 +74,13 @@ pub async fn check() -> Value {
                 Value::Null
             }
         },
-        windows_details()
+        windows_details(),
+        async {
+            tokio::task::spawn_blocking(crate::system::get_macos_signing_status)
+                .await
+                .ok()
+                .flatten()
+        }
     );
     let env = &usb["environment"];
     json!({
@@ -87,7 +93,8 @@ pub async fn check() -> Value {
         "audio": audio_summary(&audio),
         "exportTool": env["export_tool_ready"],
         "importTool": env["import_tool_ready"],
-        "windows": windows
+        "windows": windows,
+        "signing": signing
     })
 }
 

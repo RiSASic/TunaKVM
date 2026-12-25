@@ -14,6 +14,7 @@ interface Report {
   video?: { ready: Flag; reason?: string | null } | null;
   audio?: { render: number; capture: number } | null;
   windows?: Record<'obs' | 'camera' | 'exportDriver' | 'importDriver' | 'exportExe' | 'audioService', Flag> | null;
+  signing?: { stable: boolean; adhoc: boolean; authority: string; autostart: boolean; helper_ready: boolean; bundle_path: string } | null;
   exportTool: Flag;
   importTool: Flag;
 }
@@ -24,6 +25,7 @@ interface Item {
   steps: string;
   repo?: string;
   pane?: Pane;
+  setupSigning?: boolean;
 }
 
 function status(flag: Flag, yes = '已检出', no = '未检出') {
@@ -75,6 +77,21 @@ function checks(data: Report): Item[] {
       steps: '在系统“服务”中找到 Windows Audio，启动服务并检查其依赖服务。回到系统声音设置确认本机可以正常播放。',
     });
   } else if (data.platform === 'macos') {
+    const sig = data.signing;
+    if (sig) {
+      const ok = Boolean(sig.stable && sig.autostart);
+      rows.push({
+        name: '本地永久签名与后台服务',
+        ok,
+        setupSigning: !ok && sig.helper_ready,
+        detail: sig.stable
+          ? `签名：${sig.authority} · 后台自启${sig.autostart ? '已注册' : '未启用'}`
+          : `当前为临时签名（升级后将失效并需重授权限）· 后台自启${sig.autostart ? '已注册' : '未启用'}`,
+        steps: sig.stable
+          ? '已绑定本机受信代码签名证书，后续覆盖升级 TunaKVM 不会丢失辅助功能/输入监控/屏幕录制授权。'
+          : '点击下方按钮并通过系统管理员密码或触控 ID 确认，应用将自动安装本地受信签名证书、重签自身、注册后台自启服务并自动重启，之后再勾选下方系统权限即可长期保持有效。',
+      });
+    }
     for (const [pane, name] of [['accessibility', '辅助功能'], ['input_monitoring', '输入监控'], ['screen_recording', '屏幕录制'], ['microphone', '麦克风']] as const) {
       const ok = data.system?.[pane];
       const steps = pane === 'microphone'
@@ -158,6 +175,23 @@ export function ReadinessPanel() {
       setPending(false);
     }
   }
+  async function setupMacosSigning() {
+    if (active.current) return;
+    active.current = true;
+    setPending(true);
+    setError('');
+    setNotice('请在弹出的系统管理员窗口中输入密码或使用触控 ID，完成后应用将自动重启…');
+    try {
+      await client.setupMacosLocalSigning();
+      setNotice('配置完成，正在自动重启 TunaKVM…');
+    } catch (e) {
+      setNotice('');
+      setError(String(e));
+    } finally {
+      active.current = false;
+      setPending(false);
+    }
+  }
   useEffect(() => { void refresh(); }, []);
   const items = report ? checks(report) : [];
   const macMissing = report?.platform === 'macos' && (['accessibility', 'input_monitoring', 'screen_recording', 'microphone'] as const).some(k => report.system?.[k] === false);
@@ -187,7 +221,7 @@ export function ReadinessPanel() {
       {notice && <p role="status" className="text-xs text-emerald-700 dark:text-emerald-400">{notice}</p>}
       {error && <p role="alert" className="text-sm text-red-600 dark:text-red-400">{error}</p>}
       {report && <div key={JSON.stringify(report)} className="divide-y divide-line overflow-hidden rounded-xl border border-line bg-surface-light dark:divide-line-dark dark:border-line-dark dark:bg-surface-dark">
-        {items.map(({ name, detail, steps, ok, repo, pane }) => (
+        {items.map(({ name, detail, steps, ok, repo, pane, setupSigning }) => (
           <details key={name} className="group" open={ok === false}>
             <summary className="flex cursor-pointer list-none items-center gap-3 px-4 py-3 hover:bg-subtle-light dark:hover:bg-subtle-dark">
               <div className="min-w-0 flex-1">
@@ -200,6 +234,11 @@ export function ReadinessPanel() {
             <div className="px-4 pb-4 text-xs leading-5 text-ink-secondary dark:text-ink-darkSecondary">
               {ok == null && <p>检查未返回结果。请检查后台服务或系统访问权限后复检，再决定是否需要安装。</p>}
               <p>{steps}</p>
+              {setupSigning && (
+                <button type="button" disabled={pending} onClick={setupMacosSigning} className="mt-2 inline-flex items-center gap-1.5 rounded-lg bg-accent px-3 py-1.5 text-xs font-medium text-white disabled:opacity-60">
+                  一键配置永久签名与后台服务（需系统管理员授权）
+                </button>
+              )}
               {(repo || pane) && <button type="button" className="mt-2 inline-flex items-center gap-1 text-accent dark:text-blue-400" onClick={() => {
                 const action = pane ? client.openMacosPrivacySettings(pane) : client.openExternalUrl('https://github.com/' + repo + '/releases');
                 void action.catch(e => setError('打开失败。' + String(e)));
