@@ -76,7 +76,8 @@ done
 echo "==> 4.5/5 对辅助进程与 TunaKVM.app 执行完整 Bundle 密封签名与校验"
 SIGN_ID="${APPLE_SIGNING_IDENTITY:-}"
 if [[ -z "$SIGN_ID" ]]; then
-  if security find-identity -v -p codesigning 2>/dev/null | grep -q "TunaKVM Local Signing"; then
+  if security find-identity -v -p codesigning 2>/dev/null | grep -q "TunaKVM Local Signing" \
+     || security find-identity -v -p codesigning /Library/Keychains/System.keychain 2>/dev/null | grep -q "TunaKVM Local Signing"; then
     SIGN_ID="TunaKVM Local Signing"
   else
     SIGN_ID="-"

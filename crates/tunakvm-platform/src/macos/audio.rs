@@ -73,9 +73,10 @@ impl AudioService for Audio {
             "invalid gain or unsupported endpoint routing"
         );
         self.media.lock().unwrap().clear();
-        self.system
+        let status = self.system
             .rpc("audio.configure", serde_json::to_value(&s)?)?;
         *self.settings.lock().unwrap() = s;
+        self.status.set(status);
         Ok(())
     }
     fn receive(&self, peer: String, frame: AudioFrame) -> Result<()> {
@@ -112,6 +113,11 @@ impl AudioService for Audio {
     fn stop(&self) -> Result<()> {
         self.system.rpc("audio.stop", json!({}))?;
         self.media.lock().unwrap().clear();
+        if let Ok(status) = self.system.rpc("audio.status", json!({})) {
+            self.status.set(status);
+        } else {
+            self.status.invalidate();
+        }
         Ok(())
     }
 }

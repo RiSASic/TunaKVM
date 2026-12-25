@@ -156,6 +156,12 @@ impl StatusCache {
         cache
     }
 
+    fn set(&self, value: Value) {
+        let mut sample = self.sample.lock().unwrap();
+        self.revision.fetch_add(1, Ordering::Release);
+        *sample = Some((std::time::Instant::now(), value));
+    }
+
     fn invalidate(&self) {
         let mut sample = self.sample.lock().unwrap();
         self.revision.fetch_add(1, Ordering::Release);

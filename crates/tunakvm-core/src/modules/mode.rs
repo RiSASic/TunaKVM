@@ -27,23 +27,82 @@ impl App {
         if !["left", "right", "top", "bottom"].contains(&edge) {
             bail!("invalid edge");
         }
-        // Validate local conflicts before changing the remote return edge.
-        if self
-            .peer_edges
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|(id, e)| id != peer && e == edge)
+        self.peer_connection(peer)
+            .context("topology peer must be online")?;
+
+        // Best-effort sync of the opposite return edge on the target peer.
+        // In 3+ device topologies, the peer's opposite edge may already belong to a 3rd peer;
+        // do not block local placement because Control::Focus dynamically carries return_edge.
+        let mut remote_synced = true;
+        let mut remote_conflict = false;
+        if let Err(err) = self
+            .module_call(
+                peer,
+                "topology.peer_edge",
+                json!({"peer_id":self.node_id,"edge":opposite(edge)}),
+            )
+            .await
         {
-            bail!("edge already assigned");
+            let msg = format!("{err:#}");
+            if msg.contains("edge already assigned") {
+                remote_synced = false;
+                remote_conflict = true;
+            } else {
+                return Err(err);
+            }
         }
-        self.module_call(
-            peer,
-            "topology.peer_edge",
-            json!({"peer_id":self.node_id,"edge":opposite(edge)}),
-        )
-        .await?;
-        self.apply_peer_edge(params)
+
+        // Compute any local swap AND commit atomically under lock so concurrent remote updates cannot race.
+        let swapped: Option<(String, String)> = {
+            let mut edges = self.peer_edges.lock().unwrap();
+            let mut next = edges.clone();
+            let swap_entry = if let Some((other_id, _)) = edges.iter().find(|(id, e)| id.as_str() != peer && e.as_str() == edge) {
+                let other_id = other_id.clone();
+                let current_peer_edge = edges.get(peer).cloned().filter(|e| e != edge);
+                let new_edge = current_peer_edge.unwrap_or_else(|| {
+                    ["left", "right", "top", "bottom"]
+                        .iter()
+                        .find(|&&cand| {
+                            cand != edge
+                                && !edges
+                                    .iter()
+                                    .any(|(id, e)| id != &other_id && id != peer && e == cand)
+                        })
+                        .copied()
+                        .unwrap_or_else(|| opposite(edge))
+                        .to_string()
+                });
+                next.insert(other_id.clone(), new_edge.clone());
+                Some((other_id, new_edge))
+            } else {
+                None
+            };
+            next.insert(peer.to_string(), edge.to_string());
+            self.platform.set_edges(next.values().cloned().collect())?;
+            *edges = next;
+            swap_entry
+        };
+
+        // Best-effort notify swapped peer if it is online.
+        if let Some((ref other_id, ref other_edge)) = swapped {
+            if self.is_peer_connected(other_id) {
+                let _ = self
+                    .module_call(
+                        other_id,
+                        "topology.peer_edge",
+                        json!({"peer_id":self.node_id,"edge":opposite(other_edge)}),
+                    )
+                    .await;
+            }
+        }
+
+        Ok(json!({
+            "peer_id": peer,
+            "edge": edge,
+            "remote_synced": remote_synced,
+            "remote_conflict": remote_conflict,
+            "swapped": swapped.map(|(id, e)| json!({"peer_id": id, "edge": e})),
+        }))
     }
     pub fn apply_peer_edge(&self, params: Value) -> Result<Value> {
         if self.takeover_active() {

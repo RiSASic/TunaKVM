@@ -18,7 +18,7 @@ final class NativeServer {
  let socketPath:String;let deadline:Date;let owner:pid_t
  let lock=NSRecursiveLock();let ioQueue=DispatchQueue(label:"TunaKVM.events")
  var eventFD:Int32 = -1;var videoFD:[UInt64:Int32]=[:];var captures:[UInt64:Capture]=[:];var sinks:[UInt64:VideoSink]=[:]
- var tap:CFMachPort?;var forwarding=false;var latched=false;var smart=true;var pressed=Set<CGKeyCode>();var buttons=Set<Int>();var penDown=false;var injected:UInt64=0;var edges=["right"];var edgeAt:Date?;var edgeSide="";var lastEdge=Date.distantPast
+ var tap:CFMachPort?;var forwarding=false;var latched=false;var smart=true;var pressed=Set<CGKeyCode>();var buttons=Set<Int>();var penDown=false;var injected:UInt64=0;var edges=["right"];var edgeAt:Date?;var edgeSide="";var edgePoint:CGPoint = .zero;var edgeReturning=false;var edgePushAccum=0.0;var lastEdge=Date.distantPast
  init(path: String, seconds: Double?, owner: pid_t) {
   socketPath = path
   deadline = seconds.map { Date().addingTimeInterval($0) } ?? .distantFuture
@@ -122,13 +122,63 @@ final class NativeServer {
  // The tap and screen-change notification are both delivered on the main run loop.
  private var desktopBounds = CGRect.null
  private var screenObserver: NSObjectProtocol?
+ private func edgeSideAt(_ point: CGPoint, in rect: CGRect) -> String {
+  if rect.isEmpty { return "" }
+  if point.x <= rect.minX + 1.5 { return "left" }
+  if point.x >= rect.maxX - 2.0 { return "right" }
+  if point.y <= rect.minY + 1.5 { return "top" }
+  if point.y >= rect.maxY - 2.0 { return "bottom" }
+  return ""
+ }
+ private func edgeFraction(_ side: String, _ point: CGPoint, in rect: CGRect) -> Double {
+  let raw = (side == "left" || side == "right")
+   ? (point.y - rect.minY) / max(rect.height, 1)
+   : (point.x - rect.minX) / max(rect.width, 1)
+  return min(max(raw, 0.0), 1.0)
+ }
+ private func clearEdgeLocked() {
+  edgeSide = ""
+  edgeAt = nil
+  edgeReturning = false
+  edgePushAccum = 0
+ }
+ private func checkEdgeDwell() {
+  lock.lock()
+  let side = edgeSide
+  let since = edgeAt
+  let returning = edgeReturning
+  let activeEdges = edges
+  let isFwd = forwarding
+  let isLatched = latched
+  let rect = desktopBounds
+  let last = lastEdge
+  lock.unlock()
+  guard !side.isEmpty, let since = since, !isLatched, !rect.isEmpty, activeEdges.contains(side) else { return }
+  if !returning && isFwd { lock.lock(); clearEdgeLocked(); lock.unlock(); return }
+  guard let loc = CGEvent(source: nil)?.location else { return }
+  if edgeSideAt(loc, in: rect) != side {
+   lock.lock(); clearEdgeLocked(); lock.unlock()
+   return
+  }
+  let now = Date()
+  let dwell = returning ? 0.12 : 0.15
+  let cooldown = returning ? 0.6 : 0.8
+  if now.timeIntervalSince(since) >= dwell && now.timeIntervalSince(last) >= cooldown {
+   lock.lock()
+   lastEdge = now
+   clearEdgeLocked()
+   lock.unlock()
+   var ev: [String: Any] = ["event": "edge", "side": side, "fraction": edgeFraction(side, loc, in: rect)]
+   if returning { ev["returning"] = true }
+   emit(ev)
+  }
+ }
  private func updateBounds() {
   var ids = [CGDirectDisplayID](repeating: 0, count: 64)
   var count: UInt32 = 0
   guard CGGetActiveDisplayList(64, &ids, &count) == .success else { return }
   desktopBounds = ids.prefix(Int(count)).reduce(CGRect.null) { $0.union(CGDisplayBounds($1)) }
-  edgeSide = ""
-  edgeAt = nil
+  lock.lock(); clearEdgeLocked(); lock.unlock()
  }
  func installTap(){guard tap==nil,CGPreflightListenEventAccess(),AXIsProcessTrusted() else{return};let types:[CGEventType]=[.keyDown,.keyUp,.flagsChanged,.mouseMoved,.leftMouseDragged,.rightMouseDragged,.otherMouseDragged,.leftMouseDown,.leftMouseUp,.rightMouseDown,.rightMouseUp,.otherMouseDown,.otherMouseUp,.scrollWheel];let mask=types.reduce(CGEventMask(0)){$0|1<<$1.rawValue};tap=CGEvent.tapCreate(tap:.cgSessionEventTap,place:.headInsertEventTap,options:.defaultTap,eventsOfInterest:mask,callback:{_,type,event,ref in guard let ref=ref else{return Unmanaged.passUnretained(event)};return Unmanaged<NativeServer>.fromOpaque(ref).takeUnretainedValue().event(type,event)},userInfo:Unmanaged.passUnretained(self).toOpaque());if let tap=tap{let source=CFMachPortCreateRunLoopSource(kCFAllocatorDefault,tap,0);CFRunLoopAddSource(CFRunLoopGetMain(),source,.commonModes);CGEvent.tapEnable(tap:tap,enable:true)}}
  func event(_ type:CGEventType,_ e:CGEvent)->Unmanaged<CGEvent>?{
@@ -144,19 +194,44 @@ final class NativeServer {
     if !isFwd && !isLatched && !desktopBounds.isEmpty {
      let rect=desktopBounds
      let point=e.location
-     let side=point.x<=rect.minX+1 ? "left":point.x>=rect.maxX-2 ? "right":point.y<=rect.minY+1 ? "top":point.y>=rect.maxY-2 ? "bottom":""
+     let side=edgeSideAt(point, in: rect)
      if activeEdges.contains(side){
       lock.lock()
-      if edgeSide != side{edgeSide=side;edgeAt=Date()}
-      if Date().timeIntervalSince(edgeAt ?? Date())>0.12&&Date().timeIntervalSince(lastEdge)>0.6{lastEdge=Date();emit(["event":"edge","returning":true,"side":side,"fraction":(side=="left"||side=="right") ? (point.y-rect.minY)/rect.height:(point.x-rect.minX)/rect.width])}
-      lock.unlock()
-     } else { lock.lock(); edgeSide=""; edgeAt=nil; lock.unlock() }
+      if edgeSide != side || !edgeReturning { edgeSide=side; edgeAt=Date(); edgeReturning=true; edgePushAccum=0 }
+      edgePoint = point
+      if Date().timeIntervalSince(edgeAt ?? Date())>=0.12 && Date().timeIntervalSince(lastEdge)>=0.6 {
+       lastEdge=Date(); clearEdgeLocked()
+       let frac = edgeFraction(side, point, in: rect)
+       lock.unlock()
+       emit(["event":"edge","returning":true,"side":side,"fraction":frac])
+      } else { lock.unlock() }
+     } else { lock.lock(); clearEdgeLocked(); lock.unlock() }
     }
    }
    return Unmanaged.passUnretained(e)
   }
   lock.lock();defer{lock.unlock()};if latched{return Unmanaged.passUnretained(e)}
-  if !forwarding{if type == .mouseMoved && !desktopBounds.isEmpty {let rect=desktopBounds;let point=e.location;let side=point.x<=rect.minX+1 ? "left":point.x>=rect.maxX-2 ? "right":point.y<=rect.minY+1 ? "top":point.y>=rect.maxY-2 ? "bottom":"";if edges.contains(side){if edgeSide != side{edgeSide=side;edgeAt=Date()};if Date().timeIntervalSince(edgeAt ?? Date())>0.15&&Date().timeIntervalSince(lastEdge)>1{lastEdge=Date();emit(["event":"edge","side":side,"fraction":(side=="left"||side=="right") ? (point.y-rect.minY)/rect.height:(point.x-rect.minX)/rect.width])}}else{edgeSide="";edgeAt=nil}};return Unmanaged.passUnretained(e)}
+  if !forwarding{
+   if type == .mouseMoved && !desktopBounds.isEmpty {
+    let rect=desktopBounds
+    let point=e.location
+    let side=edgeSideAt(point, in: rect)
+    if edges.contains(side){
+     if edgeSide != side || edgeReturning { edgeSide=side; edgeAt=Date(); edgeReturning=false; edgePushAccum=0 }
+     edgePoint = point
+     let dx = Double(e.getIntegerValueField(.mouseEventDeltaX))
+     let dy = Double(e.getIntegerValueField(.mouseEventDeltaY))
+     let push = side=="left" ? max(-dx, 0) : side=="right" ? max(dx, 0) : side=="top" ? max(-dy, 0) : max(dy, 0)
+     edgePushAccum += push
+     let elapsed = Date().timeIntervalSince(edgeAt ?? Date())
+     if (elapsed >= 0.15 || (edgePushAccum >= 18 && elapsed >= 0.06)) && Date().timeIntervalSince(lastEdge) >= 0.8 {
+      lastEdge=Date(); clearEdgeLocked()
+      emit(["event":"edge","side":side,"fraction":edgeFraction(side, point, in: rect)])
+     }
+    } else { clearEdgeLocked() }
+   }
+   return Unmanaged.passUnretained(e)
+  }
   switch type{
   case .keyDown,.keyUp:if let pair=macCodes.first(where:{$0.value==code}){var vk=pair.key;if smart{vk=[0x5b:UInt16(0xa2),0x5c:0xa3,0xa2:0x5b,0xa3:0x5c][vk] ?? vk};emit(["event":"input","packet":["kind":"key","vk":vk,"scan":0,"extended":false,"down":type == .keyDown]])}
   case .flagsChanged:
@@ -191,6 +266,10 @@ final class NativeServer {
    forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
   ) { [weak self] _ in self?.updateBounds() }
   DispatchQueue.main.async{
+   let dwellTimer = Timer(timeInterval:0.04,repeats:true){[weak self] _ in
+    self?.checkEdgeDwell()
+   }
+   RunLoop.main.add(dwellTimer, forMode: .common)
    var pollTick:UInt64=0
    Timer.scheduledTimer(withTimeInterval:0.2,repeats:true){[weak self] _ in
     guard let self=self else{return}
@@ -231,7 +310,7 @@ final class NativeServer {
   case "audio.devices":let device=try audio.defaultOutput();return [["id":String(device),"name":"CoreAudio default output","flow":"render","default":true],["id":"mic-default","name":"系统默认麦克风","flow":"capture","default":true]]
   case "permissions":return ["screen_recording":CGPreflightScreenCaptureAccess(),"accessibility":AXIsProcessTrusted(),"input_monitoring":CGPreflightListenEventAccess(),"microphone":AVCaptureDevice.authorizationStatus(for:.audio) == .authorized]
   case "topology":return topology()
-  case "edges":lock.lock();edges=p["edges"] as? [String] ?? [];lock.unlock();return true
+  case "edges":lock.lock();edges=p["edges"] as? [String] ?? [];clearEdgeLocked();lock.unlock();return true
   case "forward":lock.lock();defer{lock.unlock()};guard !latched||p["active"] as? Bool != true else{throw NSError(domain:"emergency latch",code:1)};generation=(p["generation"] as? NSNumber)?.uint64Value ?? 0;scrollX=0;scrollY=0;forwarding=p["active"] as? Bool ?? false;return true
   case "place":place(p["x"] as? Double ?? 0,p["y"] as? Double ?? 0);return true
   case "inject":try injectPacket(p);return true
@@ -240,7 +319,7 @@ final class NativeServer {
   case "emergency":emergency();return true
   case "mapping":guard let value=p["mode"] as? String,["raw","smart"].contains(value) else{throw NSError(domain:"invalid mapping",code:1)};smart=value=="smart";return value
   case "hotkey":for (key,down) in [(CGKeyCode(59),true),(58,true),(111,true),(111,false),(58,false),(59,false)]{self.key(key,down)};return true
-  case "status":lock.lock();defer{lock.unlock()};return ["captured_keys":forwarding ? Int(lastFlags.rawValue.nonzeroBitCount):0,"injected_keys":pressed.count,"injected_buttons":buttons.reduce(0){$0 | 1<<$1},"injected_events":injected,"uipi_blocked":!AXIsProcessTrusted(),"emergency_latched":latched]
+  case "status":lock.lock();defer{lock.unlock()};return ["captured_keys":forwarding ? Int(lastFlags.rawValue.nonzeroBitCount):0,"injected_keys":pressed.count,"injected_buttons":buttons.reduce(0){$0 | 1<<$1},"injected_events":injected,"uipi_blocked":!AXIsProcessTrusted(),"emergency_latched":latched,"edges":edges]
   case "clipboard.promise":return try await MainActor.run{try clipboard.promises(p)}
   case "clipboard.read":return await MainActor.run{()->[String:Any] in let pb=NSPasteboard.general;return ["has_png":pb.availableType(from:[.png]) != nil,"change":pb.changeCount,"text":pb.string(forType:.string) ?? "","files":(pb.readObjects(forClasses:[NSURL.self],options:[.urlReadingFileURLsOnly:true]) as? [URL] ?? []).map{$0.path}]}
   case "clipboard.text":return await MainActor.run{let pb=NSPasteboard.general;pb.clearContents();return pb.setString(p["text"] as? String ?? "",forType:.string)}

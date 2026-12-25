@@ -854,8 +854,14 @@ impl App {
         self.focus_notify.notify_one();
         let released = forwarding.and(self.platform.release());
         if restore_edges && !self.takeover_active() {
-            let mut edges: Vec<_> = self.peer_edges.lock().unwrap().values().cloned().collect();
-            edges.push(self.config.edge.clone());
+            let edges: Vec<_> = {
+                let pe = self.peer_edges.lock().unwrap();
+                if pe.is_empty() {
+                    vec![self.config.edge.clone()]
+                } else {
+                    pe.values().cloned().collect()
+                }
+            };
             self.platform.set_edges(edges)?;
         }
         released

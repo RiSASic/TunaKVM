@@ -301,12 +301,16 @@ export const useTunaKvmStore = create<TunaKvmStore>((set, get) => ({
     };
 
     const targetPeerId = peerId ?? get().selectedPeerId ?? get().status?.peers[0]?.id ?? null;
+    let remoteConflict = false;
+    let swapped: { peer_id: string; edge: StitchSide } | null = null;
     if (targetPeerId) {
       try {
-        await client.rpc('topology.set_peer_edge', {
+        const res = (await client.rpc('topology.set_peer_edge', {
           peer_id: targetPeerId,
           edge: side,
-        });
+        })) as { remote_conflict?: boolean; swapped?: { peer_id: string; edge: StitchSide } | null } | null;
+        remoteConflict = Boolean(res?.remote_conflict);
+        swapped = res?.swapped ?? null;
       } catch (e) {
         get().pushToast('error', '实时更新屏幕方位失败', String(e));
         return;
@@ -320,6 +324,9 @@ export const useTunaKvmStore = create<TunaKvmStore>((set, get) => ({
     const cfgPath = get().daemonRuntime?.config_path ?? get().configSummary?.path;
     if (cfgPath) {
       if (targetPeerId) {
+        if (swapped?.peer_id && swapped?.edge) {
+          await client.updatePeerEdgeConfig(cfgPath, swapped.peer_id, swapped.edge).catch(() => {});
+        }
         await client.updatePeerEdgeConfig(cfgPath, targetPeerId, side).catch(e => get().pushToast('warn','方位仅本次生效，保存失败',String(e)));
       } else {
         await client
@@ -337,9 +344,11 @@ export const useTunaKvmStore = create<TunaKvmStore>((set, get) => ({
     const topology = await client.rpc<TopologyResponse>('topology').catch(() => get().topology);
     set({ topology });
     get().pushToast(
-      'success',
+      remoteConflict ? 'info' : 'success',
       `已将副机放置到本机${sideLabelMap[side]}`,
-      '鼠标滑过蓝色边界即可立即穿过去控制'
+      remoteConflict
+        ? '对端反向边缘正被其他设备占用，已更新本机方位，跨入后仍可按原路返回'
+        : '鼠标滑过蓝色边界即可立即穿过去控制'
     );
   },
 

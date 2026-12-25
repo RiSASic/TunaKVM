@@ -217,10 +217,18 @@ mod login {
         Ok(format!(r#"<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
 <key>Label</key><string>{LABEL}</string>
+<key>AssociatedBundleIdentifiers</key><array><string>io.tunakvm.desktop</string></array>
 <key>ProgramArguments</key><array><string>{exe}</string>{arg}</array>
 <key>LimitLoadToSessionType</key><string>Aqua</string>
 <key>RunAtLoad</key><true/>
+<key>KeepAlive</key><dict><key>Crashed</key><true/></dict>
 </dict></plist>"#))
+    }
+
+    fn gui_domain() -> Option<String> {
+        let out = Command::new("/usr/bin/id").arg("-u").output().ok()?;
+        let uid = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        (!uid.is_empty()).then(|| format!("gui/{uid}"))
     }
 
     pub fn status() -> AutostartStatus {
@@ -229,7 +237,7 @@ mod login {
         let enabled = data.is_some() && data == plist(minimized).ok();
         AutostartStatus {
             supported: true, enabled, minimized,
-            command: Some(if enabled { "登录后启动 · 当前 Mac 用户" } else { "登录后自动启动 TunaKVM" }.into()),
+            command: Some(if enabled { "LaunchAgent 后台登录自启 · 当前 Mac 用户" } else { "登录后自动启动 TunaKVM（macOS LaunchAgent）" }.into()),
         }
     }
 
@@ -250,8 +258,24 @@ mod login {
             })();
             if result.is_err() { let _ = std::fs::remove_file(tmp); }
             result?;
-        } else if file.try_exists()? {
-            std::fs::remove_file(file)?;
+            if let Some(domain) = gui_domain() {
+                let target = format!("{domain}/{LABEL}");
+                // Only bootstrap if not already loaded; avoid killing self via bootout if started by LaunchAgent.
+                let loaded = Command::new("/bin/launchctl").args(["print", &target])
+                    .stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
+                if !loaded {
+                    let _ = Command::new("/bin/launchctl").args(["bootstrap", &domain, &file.to_string_lossy()]).status();
+                }
+            }
+        } else {
+            // Remove plist BEFORE unloading so bootout cannot terminate a LaunchAgent-started process prior to deletion.
+            if file.try_exists()? {
+                std::fs::remove_file(&file)?;
+            }
+            if let Some(domain) = gui_domain() {
+                let target = format!("{domain}/{LABEL}");
+                let _ = Command::new("/bin/launchctl").args(["disable", &target]).status();
+            }
         }
         let current = status();
         anyhow::ensure!(current.enabled == enabled, "登录项写入未生效");

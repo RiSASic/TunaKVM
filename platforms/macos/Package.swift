@@ -6,5 +6,15 @@ let package = Package(name: "TunaKVM", platforms: [.macOS(.v13)], products: [
 ], targets: [
     .target(name: "DisplayAPI", linkerSettings: [.linkedFramework("CoreGraphics"), .linkedFramework("Foundation")]),
     .executableTarget(name: "TunaKvmDisplayd", dependencies: ["DisplayAPI"]),
-    .executableTarget(name: "TunaKvmMacBridge", linkerSettings: [.linkedFramework("ScreenCaptureKit"), .linkedFramework("VideoToolbox"), .linkedFramework("IOKit"), .linkedFramework("AppKit")])
+    .executableTarget(
+        name: "TunaKvmMacBridge",
+        exclude: ["Info.plist"],
+        linkerSettings: [
+            .linkedFramework("ScreenCaptureKit"),
+            .linkedFramework("VideoToolbox"),
+            .linkedFramework("IOKit"),
+            .linkedFramework("AppKit"),
+            .unsafeFlags(["-Xlinker", "-sectcreate", "-Xlinker", "__TEXT", "-Xlinker", "__info_plist", "-Xlinker", "Sources/TunaKvmMacBridge/Info.plist"])
+        ]
+    )
 ])
