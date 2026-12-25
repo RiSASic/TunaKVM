@@ -10,15 +10,33 @@ let args=CommandLine.arguments
 func option(_ key:String)->String?{guard let i=args.firstIndex(of:key),i+1<args.count else{return nil};return args[i+1]}
 func output(_ value:[String:Any]){if let data=try? JSONSerialization.data(withJSONObject:value,options:[.sortedKeys]),let line=String(data:data,encoding:.utf8){print(line);if let path=option("--report"){try? data.write(to:URL(fileURLWithPath:path),options:.atomic)}}}
 if let pane = option("--request-pane") {
+    let app = NSApplication.shared
+    app.setActivationPolicy(.accessory)
     switch pane {
     case "accessibility":
-        let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String:true] as CFDictionary
+        let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
         _ = AXIsProcessTrustedWithOptions(options)
-    case "input_monitoring": _ = CGRequestListenEventAccess()
-    case "screen_recording": _ = CGRequestScreenCaptureAccess()
+        RunLoop.main.run(until: Date().addingTimeInterval(1.5))
+    case "input_monitoring":
+        _ = CGRequestListenEventAccess()
+        RunLoop.main.run(until: Date().addingTimeInterval(1.5))
+    case "screen_recording":
+        _ = CGRequestScreenCaptureAccess()
+        RunLoop.main.run(until: Date().addingTimeInterval(1.5))
     case "microphone":
-        AVCaptureDevice.requestAccess(for:.audio) { _ in exit(0) }
-        RunLoop.main.run(until:Date().addingTimeInterval(90))
+        let status = AVCaptureDevice.authorizationStatus(for: .audio)
+        if status == .denied || status == .restricted {
+            exit(10)
+        }
+        if status == .notDetermined {
+            app.activate(ignoringOtherApps: true)
+            let sem = DispatchSemaphore(value: 0)
+            AVCaptureDevice.requestAccess(for: .audio) { _ in sem.signal() }
+            let deadline = Date().addingTimeInterval(90)
+            while sem.wait(timeout: .now()) == .timedOut && Date() < deadline {
+                RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.1))
+            }
+        }
     default: exit(2)
     }
     exit(0)
@@ -36,7 +54,7 @@ if args.contains("--request-permissions") {
     RunLoop.current.run(until:Date().addingTimeInterval(10))
     exit(0)
 }
-let permissions:[String:Bool]=["screen_recording":CGPreflightScreenCaptureAccess(),"accessibility":AXIsProcessTrusted(),"input_monitoring":CGPreflightListenEventAccess()]
+let permissions:[String:Bool]=["screen_recording":CGPreflightScreenCaptureAccess(),"accessibility":AXIsProcessTrusted(),"input_monitoring":CGPreflightListenEventAccess(),"microphone":AVCaptureDevice.authorizationStatus(for:.audio) == .authorized]
 if args.contains("--probe") {output(["permissions":permissions,"pid":ProcessInfo.processInfo.processIdentifier,"platform":"macos","auto_exit_secs":option("--auto-exit-secs") ?? "60"]);exit(0)}
 if args.contains("--serve") {
     let app=NSApplication.shared;app.setActivationPolicy(.accessory)

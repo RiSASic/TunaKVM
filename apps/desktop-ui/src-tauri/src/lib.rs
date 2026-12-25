@@ -37,6 +37,11 @@ fn open_macos_privacy_settings(pane: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn reset_macos_privacy_permissions() -> Result<(), String> {
+    system::reset_macos_privacy_permissions().map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
 async fn check_github_update() -> Result<UpdateInfo, String> {
     tokio::task::spawn_blocking(system::check_github_update)
         .await
@@ -384,6 +389,7 @@ pub fn run() {
             probe_daemon,
             get_local_host_info,
             open_macos_privacy_settings,
+            reset_macos_privacy_permissions,
             check_github_update,
             open_external_url,
             ensure_daemon_running,
@@ -431,6 +437,21 @@ pub fn run() {
                             let _=test_handle.run_on_main_thread(move||tray::exercise_quit(ui));
                         }
                     }
+                } else {
+                    #[cfg(target_os = "macos")]
+                    {
+                        // Refresh orphaned daemon/bridge after macOS "Quit & Reopen" so newly granted TCC permissions take effect.
+                        let idle = ipc::call_rpc("status", serde_json::json!({}))
+                            .await
+                            .ok()
+                            .is_some_and(|st| {
+                                st["focus"] == "local" && st["mode"]["session"].is_null()
+                            });
+                        if idle && mgr.stop().await.is_ok() {
+                            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                            let _ = mgr.start_and_verify(None, None).await;
+                        }
+                    }
                 }
             });
 
@@ -448,6 +469,8 @@ pub fn run() {
             let state = app_handle.state::<Arc<TrayState>>();
             if !state.allow_exit.load(Ordering::SeqCst) {
                 api.prevent_exit();
+                #[cfg(target_os = "macos")]
+                tray::request_exit(app_handle.clone(), true);
             }
         }
     });

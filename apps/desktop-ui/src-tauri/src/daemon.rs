@@ -255,28 +255,61 @@ impl DaemonManager {
 
     pub async fn stop(&self) -> Result<()> {
         use std::time::Duration;
-        let deadline=tokio::time::Instant::now()+Duration::from_millis(245);
-        let result=tokio::time::timeout(Duration::from_millis(45),
-            crate::ipc::call_rpc("daemon.shutdown", json!({}))).await;
+        let rpc_timeout = if cfg!(target_os = "macos") {
+            Duration::from_millis(600)
+        } else {
+            Duration::from_millis(45)
+        };
+        let wait_limit = if cfg!(target_os = "macos") {
+            Duration::from_millis(1500)
+        } else {
+            Duration::from_millis(245)
+        };
+        let deadline = tokio::time::Instant::now() + wait_limit;
+        let result = tokio::time::timeout(
+            rpc_timeout,
+            crate::ipc::call_rpc("daemon.shutdown", json!({})),
+        )
+        .await;
         // A disappearing pipe can race the final reply. Never kill by process name.
         loop {
-            {
-                let mut slot=self.child.lock().unwrap();
-                if let Some(child)=slot.as_mut(){
-                    if child.try_wait()?.is_some() { *slot=None;return Ok(()) }
-                    if tokio::time::Instant::now()>=deadline {
-                        child.kill()?;
-                        *slot=None;
-                        return Ok(())
+            let unmanaged = {
+                let mut slot = self.child.lock().unwrap();
+                if let Some(child) = slot.as_mut() {
+                    if child.try_wait()?.is_some() {
+                        *slot = None;
+                        return Ok(());
                     }
+                    if tokio::time::Instant::now() >= deadline {
+                        child.kill()?;
+                        let _ = child.wait();
+                        *slot = None;
+                        return Ok(());
+                    }
+                    false
                 } else {
-                    if matches!(result,Ok(Ok(_))) {return Ok(())}
-                    break
+                    true
+                }
+            };
+            if unmanaged {
+                if !crate::ipc::probe_daemon().await {
+                    return Ok(());
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    if matches!(result, Ok(Ok(_))) {
+                        return Ok(());
+                    }
+                    break;
                 }
             }
-            tokio::time::sleep(Duration::from_millis(4)).await;
+            tokio::time::sleep(Duration::from_millis(if cfg!(target_os = "macos") { 20 } else { 4 })).await;
         }
-        if matches!(tokio::time::timeout(Duration::from_millis(15),crate::ipc::probe_daemon()).await,Ok(false)){return Ok(())}
+        if matches!(
+            tokio::time::timeout(Duration::from_millis(100), crate::ipc::probe_daemon()).await,
+            Ok(false)
+        ) {
+            return Ok(());
+        }
         bail!("未托管的服务未确认退出")
     }
 }

@@ -377,7 +377,10 @@ pub fn refresh_tray(app: &AppHandle, next: TraySnapshot) -> tauri::Result<()> {
     Ok(())
 }
 
-const EXIT_LIMIT:std::time::Duration=std::time::Duration::from_millis(280);
+#[cfg(target_os = "macos")]
+const EXIT_LIMIT: std::time::Duration = std::time::Duration::from_millis(2000);
+#[cfg(not(target_os = "macos"))]
+const EXIT_LIMIT: std::time::Duration = std::time::Duration::from_millis(280);
 pub fn request_exit(app: AppHandle, all:bool){
     static EXITING:AtomicBool=AtomicBool::new(false);
     if EXITING.swap(true,Ordering::AcqRel){return}

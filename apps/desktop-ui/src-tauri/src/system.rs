@@ -147,13 +147,26 @@ pub fn open_macos_privacy_settings(pane: &str) -> Result<()> {
             "microphone" => "Privacy_Microphone",
             _ => bail!("未知权限类别"),
         };
+        let url = format!("x-apple.systempreferences:com.apple.preference.security?{anchor}");
         // Request only the pane explicitly opened by the user.
         let helper = std::env::current_exe()?.with_file_name("../Resources/tunakvm-macos-bridge");
+        if pane == "microphone" && helper.is_file() {
+            let mut child = Command::new(helper).args(["--request-pane", pane]).spawn()?;
+            std::thread::spawn(move || {
+                if let Ok(status) = child.wait() {
+                    // Exit code 10 means previously denied/restricted; open Settings so the user can re-enable it.
+                    if status.code() == Some(10) {
+                        let _ = Command::new("open").arg(url).status();
+                    }
+                }
+            });
+            return Ok(());
+        }
         if helper.is_file() {
             let mut child = Command::new(helper).args(["--request-pane", pane]).spawn()?;
             std::thread::spawn(move || { let _ = child.wait(); });
+            std::thread::sleep(std::time::Duration::from_millis(250));
         }
-        let url = format!("x-apple.systempreferences:com.apple.preference.security?{anchor}");
         Command::new("open")
             .arg(url)
             .status()
@@ -164,6 +177,25 @@ pub fn open_macos_privacy_settings(pane: &str) -> Result<()> {
     {
         let _ = pane;
         bail!("仅 macOS 支持跳转系统 TCC 隐私设置")
+    }
+}
+
+pub fn reset_macos_privacy_permissions() -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        let out = Command::new("/usr/bin/tccutil")
+            .args(["reset", "All", "io.tunakvm.desktop"])
+            .output()
+            .context("无法调用 macOS tccutil 重置权限记录")?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            bail!("重置 macOS 权限记录失败: {}", err.trim());
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        bail!("仅 macOS 支持重置系统 TCC 权限记录")
     }
 }
 

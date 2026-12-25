@@ -30,6 +30,11 @@ class TunaKvmClient {
     await invoke<void>('open_macos_privacy_settings', { pane });
   }
 
+  public async resetMacosPrivacyPermissions(): Promise<void> {
+    if (!isTauriRuntime()) return;
+    await invoke<void>('reset_macos_privacy_permissions');
+  }
+
   public async checkGithubUpdate(): Promise<{
     current_version: string;
     latest_version: string;

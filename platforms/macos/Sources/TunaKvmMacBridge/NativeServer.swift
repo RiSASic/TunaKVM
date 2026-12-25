@@ -191,8 +191,11 @@ final class NativeServer {
    forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
   ) { [weak self] _ in self?.updateBounds() }
   DispatchQueue.main.async{
+   var pollTick:UInt64=0
    Timer.scheduledTimer(withTimeInterval:0.2,repeats:true){[weak self] _ in
     guard let self=self else{return}
+    pollTick &+= 1
+    if self.tap == nil && pollTick % 5 != 1 { return }
     guard CGPreflightListenEventAccess(), AXIsProcessTrusted() else {
      if let tap = self.tap {
       CGEvent.tapEnable(tap: tap, enable: false)

@@ -77,7 +77,10 @@ function checks(data: Report): Item[] {
   } else if (data.platform === 'macos') {
     for (const [pane, name] of [['accessibility', '辅助功能'], ['input_monitoring', '输入监控'], ['screen_recording', '屏幕录制'], ['microphone', '麦克风']] as const) {
       const ok = data.system?.[pane];
-      rows.push({ name, ok, pane, detail: status(ok, '已授权', '未授权'), steps: '点击下方按钮发起该项权限申请。在系统设置中允许 TunaKVM 或系统列出的桥接进程。完全退出托盘程序，重新打开后复检。' });
+      const steps = pane === 'microphone'
+        ? '点击下方按钮触发系统麦克风授权弹窗并点“允许”；若此前曾拒绝，系统设置将自动打开，开启后点击右上角“重启后台并复检”。'
+        : '点击下方按钮并在系统设置中开启 TunaKVM。开启后点击右上角“重启后台并复检”即可立即生效；若此前安装过旧版导致已勾选仍显示未授权，请先点击“重置旧权限记录”再重新勾选。';
+      rows.push({ name, ok, pane, detail: status(ok, '已授权', '未授权'), steps });
     }
   } else if (data.platform === 'linux') {
     const state = data.system?.uinput;
@@ -98,6 +101,7 @@ function checks(data: Report): Item[] {
 export function ReadinessPanel() {
   const [report, setReport] = useState<Report>();
   const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
   const [pending, setPending] = useState(false);
   const active = useRef(false);
   async function refresh() {
@@ -119,19 +123,68 @@ export function ReadinessPanel() {
       setPending(false);
     }
   }
+  async function restartAndRefresh() {
+    if (active.current) return;
+    active.current = true;
+    setPending(true);
+    setError('');
+    setNotice('');
+    try {
+      await client.restartDaemon();
+      setReport(await invoke<Report>('get_host_readiness'));
+      setNotice('已重启后台服务并刷新系统权限状态。');
+    } catch (e) {
+      setError('重启后台服务失败：' + String(e));
+    } finally {
+      active.current = false;
+      setPending(false);
+    }
+  }
+  async function resetMacosPermissions() {
+    if (active.current) return;
+    active.current = true;
+    setPending(true);
+    setError('');
+    setNotice('');
+    try {
+      await client.resetMacosPrivacyPermissions();
+      await client.restartDaemon();
+      setReport(await invoke<Report>('get_host_readiness'));
+      setNotice('已清除旧签名权限记录，请逐项重新点击“打开系统设置”并允许。');
+    } catch (e) {
+      setError('重置权限记录失败：' + String(e));
+    } finally {
+      active.current = false;
+      setPending(false);
+    }
+  }
   useEffect(() => { void refresh(); }, []);
   const items = report ? checks(report) : [];
+  const macMissing = report?.platform === 'macos' && (['accessibility', 'input_monitoring', 'screen_recording', 'microphone'] as const).some(k => report.system?.[k] === false);
   return (
     <section className="space-y-4 text-ink-primary dark:text-ink-darkPrimary" aria-busy={pending}>
-      <header className="flex items-center justify-between gap-4">
+      <header className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="text-lg font-semibold">驱动与环境检查</h2>
           <p className="mt-1 text-xs leading-5 text-ink-secondary dark:text-ink-darkSecondary">只需满足所用功能的条件。检测不会自动安装驱动，也不会更改安全设置。</p>
         </div>
-        <button type="button" disabled={pending} onClick={refresh} className="flex shrink-0 items-center gap-2 rounded-lg bg-accent px-3 py-2 text-sm text-white disabled:opacity-60">
-          <RefreshCw size={15} className={pending ? 'animate-spin' : ''}/>{pending ? '检测中' : '重新检测'}
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          {macMissing && (
+            <>
+              <button type="button" disabled={pending} onClick={restartAndRefresh} className="shrink-0 rounded-lg border border-line px-3 py-2 text-xs font-medium hover:bg-subtle-light disabled:opacity-60 dark:border-line-dark dark:hover:bg-subtle-dark">
+                重启后台并复检
+              </button>
+              <button type="button" disabled={pending} onClick={resetMacosPermissions} className="shrink-0 rounded-lg border border-amber-500/40 px-3 py-2 text-xs font-medium text-amber-700 hover:bg-amber-500/10 disabled:opacity-60 dark:text-amber-300">
+                重置旧权限记录
+              </button>
+            </>
+          )}
+          <button type="button" disabled={pending} onClick={refresh} className="flex shrink-0 items-center gap-2 rounded-lg bg-accent px-3 py-2 text-sm text-white disabled:opacity-60">
+            <RefreshCw size={15} className={pending ? 'animate-spin' : ''}/>{pending ? '检测中' : '重新检测'}
+          </button>
+        </div>
       </header>
+      {notice && <p role="status" className="text-xs text-emerald-700 dark:text-emerald-400">{notice}</p>}
       {error && <p role="alert" className="text-sm text-red-600 dark:text-red-400">{error}</p>}
       {report && <div key={JSON.stringify(report)} className="divide-y divide-line overflow-hidden rounded-xl border border-line bg-surface-light dark:divide-line-dark dark:border-line-dark dark:bg-surface-dark">
         {items.map(({ name, detail, steps, ok, repo, pane }) => (
@@ -150,7 +203,7 @@ export function ReadinessPanel() {
               {(repo || pane) && <button type="button" className="mt-2 inline-flex items-center gap-1 text-accent dark:text-blue-400" onClick={() => {
                 const action = pane ? client.openMacosPrivacySettings(pane) : client.openExternalUrl('https://github.com/' + repo + '/releases');
                 void action.catch(e => setError('打开失败。' + String(e)));
-              }}>{pane ? '打开系统设置' : '项目发布页 · ' + repo}<ExternalLink size={13}/></button>}
+              }}>{pane === 'microphone' ? '申请麦克风权限' : pane ? '打开系统设置' : '项目发布页 · ' + repo}<ExternalLink size={13}/></button>}
             </div>
           </details>
         ))}
