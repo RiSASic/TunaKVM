@@ -27,7 +27,7 @@ pub struct UsbState {
     pub leases: Mutex<BTreeMap<String, Lease>>,
     imports: Mutex<BTreeMap<String, Imported>>,
     pub transaction: tokio::sync::Mutex<()>,
-    import_transaction: tokio::sync::Mutex<()>,
+    pub(crate) import_transaction: tokio::sync::Mutex<()>,
 }
 impl Default for UsbState {
     fn default() -> Self {
@@ -101,12 +101,19 @@ impl App {
                         bail!("protected USB device: {reason}")
                     };
                 }
+                if !allow && self.usb.leases.lock().unwrap().contains_key(id) {
+                    self.usb_assign(id,"local").await.context("请安全归还外设后再撤权")?;
+                }
+                let _guard = self.usb.transaction.lock().await;
+                anyhow::ensure!(allow || !self.usb.leases.lock().unwrap().contains_key(id),"请先归还外设");
                 let mut permissions = self.usb.permissions.lock().unwrap();
-                permissions.insert(id.into(), allow);
+                let mut next = permissions.clone();
+                next.insert(id.into(), allow);
                 let file = self.config.identity_dir.join("usb_authorizations.json");
                 let tmp = file.with_extension("json.new");
-                std::fs::write(&tmp, serde_json::to_vec_pretty(&*permissions)?)?;
+                std::fs::write(&tmp, serde_json::to_vec_pretty(&next)?)?;
                 std::fs::rename(tmp, file)?;
+                *permissions = next;
                 Ok(json!({"fingerprint":id,"authorized":allow}))
             }
             "usb.assign" => {
@@ -133,6 +140,7 @@ impl App {
             target
         };
         let _transaction = self.usb.transaction.lock().await;
+        anyhow::ensure!(target=="local" || self.sharing.allows(target,"usb"), "USB disabled locally");
         let old = self.usb.leases.lock().unwrap().get(id).cloned();
         if old
             .as_ref()
@@ -235,6 +243,7 @@ impl App {
             .context("fingerprint required")?
             .to_owned();
         let owner = p["owner"].as_str().context("owner required")?.to_owned();
+        anyhow::ensure!(self.sharing.allows(&owner,"usb"), "USB disabled locally");
         if self.usb.imports.lock().unwrap().contains_key(&id) {
             bail!("USB already imported")
         };
@@ -354,6 +363,13 @@ impl App {
         tokio::select! {r=tokio::io::copy(&mut rx,&mut write)=>{r?;},r=tokio::io::copy(&mut read,&mut tx)=>{r?;}}
         Ok(())
     }
+    pub(crate) fn check_usb_rules(&self, rules:&crate::modules::sharing::Rules) -> Result<()> {
+        anyhow::ensure!(self.usb.leases.lock().unwrap().values().all(|l| rules.allows(&l.owner,"usb"))
+            && self.usb.imports.lock().unwrap().values().all(|i|rules.allows(&i.owner,"usb")),
+            "仍有外设在使用，需先安全归还，权限未更改");
+        Ok(())
+    }
+
     pub async fn usb_shutdown(self: &Arc<Self>) -> Result<()> {
         let ids: Vec<_> = self.usb.leases.lock().unwrap().keys().cloned().collect();
         let mut errors = vec![];

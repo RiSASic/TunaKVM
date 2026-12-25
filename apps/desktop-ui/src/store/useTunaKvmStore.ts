@@ -41,6 +41,12 @@ export interface ToastItem {
   detail?: string;
 }
 
+let pendingSharing = Promise.resolve();
+function enqueueSharing(task: () => Promise<void>) {
+  pendingSharing = pendingSharing.then(task, task);
+  return pendingSharing;
+}
+
 const DEFAULT_PERMS: LocalPermissions = {
   allowInput: true,
   inputBlacklist: [],
@@ -134,7 +140,7 @@ interface TunaKvmStore {
 
   setPeerEdge: (peerId: string | null, side: StitchSide) => Promise<void>;
   setAutoEdgeSwitch: (auto: boolean) => void;
-  updatePermissions: (patch: Partial<LocalPermissions>) => Promise<void>;
+  updatePermissions: (patch: Partial<LocalPermissions> | ((p: LocalPermissions) => Partial<LocalPermissions>)) => Promise<void>;
   toggleBlacklist: (
     field: 'inputBlacklist' | 'clipboardBlacklist' | 'audioBlacklist' | 'usbBlacklist',
     nodeId: string
@@ -334,41 +340,37 @@ export const useTunaKvmStore = create<TunaKvmStore>((set, get) => ({
     );
   },
 
-  setAutoEdgeSwitch: (auto) => {
-    saveJson('tunakvm_auto_edge', auto);
-    set({ autoEdgeSwitch: auto });
-    persistPrefsToDisk(get);
-    void client.rpc('input.set_auto_edge', { enabled: auto }).catch(() => {});
-    get().pushToast(
-      'info',
-      auto ? '已开启鼠标滑过边缘自动切换' : '已切换为仅用快捷键切换 (Ctrl+Alt+F11)'
-    );
-  },
-
-  updatePermissions: async (patch) => {
-    const next = { ...get().permissions, ...patch };
-    saveJson('tunakvm_permissions', next);
-    set({ permissions: next });
-    persistPrefsToDisk(get);
-
-    if (patch.allowAudio !== undefined) {
-      await get().setAudioTransceiver({ send_enabled: patch.allowAudio });
+  setAutoEdgeSwitch: (auto) => enqueueSharing(async () => {
+    try {
+      await client.rpc('input.set_auto_edge', {enabled: auto});
+      saveJson('tunakvm_auto_edge', auto);
+      set({autoEdgeSwitch: auto});
+      persistPrefsToDisk(get);
+      get().pushToast('info', auto ? '已开启鼠标滑过边缘自动切换' : '已关闭边缘自动切换');
+    } catch (e) {
+      get().pushToast('error', '切换方式未保存', String(e));
     }
-    if (patch.allowInput === false) {
-      await get().emergencyRelease();
+  }),
+
+  updatePermissions: (patch) => enqueueSharing(async () => {
+    try {
+      const current = get().permissions;
+      const rules = {...current, ...(typeof patch === "function" ? patch(current) : patch)};
+      const next = await client.rpc<LocalPermissions>('sharing.set', {...rules});
+      saveJson('tunakvm_permissions', next);
+      set({permissions: next});
+      persistPrefsToDisk(get);
+    } catch (e) {
+      get().pushToast('error', '权限未保存', String(e));
     }
-  },
+  }),
 
   toggleBlacklist: (field, nodeId) => {
-    const cur = get().permissions;
-    const list = cur[field];
-    const nextList = list.includes(nodeId)
-      ? list.filter((id) => id !== nodeId)
-      : [...list, nodeId];
-    const next = { ...cur, [field]: nextList };
-    saveJson('tunakvm_permissions', next);
-    set({ permissions: next });
-    persistPrefsToDisk(get);
+    void get().updatePermissions(current => {
+      const list = current[field];
+      const ids = list.includes(nodeId) ? list.filter(id => id !== nodeId) : [...list, nodeId];
+      return {[field]: ids};
+    });
   },
 
   renameDevice: (nodeId, name) => {
@@ -433,6 +435,13 @@ export const useTunaKvmStore = create<TunaKvmStore>((set, get) => ({
 
     // 启动时自动确保同目录 tunakvm-daemon.exe 已无黑框拉起
     await client.ensureDaemonRunning();
+    try {
+      const permissions = await client.rpc<LocalPermissions>('sharing.init', {...get().permissions});
+      set({permissions});
+      await client.rpc("input.set_auto_edge", {enabled:get().autoEdgeSwitch});
+    } catch (e) {
+      get().pushToast('error', '后台未确认共享权限', String(e));
+    }
     await get().refreshAll();
     set({ initializing: false });
   },
@@ -1011,6 +1020,7 @@ export const useTunaKvmStore = create<TunaKvmStore>((set, get) => ({
     set({ daemonBusy: true });
     try {
       const pid = await client.startDaemon(exePath, configPath);
+      await client.rpc("input.set_auto_edge", {enabled:get().autoEdgeSwitch});
       await get().refreshAll();
       get().pushToast('success', `后台协同服务已启动 (PID: ${pid})`);
     } catch (e) {
@@ -1025,6 +1035,7 @@ export const useTunaKvmStore = create<TunaKvmStore>((set, get) => ({
     set({ daemonBusy: true });
     try {
       const pid = await client.restartDaemon(exePath, configPath);
+      await client.rpc("input.set_auto_edge", {enabled:get().autoEdgeSwitch});
       await get().refreshAll();
       get().pushToast('success', `后台服务已重启 (PID: ${pid})`);
     } catch (e) {

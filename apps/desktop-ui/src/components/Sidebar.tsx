@@ -217,7 +217,7 @@ export const Sidebar: React.FC = () => {
           >
             <span className="flex min-w-0 items-center gap-2.5">
               <Volume2 className="h-4 w-4 shrink-0" />
-              <span className="truncate">声音与外设</span>
+              <span className="truncate">媒体与外设</span>
             </span>
           </button>
 

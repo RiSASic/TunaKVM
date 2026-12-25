@@ -52,9 +52,14 @@ impl AudioState {
     }
     pub fn configure(&self, mut s: AudioSettings) -> Result<()> {
         // Legacy capture/route fields are mirrored for existing scene snapshots only.
+        if !s.microphone {s.input=None;}
         s.capture = s.send_enabled;
         s.mute_local = s.mute_local_on_send;
-        s.route = if s.receive_enabled { "mix" } else { "local" }.into();
+        s.route = match (s.receive_enabled, s.route.as_str()) {
+            (false, _) => "local",
+            (true, "focus") => "focus",
+            (true, _) => "mix",
+        }.into();
         if s.codec == "opus" {
             let _ = self.factory.get().context("Opus unavailable")?()?;
         }
@@ -159,7 +164,7 @@ impl App {
                 && frame.samples.iter().all(|x| *x == 0.);
             let mut pcm = None;
             let mut opus = None;
-            for (connection, can_decode) in self.audio_targets(false) {
+            for (connection, can_decode) in self.audio_targets(settings.route == "focus") {
                 let packet = if silent {
                     pcm.get_or_insert_with(|| {
                         Header {
@@ -259,7 +264,10 @@ impl App {
                 let mut s = self.audio.settings.lock().unwrap().clone();
                 s.send_enabled = options.send_enabled;
                 s.receive_enabled = options.receive_enabled;
-                s.microphone = false;
+                if !s.send_enabled {
+                    s.microphone=false;
+                    s.input=None;
+                }
                 if let Some(mute) = options.mute_local_on_send {
                     s.mute_local_on_send = mute;
                 }
@@ -272,12 +280,18 @@ impl App {
                 if !["mix", "focus", "local"].contains(&mode) {
                     bail!("invalid legacy route");
                 }
+                s.route = mode.into();
                 s.receive_enabled = mode != "local";
                 apply(s)?;
                 service.status()
             }
             "audio.configure" => {
                 let mut s: AudioSettings = serde_json::from_value(p.clone())?;
+                if !local && s.microphone {
+                    let active=self.audio.settings.lock().unwrap();
+                    anyhow::ensure!(active.microphone && active.send_enabled && active.input==s.input,
+                        "microphone capture requires local consent");
+                }
                 if p.get("send_enabled").is_none() {
                     s.send_enabled = s.capture;
                 }

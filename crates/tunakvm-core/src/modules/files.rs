@@ -163,6 +163,10 @@ impl Source {
                 f.seek(SeekFrom::Start(r.offset))?;
                 let mut data = vec![0; (r.length as u64).min(*size - r.offset) as usize];
                 f.read_exact(&mut data)?;
+                let after=f.metadata()?;
+                if after.len()!=*size || after.modified()?!=*modified {
+                    bail!("source changed during read; copy again")
+                }
                 Ok(data)
             }
         }

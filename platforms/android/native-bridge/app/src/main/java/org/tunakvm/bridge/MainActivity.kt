@@ -694,7 +694,7 @@ class MainActivity : Activity() {
             val camGranted = checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
             col.addView(TextView(this@MainActivity).apply {
                 text = if (camGranted)
-                    "摄像头权限已授权 · 支持前置/后置 Camera2 采集预览（主机端虚拟摄像头需独立系统驱动）"
+                    "摄像头权限已授权 · 打开后可手动发送到电脑媒体页，离开相机即停止"
                 else
                     "未授予摄像头权限 · 点击右侧进入摄像头页并触发系统授权"
                 textSize = 12f
@@ -706,6 +706,7 @@ class MainActivity : Activity() {
                 startActivity(
                     Intent(this@MainActivity, CameraBridgeActivity::class.java)
                         .putExtra("host_alias", targetName)
+                        .putExtra("camera_peer", host?.fingerprint)
                 )
             })
             addView(row)
@@ -715,7 +716,7 @@ class MainActivity : Activity() {
     // ==================== 4. 文件与剪贴板页 ====================
     private fun renderFilesTab(page: LinearLayout) {
         val host = currentHost()
-        page.addView(sectionTitle("文件与剪贴板", "支持跨机文本与文件剪贴板互通，大文件按需直传"))
+        page.addView(sectionTitle("文件与剪贴板", "向已上线的电脑发送文本或单个本地文件，电脑粘贴时按需读取"))
         page.addView(card {
             addView(TextView(this@MainActivity).apply {
                 text = "当前目标：${host?.alias ?: "未选择电脑"}"
@@ -746,7 +747,41 @@ class MainActivity : Activity() {
                     android.widget.Toast.makeText(this@MainActivity, message, android.widget.Toast.LENGTH_SHORT).show()
                 }
             })
+            addView(secondaryBtn("选择文件发送到电脑") {
+                if (host == null || !EntityControlManager.connected || EntityControlManager.hostFingerprint != host.fingerprint) {
+                    Toast.makeText(this@MainActivity, "请先上线并连接目标电脑", Toast.LENGTH_SHORT).show()
+                } else {
+                    fileTarget = host.fingerprint
+                    startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                        addCategory(Intent.CATEGORY_OPENABLE)
+                        type = "*/*"
+                    }, 815)
+                }
+            })
         })
+    }
+
+    private var fileTarget: String? = null
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != 815) return
+        val target = fileTarget ?: return
+        fileTarget = null
+        val uri = data?.data ?: return
+        if (resultCode != RESULT_OK || uri.scheme != "content") return
+        Thread {
+            val result = runCatching {
+                val col = android.provider.OpenableColumns.DISPLAY_NAME
+                val name = contentResolver.query(uri, arrayOf(col), null, null, null)?.use {
+                    if (it.moveToFirst()) it.getString(0) else null
+                } ?: error("无法读取文件名")
+                contentResolver.openFileDescriptor(uri, "r")?.use {
+                    check(EntityControlManager.sendFile(target, name, it.fd)) { "请检查目标连接" }
+                } ?: error("无法打开所选文件")
+                "文件已提交，请保持在线并在电脑文件夹粘贴"
+            }.getOrElse { "发送失败，请选择本地文件并检查连接" }
+            runOnUiThread { if (!isDestroyed) Toast.makeText(this, result, Toast.LENGTH_LONG).show() }
+        }.start()
     }
 
     // ==================== 5. 权限与设置页 ====================

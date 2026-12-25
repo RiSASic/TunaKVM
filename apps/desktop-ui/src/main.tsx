@@ -1,5 +1,8 @@
 import React from 'react';
 import ReactDOM from 'react-dom/client';
+import { getCurrentWindow } from '@tauri-apps/api/window';
+import { isTauriRuntime } from '@/lib/client';
+import { PreviewWindow } from '@/components/PeerPreview';
 import App from './App';
 import './index.css';
 
@@ -59,10 +62,12 @@ class RootErrorBoundary extends React.Component<
   }
 }
 
+const label = isTauriRuntime() ? getCurrentWindow().label : '';
+const preview = /^preview-([a-f0-9]{64})$/i.exec(label);
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
     <RootErrorBoundary>
-      <App />
+      {preview?.[1] ? <PreviewWindow peer={preview[1]} /> : <App />}
     </RootErrorBoundary>
   </React.StrictMode>
 );

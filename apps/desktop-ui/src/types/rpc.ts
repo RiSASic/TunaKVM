@@ -200,6 +200,8 @@ export interface AudioStreamMetric {
 }
 
 export interface AudioStatus {
+  epoch?: number;
+  silence_packets?: number;
   send_enabled: boolean;
   receive_enabled: boolean;
   mute_local_on_send: boolean;

@@ -230,6 +230,7 @@ impl App {
     // Existing pairings retain their local grants. A central approval alone
     // must not confer remote input, USB or file access.
     pub(crate) fn server_allows(&self, id: &str, grant: &str) -> bool {
+        if !self.sharing.allows(id,grant) { return false; }
         if self
             .config
             .trusted_peers

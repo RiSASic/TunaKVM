@@ -129,6 +129,21 @@ class CameraBridgeActivity : Activity(), TextureView.SurfaceTextureListener {
         fpsBtn = makeChipBtn("30 FPS", "#2B2F3A") { toggleFps() }
         topBar.addView(backBtn)
         topBar.addView(topStatusText, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        shareButton = makeChipBtn("开始发送", "#175BC5") {
+            if (owner != null) stopSending()
+            else {
+                val host = HostStore.list(this).find { it.fingerprint == intent.getStringExtra("camera_peer") }
+                val token = Any()
+                if (host == null || captureSession == null ||
+                    !MediaBridgeManager.startCamera(applicationContext, host, token)) {
+                    Toast.makeText(this, "请检查相机、配对和当前上线目标", Toast.LENGTH_SHORT).show()
+                } else {
+                    owner = token
+                    shareButton.text = "停止发送"
+                }
+            }
+        }
+        topBar.addView(shareButton)
         topBar.addView(resBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(34)).apply { marginEnd = dp(6) })
         topBar.addView(fpsBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(34)))
         root.addView(topBar, FrameLayout.LayoutParams(
@@ -454,6 +469,7 @@ class CameraBridgeActivity : Activity(), TextureView.SurfaceTextureListener {
     }
 
     override fun onPause() {
+        stopSending()
         closeCamera()
         bgThread?.quitSafely()
         bgThread = null
@@ -474,7 +490,44 @@ class CameraBridgeActivity : Activity(), TextureView.SurfaceTextureListener {
         return true
     }
 
-    override fun onSurfaceTextureUpdated(surface: SurfaceTexture) {}
+    private lateinit var shareButton: Button
+    private var owner: Any? = null
+    private var nextFrame = 0L
+    private val encoding = java.util.concurrent.atomic.AtomicBoolean()
+
+    private fun stopSending() {
+        val token = owner ?: return
+        owner = null
+        shareButton.text = "开始发送"
+        MediaBridgeManager.stopCamera(applicationContext, token)
+    }
+
+    override fun onSurfaceTextureUpdated(surface: SurfaceTexture) {
+        val token = owner ?: return
+        val worker = bgHandler ?: return
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (now < nextFrame || !encoding.compareAndSet(false, true)) return
+        nextFrame = now + 125
+        val scale = 640.0 / maxOf(textureView.width, textureView.height, 1)
+        val bitmap = runCatching {
+            textureView.getBitmap((textureView.width * scale).roundToInt().coerceAtLeast(1),
+                (textureView.height * scale).roundToInt().coerceAtLeast(1))
+        }.getOrNull()
+        if (bitmap == null) { encoding.set(false); return }
+        if (!worker.post {
+            try {
+                val ok = runCatching {
+                    MediaBridgeManager.sendCamera(token, bitmap.previewJpeg())
+                }.getOrDefault(false)
+                if (!ok) runOnUiThread {
+                    if (owner === token) {
+                        stopSending()
+                        Toast.makeText(this, "画面发送已中止，请检查连接", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            } finally { bitmap.recycle(); encoding.set(false) }
+        }) { bitmap.recycle(); encoding.set(false) }
+    }
 
     private fun reopenCamera() {
         closeCamera()
@@ -592,7 +645,7 @@ class CameraBridgeActivity : Activity(), TextureView.SurfaceTextureListener {
                             configureRepeating()
                             runOnUiThread {
                                 val lens = if (useFront) "前置" else "后置"
-                                topStatusText.text = "$lens · ${chosenSize.width}×${chosenSize.height} @ ${targetFps}fps → $hostAlias"
+                                topStatusText.text = "$lens · ${chosenSize.width}×${chosenSize.height} @ ${targetFps}fps · 本机预览"
                             }
                         }
                         }

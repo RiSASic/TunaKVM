@@ -212,6 +212,7 @@ impl VideoService for NativeVideo {
             width: spec.width,
             height: spec.height,
             refresh_hz: (spec.refresh_millihz + 500) / 1000,
+            bitrate_bps: None,
             edge: "right".into(),
             display_id: None,
             codec: "h264".into(),
@@ -252,6 +253,7 @@ impl VideoService for NativeVideo {
             width: spec.width,
             height: spec.height,
             refresh_hz: (spec.refresh_millihz + 500) / 1000,
+            bitrate_bps: None,
             edge: "right".into(),
             display_id: None,
             codec: "h264".into(),
@@ -410,6 +412,11 @@ impl VideoService for NativeVideo {
             // Warm up the hardware transform before acquiring any desktop frame.
             // Timestamp zero is reserved for this internal black unit and is never streamed.
             if let Some(encoder) = encoder.as_mut() {
+                if let Some(bps)=spec.bitrate_bps {
+                    if let Err(error)=encoder.set_bitrate(bps) {
+                        tracing::warn!(event="encoder_bitrate_rejected",bps,%error);
+                    }
+                }
                 let pixels = spec.width as usize * spec.height as usize;
                 let mut black = vec![16u8; pixels * 3 / 2];
                 black[pixels..].fill(128);

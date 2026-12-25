@@ -5,3 +5,5 @@ pub mod mode;
 pub mod scene;
 pub mod usb;
 pub mod video;
+pub mod camera;
+pub mod sharing;

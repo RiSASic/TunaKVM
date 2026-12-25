@@ -7,6 +7,8 @@ pub struct VideoSpec {
     pub width: u32,
     pub height: u32,
     pub refresh_hz: u32,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub bitrate_bps: Option<u32>,
     pub edge: String,
     #[serde(default)]
     pub display_id: Option<String>,
@@ -28,7 +30,7 @@ impl VideoSpec {
         {
             bail!("invalid codec or presentation");
         }
-        if self.width < 320
+        if self.bitrate_bps.is_some_and(|v| !(1_000_000..=50_000_000).contains(&v)) || self.width < 320
             || self.height < 200
             || self.width > 8192
             || self.height > 8192

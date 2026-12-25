@@ -66,12 +66,31 @@ fn with_android(media: bool) -> Result<()> {
         )?;
         wait_until(|| app.is_peer_connected(&id)).await?;
         if media {
+            // Android preview travels on the same authenticated QUIC connection
+            // as clipboard/audio but uses a separate low-priority stream.
+            let jpeg = vec![255,216,255,1,2,3,255,217];
+            tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    client.camera.send_replace(jpeg.clone());
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    let reply=app.rpc("camera.take",json!({"peer":id})).await?;
+                    if !reply["jpeg"].is_null() {
+                        assert_eq!(reply["jpeg"],hex::encode(&jpeg));
+                        break Ok::<_,anyhow::Error>(());
+                    }
+                }
+            }).await??;
             use tunakvm_platform::services::{
                 AudioFrame, ClipboardOffer, ClipboardService, ClipboardSnapshot, ReadAt,
             };
             struct Sink(mpsc::UnboundedSender<Vec<u8>>);
             impl ClipboardService for Sink {
                 fn publish(&self, offer: ClipboardOffer, reader: Arc<dyn ReadAt>) -> Result<()> {
+                    if let Some(file)=offer.files.first(){
+                        assert_eq!(file.path,"test.bin");
+                        self.0.send(reader.read_at(file.id, 300000, 4)?)?;
+                        return Ok(());
+                    }
                     let f = &offer.formats[0];
                     self.0.send(reader.read_at(f.id, 0, f.size as u32)?)?;
                     Ok(())
@@ -106,6 +125,12 @@ fn with_android(media: bool) -> Result<()> {
                     .unwrap(),
                 wide
             );
+            let path=dir.join("test.bin");
+            let mut bytes=vec![0u8;300000];
+            bytes.extend(b"tail");
+            std::fs::write(&path,&bytes)?;
+            client.control.send(Command::File{name:"test.bin".into(),modified:std::fs::metadata(&path)?.modified()?,file:std::fs::File::open(path)?,size:bytes.len() as u64}).await.unwrap();
+            assert_eq!(tokio::time::timeout(timeout,received.recv()).await?.unwrap(),b"tail");
             client
                 .control
                 .send(Command::Audio {

@@ -26,7 +26,7 @@ import kotlin.math.sin
  * 独立屏幕批注工作空间（参考腾讯会议屏幕批注，独立于数位屏）：
  * - 工具：自由画笔、荧光笔、激光指示、直线、箭头、矩形、圆形、文字、橡皮擦、撤销、重做、清空、保存截图
  * - 双状态：批注优先（AnnotateFirst）vs 操作优先（InteractFirst，穿透恢复底层远控鼠标）
- * - 支持同步将 AnnotationFrame 指令发送到目标电脑，并在退出时选择保留/清除/保存截图
+ * - 通过独立预览流向已配对的目标电脑发送批注画布，并在退出时选择保留/清除/保存截图
  */
 class ScreenAnnotationActivity : Activity(), NativeBridge.Callback {
     enum class Tool(val label: String, val wire: String) {
@@ -82,7 +82,6 @@ class ScreenAnnotationActivity : Activity(), NativeBridge.Callback {
 
         canvasView = AnnotationCanvasView(
             this,
-            onStrokeEvent = { opJson -> sendAnnotation(opJson) },
             onInteractPointer = { dx, dy, buttons ->
                 if (client != 0L) {
                     val f = JSONObject().put("type", "INPUT_POINTER").put("dx", dx).put("dy", dy)
@@ -116,11 +115,18 @@ class ScreenAnnotationActivity : Activity(), NativeBridge.Callback {
         modeBtn = makeBtn("批注优先", true) {
             annotateFirst = !annotateFirst
             canvasView.annotateFirst = annotateFirst
+            syncTools()
             modeBtn.text = if (annotateFirst) "批注优先" else "操作优先"
             modeBtn.background = pill(if (annotateFirst) Color.parseColor("#2563EB") else Color.parseColor("#10B981"))
-            sendAnnotation(JSONObject().put("op", "set_mode").put("mode", if (annotateFirst) "annotate_first" else "interact_first"))
         }
         row.addView(modeBtn, btnLp())
+        lateinit var share: Button
+        share = makeBtn("共享画布", false) {
+            sharing = !sharing
+            share.text = if (sharing) "停止共享" else "共享画布"
+            syncTools()
+        }
+        row.addView(share, btnLp())
 
         Tool.values().forEach { tool ->
             val b = makeBtn(tool.label, tool == currentTool) {
@@ -145,15 +151,12 @@ class ScreenAnnotationActivity : Activity(), NativeBridge.Callback {
 
         row.addView(makeBtn("撤销", false) {
             canvasView.undo()
-            sendAnnotation(JSONObject().put("op", "undo"))
         }, btnLp())
         row.addView(makeBtn("重做", false) {
             canvasView.redo()
-            sendAnnotation(JSONObject().put("op", "redo"))
         }, btnLp())
         row.addView(makeBtn("清空", false) {
             canvasView.clearAll()
-            sendAnnotation(JSONObject().put("op", "clear"))
         }, btnLp())
 
         visBtn = makeBtn("隐藏批注", false) {
@@ -161,7 +164,6 @@ class ScreenAnnotationActivity : Activity(), NativeBridge.Callback {
             canvasView.overlayVisible = overlayVisible
             canvasView.invalidate()
             visBtn.text = if (overlayVisible) "隐藏批注" else "显示批注"
-            sendAnnotation(JSONObject().put("op", "set_visible").put("visible", overlayVisible))
         }
         row.addView(visBtn, btnLp())
 
@@ -211,7 +213,6 @@ class ScreenAnnotationActivity : Activity(), NativeBridge.Callback {
             dir.mkdirs()
             val out = File(dir, "tunakvm_annotation_${System.currentTimeMillis()}.png")
             FileOutputStream(out).use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
-            sendAnnotation(JSONObject().put("op", "save_snapshot"))
             Toast.makeText(this, "批注截图已保存：${out.name}", Toast.LENGTH_LONG).show()
         }.onFailure {
             Toast.makeText(this, "保存失败：${it.message}", Toast.LENGTH_SHORT).show()
@@ -231,20 +232,51 @@ class ScreenAnnotationActivity : Activity(), NativeBridge.Callback {
             }
             .setNegativeButton("清除批注并退出") { _, _ ->
                 canvasView.clearAll()
-                sendAnnotation(JSONObject().put("op", "clear"))
                 disconnectAndFinish()
             }
             .show()
     }
 
-    private fun sendAnnotation(frame: JSONObject) {
-        val c = client
-        if (c == 0L) return
-        val bytes = frame.toString().toByteArray(Charsets.UTF_8)
-        Thread {
-            runCatching { NativeBridge.sendClipboard(c, "application/vnd.tunakvm.annotation+json", bytes) }
-        }.start()
+    private val encoder = java.util.concurrent.Executors.newSingleThreadExecutor()
+    private val encoding = java.util.concurrent.atomic.AtomicBoolean()
+    private var sharing = false
+    @Volatile private var resumed = false
+    private val publish = object : Runnable {
+        override fun run() {
+            val handle = client
+            if (!resumed || !sharing || handle == 0L) return
+            canvasView.postDelayed(this, 200)
+            if (canvasView.width == 0 || canvasView.height == 0 || !encoding.compareAndSet(false, true)) return
+            val scale = 800f / maxOf(canvasView.width, canvasView.height)
+            val bitmap = Bitmap.createBitmap((canvasView.width * scale).toInt().coerceAtLeast(1),
+                (canvasView.height * scale).toInt().coerceAtLeast(1), Bitmap.Config.ARGB_8888)
+            Canvas(bitmap).apply {
+                drawColor(Color.rgb(15, 23, 42))
+                scale(scale, scale)
+                canvasView.draw(this)
+            }
+            encoder.execute {
+                try {
+                    val frame = runCatching { bitmap.previewJpeg() }.getOrNull()
+                    canvasView.post {
+                        if (resumed && sharing && handle == client) {
+                            val ok = frame != null && runCatching { NativeBridge.sendCamera(handle, frame) }.getOrDefault(false)
+                            if (!ok) statusLabel.text = "画布发送失败"
+                        }
+                    }
+                } finally { bitmap.recycle(); encoding.set(false) }
+            }
+        }
     }
+    private fun syncTools() {
+        canvasView.removeCallbacks(publish)
+        if (client == 0L) return
+        runCatching { NativeBridge.requestInputFocus(client, resumed && !annotateFirst) }
+        if (resumed && sharing) canvasView.post(publish)
+        else runCatching { NativeBridge.sendCamera(client, byteArrayOf()) }
+    }
+    override fun onResume() { super.onResume(); resumed = true; syncTools() }
+    override fun onPause() { resumed = false; syncTools(); super.onPause() }
 
     private fun connectHost() {
         if (hostAddress.isBlank() || hostCert.isBlank()) {
@@ -270,8 +302,14 @@ class ScreenAnnotationActivity : Activity(), NativeBridge.Callback {
                 0L
             }
             if (handle != 0L) {
-                client = handle
-                runOnUiThread { statusLabel.text = "批注已连接 · $hostAlias" }
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) {
+                        Thread { FeatureSession.disconnect(handle) }.start()
+                    } else {
+                        client = handle
+                        syncTools()
+                    }
+                }
             } else {
                 val detail = errMsg?.take(80) ?: "未连接远端"
                 runOnUiThread { statusLabel.text = "批注 · 本地预览 ($detail)" }
@@ -290,11 +328,22 @@ class ScreenAnnotationActivity : Activity(), NativeBridge.Callback {
         val c = client
         client = 0L
         if (c != 0L) Thread { runCatching { FeatureSession.disconnect(c) } }.start()
+        canvasView.removeCallbacks(publish)
+        encoder.shutdown()
         super.onDestroy()
     }
 
     override fun onData(mime: String, bytes: ByteArray) {}
-    override fun onState(json: String) {}
+    override fun onState(json: String) {
+        val event = runCatching { JSONObject(json) }.getOrNull() ?: return
+        if (event.optString("event") == "preview.delivery_failed") runOnUiThread {
+            if (sharing) statusLabel.text = "画布发送超时，正在重试"
+        }
+        val state = event.optString("state")
+        if (state == "connected" || state == "disconnected") runOnUiThread {
+            statusLabel.text = if (state == "connected") "批注已连接 · $hostAlias" else "批注 · 等待重连"
+        }
+    }
     override fun onVideoFrame(buffer: ByteBuffer, token: Long, mime: String, ptsUs: Long, flags: Int, session: Long) {
         NativeBridge.releaseFrame(token)
     }
@@ -302,7 +351,6 @@ class ScreenAnnotationActivity : Activity(), NativeBridge.Callback {
 
 private class AnnotationCanvasView(
     ctx: Context,
-    private val onStrokeEvent: (JSONObject) -> Unit,
     private val onInteractPointer: (Double, Double, Int) -> Unit,
     private val onRequestText: (Float, Float) -> Unit
 ) : View(ctx) {
@@ -358,13 +406,6 @@ private class AnnotationCanvasView(
         val item = DrawItem(id, ScreenAnnotationActivity.Tool.TEXT, strokeColor, strokeWidth, mutableListOf(PointF(nx * width, ny * height)), text)
         items.add(item)
         redoStack.clear()
-        onStrokeEvent(
-            JSONObject().put("op", "stroke_begin")
-                .put("stroke_id", id).put("tool", "text")
-                .put("color_argb", strokeColor).put("width_px", strokeWidth).put("opacity", 1.0)
-                .put("point", JSONObject().put("x", nx).put("y", ny).put("pressure", 0.5))
-                .put("text", text)
-        )
         invalidate()
     }
 
@@ -447,21 +488,11 @@ private class AnnotationCanvasView(
                 val id = UUID.randomUUID().toString().take(12)
                 active = DrawItem(id, tool, strokeColor, strokeWidth, mutableListOf(PointF(event.x, event.y)))
                 redoStack.clear()
-                onStrokeEvent(
-                    JSONObject().put("op", "stroke_begin").put("stroke_id", id).put("tool", tool.wire)
-                        .put("color_argb", strokeColor).put("width_px", strokeWidth)
-                        .put("opacity", if (tool == ScreenAnnotationActivity.Tool.HIGHLIGHTER) 0.45 else 1.0)
-                        .put("point", JSONObject().put("x", nx).put("y", ny).put("pressure", event.pressure.coerceIn(0f, 1f)))
-                )
                 invalidate()
             }
             MotionEvent.ACTION_MOVE -> {
                 active?.let { cur ->
                     cur.points.add(PointF(event.x, event.y))
-                    onStrokeEvent(
-                        JSONObject().put("op", "stroke_move").put("stroke_id", cur.id)
-                            .put("points", JSONArray().put(JSONObject().put("x", nx).put("y", ny).put("pressure", event.pressure.coerceIn(0f, 1f))))
-                    )
                     invalidate()
                 }
             }
@@ -470,7 +501,6 @@ private class AnnotationCanvasView(
                     if (cur.tool != ScreenAnnotationActivity.Tool.LASER) {
                         items.add(cur)
                     }
-                    onStrokeEvent(JSONObject().put("op", "stroke_end").put("stroke_id", cur.id))
                 }
                 active = null
                 invalidate()

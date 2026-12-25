@@ -13,6 +13,29 @@ use std::{
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tunakvm_platform::video::{VideoService, VideoSpec};
 use tunakvm_protocol::display::{DisplayResource, DisplaySpec, Rotation};
+#[derive(Debug,Default,Clone,Copy,serde::Deserialize)]
+#[serde(default)]
+struct StreamLimits {
+    fps: Option<u32>,
+    mbps: u32,
+}
+impl StreamLimits {
+    fn parse(params:&Value) -> Result<Self> {
+        let limits:Self=serde_json::from_value(params.clone())?;
+        ensure!(limits.fps.is_none_or(|v|(24..=144).contains(&v)) && limits.mbps<=50,"invalid stream limits");
+        Ok(limits)
+    }
+    fn bitrate(self)->Option<u32>{(self.mbps>0).then_some(self.mbps*1_000_000)}
+}
+#[test]
+fn android_stream_limits(){
+    let opts=StreamLimits::parse(&json!({"fps":90,"mbps":14})).unwrap();
+    assert_eq!(opts.bitrate(),Some(14_000_000));
+    assert_eq!(opts.fps,Some(90));
+    assert!(StreamLimits::parse(&json!({"fps":0})).is_err());
+    assert!(StreamLimits::parse(&json!({"mbps":9999})).is_err());
+    assert!(StreamLimits::parse(&json!({})).unwrap().bitrate().is_none());
+}
 #[derive(Clone)]
 pub struct Active {
     pub peer: String,
@@ -333,7 +356,7 @@ impl App {
                         &old.peer,
                         &old.spec.presentation,
                         false,
-                        Some(&old.spec.codec),
+                        Some(&old.spec.codec),StreamLimits::default(),
                     )
                     .await?;
                 }
@@ -348,7 +371,7 @@ impl App {
                     peer,
                     p["mode"].as_str().unwrap_or("extend"),
                     false,
-                    p["codec"].as_str(),
+                    p["codec"].as_str(),StreamLimits::default(),
                 )
                 .await?;
             }
@@ -370,8 +393,18 @@ impl App {
         let extend = method == "display.quick_extend";
         ensure!(extend || method == "display.quick_mirror", "unknown display mode");
         let mode = if extend { "extend" } else { "takeover" };
+        let limits=StreamLimits::parse(&p)?;
+        let requested=if extend {
+            let w=p["width"].as_u64().unwrap_or(1920);
+            let h=p["height"].as_u64().unwrap_or(1080);
+            ensure!((640..=3840).contains(&w) && (480..=2160).contains(&h),"invalid extended display");
+            Some((w as u32,h as u32))
+        } else {None};
         let running = self.video.active.lock().unwrap().values()
-            .find(|a| a.source && a.peer == peer && a.spec.presentation == mode)
+            .find(|a| a.source && a.peer == peer && a.spec.presentation == mode
+                && a.spec.bitrate_bps==limits.bitrate()
+                && limits.fps.is_none_or(|fps|fps==a.spec.refresh_hz)
+                && requested.is_none_or(|size|size==(a.spec.width,a.spec.height)))
             .map(|a| a.session);
         if let Some(session) = running {
             return Ok(json!({"streaming":true,"session":session,"mode":mode}));
@@ -380,14 +413,14 @@ impl App {
         if extend {
             // Use the negotiated sink topology. Only an owned virtual output may
             // carry an extension. Never silently expose an existing desktop.
-            return self.start_mode_locked("extend", peer, &json!({"codec":p["codec"]})).await;
+            return self.start_mode_locked("extend", peer, &json!({"codec":p["codec"],"requested_size":requested,"fps":limits.fps,"mbps":limits.mbps})).await;
         }
         let primary = self.platform.topology()?.into_iter().find(|m|m.primary).map(|m|m.name);
         let displays = self.enumerate_displays()?;
         let display = displays.iter().find(|d|!d.virtual_display && primary.as_ref()==Some(&d.display_id))
             .or_else(|| displays.iter().find(|d|!d.virtual_display))
             .context("no physical display available on host")?;
-        self.start_display(&display.display_id, peer, mode, false, p["codec"].as_str()).await?;
+        self.start_display(&display.display_id, peer, mode, false, p["codec"].as_str(),limits).await?;
         Ok(json!({"streaming":true,"display_id":display.display_id,"mode":mode}))
     }
     fn stop_display_stream(&self, id: &str) -> Result<()> {
@@ -432,17 +465,21 @@ impl App {
     }
 
     async fn start_mode_locked(self: &Arc<Self>, mode: &str, target: &str, p: &Value) -> Result<Value> {
+        let limits=StreamLimits::parse(p)?;
         let mut ephemeral = false;
         let id = if let Some(id) = p["display_id"].as_str() {
             id.to_string()
         } else {
             let monitor = self.peer_primary(target)?;
+            let [w,h] = if let Some(size)=p.get("requested_size") {
+                serde_json::from_value(size.clone())?
+            } else {[monitor.physical[0], monitor.physical[1]]};
             let mut spec = DisplaySpec {
-                width: monitor.physical[0],
-                height: monitor.physical[1],
-                refresh_millihz: monitor.refresh_hz * 1000,
+                width: w,
+                height: h,
+                refresh_millihz: limits.fps.unwrap_or(monitor.refresh_hz) * 1000,
                 dpi: monitor.dpi[0],
-                rotation: if monitor.physical[0] >= monitor.physical[1] {
+                rotation: if w >= h {
                     Rotation::Landscape
                 } else {
                     Rotation::Portrait
@@ -457,7 +494,7 @@ impl App {
                     })?.into_iter().find(|m| m.primary)
                         .context("virtual display unavailable and no primary monitor found")?;
                     // The physical monitor is never owned or destroyed by this session.
-                    self.start_display(&primary.name, target, mode, false, p["codec"].as_str())
+                    self.start_display(&primary.name, target, mode, false, p["codec"].as_str(),limits)
                         .await.with_context(|| format!(
                             "virtual display unavailable ({original:#}), primary monitor capture failed"
                         ))?;
@@ -504,7 +541,7 @@ impl App {
             id
         };
         let result = self
-            .start_display(&id, target, mode, ephemeral, p["codec"].as_str())
+            .start_display(&id, target, mode, ephemeral, p["codec"].as_str(),limits)
             .await;
         if result.is_err() && ephemeral {
             if let Some(service) = self.video.service.get() {
@@ -532,6 +569,7 @@ impl App {
         mode: &str,
         ephemeral: bool,
         codec: Option<&str>,
+        limits: StreamLimits,
     ) -> Result<()> {
         use tunakvm_protocol::capability::Codec;
         let local = self.capabilities()?;
@@ -562,7 +600,7 @@ impl App {
             Codec::BgraLossless => "lossless",
         };
         let result = self
-            .start_display_once(id, peer, mode, ephemeral, name)
+            .start_display_once(id, peer, mode, ephemeral, name,limits)
             .await;
         if let Err(error) = &result {
             let mut errors = self.video.negotiation_errors.lock().unwrap();
@@ -578,7 +616,7 @@ impl App {
             && remote.codecs.contains(&Codec::H264)
         {
             tracing::warn!(event="codec_fallback",error=%result.unwrap_err(),codec="h264");
-            self.start_display_once(id, peer, mode, ephemeral, "h264")
+            self.start_display_once(id, peer, mode, ephemeral, "h264",limits)
                 .await
         } else {
             result
@@ -591,6 +629,7 @@ impl App {
         mode: &str,
         ephemeral: bool,
         codec: &str,
+        limits: StreamLimits,
     ) -> Result<()> {
         ensure!(self.server_allows(peer, "allow_video"), "video disabled for peer");
         ensure!(
@@ -617,7 +656,8 @@ impl App {
         let spec = VideoSpec {
             width: item.spec.width,
             height: item.spec.height,
-            refresh_hz: (item.spec.refresh_millihz + 500) / 1000,
+            refresh_hz: ((item.spec.refresh_millihz + 500) / 1000).min(limits.fps.unwrap_or(240)),
+            bitrate_bps: limits.bitrate(),
             edge: self.peer_edge(peer),
             display_id: Some(id.into()),
             codec: codec.into(),
@@ -829,6 +869,12 @@ impl App {
                         tunakvm_protocol::transport::read_frame(&mut stream),
                     )
                     .await??;
+                    if header["channel"] == "camera/jpeg/1" {
+                        let seq = header["seq"].as_u64().context("camera sequence required")?;
+                        let jpeg = tokio::time::timeout(Duration::from_millis(600),
+                            stream.read_to_end(98304)).await??;
+                        return app.receive_camera(&peer, connection_id, seq, jpeg);
+                    }
                     ensure!(header["channel"] == "video/1", "unknown video channel");
                     let session = header["session"].as_u64().context("session required")?;
                     let active = app.ensure_video_session(&peer, session)?;

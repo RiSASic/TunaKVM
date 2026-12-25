@@ -35,18 +35,113 @@ pub struct ClientConfig {
 pub type MediaCallback = Arc<dyn Fn(VideoUnit, Vec<u8>, u64) -> Result<()> + Send + Sync>;
 pub type StateCallback = Arc<dyn Fn(Value) + Send + Sync>;
 
+#[derive(Default)]
+struct Offers {
+    active: Option<(String, Arc<std::sync::Mutex<Source>>, bool)>,
+    // Keep at most two in-progress file transfers. Never retain superseded text/images.
+    transfers: std::collections::VecDeque<(String,Arc<std::sync::Mutex<Source>>,std::time::Instant)>,
+}
+impl Offers {
+    fn insert(&mut self, id:String, source:Source) {
+        if let Some((key,item,true))=self.active.take(){
+            self.transfers.push_front((key,item,std::time::Instant::now()));
+            self.transfers.truncate(2);
+        }
+        self.active=Some((id,Arc::new(std::sync::Mutex::new(source)),false));
+    }
+    fn lookup(&mut self,id:&str)->Option<Arc<std::sync::Mutex<Source>>> {
+        if let Some((key,item,started))=&mut self.active {
+            if key==id {
+                if !*started { *started=matches!(*item.lock().unwrap(),Source::File(..)); }
+                return Some(item.clone());
+            }
+        }
+        self.transfers.retain(|(_,_,at)|at.elapsed()<Duration::from_secs(120));
+        let (_,item,at)=self.transfers.iter_mut().find(|(key,_,_)|key==id)?;
+        *at=std::time::Instant::now();
+        Some(item.clone())
+    }
+}
+#[test]
+fn file_reads_survive_text_replacement_but_expire() {
+    let mut offers=Offers::default();
+    let file=std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
+    let len=file.metadata().unwrap().len();
+    let modified=file.metadata().unwrap().modified().unwrap();
+    offers.insert("file".into(),Source::File(file,len,modified));
+    assert!(offers.lookup("file").is_some());
+    offers.insert("old".into(),Source::Memory(vec![1]));
+    offers.insert("new".into(),Source::Memory(vec![2]));
+    assert!(offers.lookup("old").is_none());
+    assert!(offers.lookup("file").is_some());
+    offers.transfers[0].2-=Duration::from_secs(121);
+    assert!(offers.lookup("file").is_none());
+}
+
+#[test]
+fn same_length_file_rewrite_stops_download() -> Result<()> {
+    let path=std::env::temp_dir().join(format!("tk-android-file-{}",std::process::id()));
+    std::fs::write(&path,b"first")?;
+    let file=std::fs::File::open(&path)?;
+    let modified=file.metadata()?.modified()?;
+    let source=Source::File(file,5,modified);
+    assert_eq!(source.block(0,5)?,b"first");
+    std::fs::write(&path,b"other")?;
+    std::fs::OpenOptions::new().write(true).open(&path)?.set_modified(modified+Duration::from_secs(3))?;
+    assert!(source.block(0,5).is_err());
+    drop(source);
+    std::fs::remove_file(path)?;
+    Ok(())
+}
+
+enum Source {
+    Memory(Vec<u8>),
+    File(std::fs::File, u64, std::time::SystemTime),
+}
+impl Source {
+    fn block(&self, offset:u64, length:usize) -> Result<Vec<u8>> {
+        use std::io::{Read, Seek, SeekFrom};
+        ensure!((1..=262144).contains(&length),"invalid clipboard block");
+        match self {
+            Self::Memory(bytes) => {
+                ensure!(offset<=bytes.len() as u64,"clipboard offset");
+                let start=offset as usize;
+                Ok(bytes[start..bytes.len().min(start+length)].to_vec())
+            }
+            Self::File(file,size,modified) => {
+                let unchanged=|| -> Result<()> {
+                    let metadata=file.metadata()?;
+                    ensure!(metadata.len()==*size && metadata.modified()?==*modified,"file changed since sharing");
+                    Ok(())
+                };
+                ensure!(offset<=*size,"invalid file offset");
+                unchanged()?;
+                let mut bytes=vec![0;(*size-offset).min(length as u64) as usize];
+                // File operations are serialized by the per-source mutex, off the runtime.
+                let mut handle=file;
+                handle.seek(SeekFrom::Start(offset))?;
+                handle.read_exact(&mut bytes)?;
+                unchanged()?;
+                Ok(bytes)
+            }
+        }
+    }
+}
+
 pub enum Command {
+    File { name:String, file:std::fs::File, size:u64, modified:std::time::SystemTime },
 
     InputReply { session:u64, epoch:u64, seq:u64, fraction:f64 },
     Audio { send: bool, receive: bool },
     Pcm(Vec<u8>),
     Clipboard { mime: String, bytes: Vec<u8> },
-    RequestHostStream { mode: String, width: u32, height: u32 },
+    RequestHostStream { mode: String, width: u32, height: u32, fps:u32, mbps:u32 },
 }
 
 pub type DataCallback = Arc<dyn Fn(&str, Vec<u8>) -> Result<()> + Send + Sync>;
 
 pub struct Client {
+    pub camera: watch::Sender<Vec<u8>>,
     pub control: mpsc::Sender<Command>,
     pub input: mpsc::Sender<(u64,InputFrame)>,
     pub focus: watch::Sender<bool>,
@@ -139,6 +234,7 @@ impl Client {
             .context("tls_cert_failed: missing local private.der")?;
         let trusted = std::fs::read(&c.peer_certificate)
             .context("tls_cert_failed: missing pinned peer certificate")?;
+        let (camera,mut images)=watch::channel(Vec::new());
         let (input, mut rx) = mpsc::channel(256);
         let (control, mut commands) = mpsc::channel(32);
         let (stop, mut stopped) = watch::channel(false);
@@ -175,7 +271,7 @@ impl Client {
                 let result = tokio::select! {
                     _ = stopped.changed() => break,
                     _ = wait_deadline(deadline) => break,
-                    r = session(&c,&cert,&key,&trusted,&mut rx,&mut commands,media.clone(),state.clone(),data.clone(),gate.clone(),&mut requested) => r,
+                    r = session(&c,&cert,&key,&trusted,&mut rx,&mut commands,media.clone(),state.clone(),data.clone(),gate.clone(),&mut requested,&mut images) => r,
                 };
                 index = (index + 1) % routes.len();
                 // Always release input state on disconnect so no keys remain stuck.
@@ -209,6 +305,7 @@ impl Client {
             state(json!({"state":"stopped"}));
         });
         Ok(Self {
+            camera,
             input,
             control,
             stop,
@@ -231,6 +328,7 @@ async fn session(
     data: DataCallback,
     input_gate: Arc<AtomicU64>,
     requested:&mut watch::Receiver<bool>,
+    images:&mut watch::Receiver<Vec<u8>>,
 ) -> Result<()> {
     let bind = if c.address.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
     let endpoint = endpoint(bind.parse()?, cert, key, &[trusted.to_vec()])
@@ -381,10 +479,7 @@ async fn session(
         Ok::<(), anyhow::Error>(())
     };
 
-    let sources = Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::<
-        String,
-        Vec<u8>,
-    >::new()));
+    let sources = Arc::new(std::sync::Mutex::new(Offers::default()));
     let file_sources = sources.clone();
     let file_connection = connection.clone();
     let files = async move {
@@ -392,7 +487,21 @@ async fn session(
             let (mut writer, mut reader) = file_connection.accept_bi().await?;
             let source = file_sources.clone();
             tokio::spawn(async move {
-                let result:Result<()>=async{let request:Value=read_frame(&mut reader).await?;ensure!(request["channel"]=="file","unknown client channel");let p=&request["request"];let generation=p["generation"].as_str().context("clipboard generation")?;let offset=p["offset"].as_u64().context("offset")? as usize;let length=p["length"].as_u64().context("length")?.min(262144)as usize;ensure!(p["id"]==0,"unknown clipboard object");let bytes={let sources=source.lock().unwrap();let object=sources.get(generation).context("clipboard object expired")?;ensure!(offset<=object.len(),"clipboard offset");object[offset..object.len().min(offset+length)].to_vec()};write_frame(&mut writer,&json!({"length":bytes.len(),"hash":blake3::hash(&bytes).to_hex().to_string(),"error":null})).await?;writer.write_all(&bytes).await?;writer.finish()?;Ok(())}.await;
+                let result:Result<()>=async {
+                    let request:Value=read_frame(&mut reader).await?;
+                    ensure!(request["channel"]=="file","unknown client channel");
+                    let p=&request["request"];
+                    let generation=p["generation"].as_str().context("clipboard generation")?;
+                    let offset=p["offset"].as_u64().context("offset")?;
+                    let length=p["length"].as_u64().context("length")?.min(262144) as usize;
+                    ensure!(p["id"]==0,"unknown clipboard object");
+                    let item=source.lock().unwrap().lookup(generation).context("clipboard object expired")?;
+                    let bytes=tokio::task::spawn_blocking(move || item.lock().unwrap().block(offset,length)).await??;
+                    write_frame(&mut writer,&json!({"length":bytes.len(),"hash":blake3::hash(&bytes).to_hex().to_string(),"error":null})).await?;
+                    writer.write_all(&bytes).await?;
+                    writer.finish()?;
+                    Ok(())
+                }.await;
                 if let Err(e) = result {
                     let _ = write_frame(
                         &mut writer,
@@ -518,8 +627,20 @@ async fn session(
                     },
                     Command::Audio{send,receive}=>{audio_send.store(send,std::sync::atomic::Ordering::Release);audio_receive.store(receive,std::sync::atomic::Ordering::Release);state(json!({"event":"audio.settings","send_enabled":send,"receive_enabled":receive}));},
                     Command::Pcm(bytes)=>{if !audio_send.load(std::sync::atomic::Ordering::Acquire){state(json!({"event":"audio.rejected","reason":"sending disabled"}));continue;}ensure!(!bytes.is_empty()&&bytes.len()%4==0&&bytes.len()<=1152,"PCM datagram size/alignment");audio_seq+=1;if !audio_capable{continue}let packet=tunakvm_protocol::audio::Header{stream:2,epoch:session_id.max(1),seq:audio_seq,at:audio_clock.elapsed().as_micros()as u64,codec:0}.encode(&bytes);if let Err(e)=connection.send_datagram(packet.into()){state(json!({"event":"audio.error","error":e.to_string()}));}},
-                    Command::Clipboard{mime,bytes}=>{ensure!(bytes.len()<=16*1024*1024,"clipboard byte limit");let(name,bytes)=if mime=="text/plain"{let text=String::from_utf8(bytes)?;("CF_UNICODETEXT",text.encode_utf16().chain(Some(0)).flat_map(u16::to_le_bytes).collect::<Vec<_>>())}else{ensure!(mime=="image/png","unsupported clipboard MIME");("PNG",bytes)};let generation=format!("{}-{session_id}-{sequence}",fingerprint(cert));pending_clip=generation.clone();sequence+=1;let end=bytes.iter().rposition(|b|*b!=0).map(|i|i+1).unwrap_or(0);let hash=blake3::hash(&bytes[..end]).to_hex().to_string();let size=bytes.len();{let mut sources=sources.lock().unwrap();sources.clear();sources.insert(generation.clone(),bytes);}write_frame(&mut writer,&json!({"type":"clipboard_offer","offer":{"generation":generation,"files":[],"formats":[{"id":0,"name":name,"size":size,"hash":hash}]}})).await?;},
-                    Command::RequestHostStream{mode,width,height}=>{
+                    Command::File{name,file,size,modified}=>{
+                        let generation=format!("{}-{session_id}-{sequence}",fingerprint(cert));
+                        sequence+=1;
+                        pending_clip=generation.clone();
+                        {
+                            let mut current=sources.lock().unwrap();
+                            current.insert(generation.clone(),Source::File(file,size,modified));
+                        }
+                        let entry=json!({"id":0,"path":name,"size":size,"modified":0,"attributes":32,"directory":false});
+                        write_frame(&mut writer,&json!({"type":"clipboard_offer","offer":{
+                            "generation":generation,"files":[entry],"formats":[]}})).await?;
+                    },
+                    Command::Clipboard{mime,bytes}=>{ensure!(bytes.len()<=16*1024*1024,"clipboard byte limit");let(name,bytes)=if mime=="text/plain"{let text=String::from_utf8(bytes)?;("CF_UNICODETEXT",text.encode_utf16().chain(Some(0)).flat_map(u16::to_le_bytes).collect::<Vec<_>>())}else{ensure!(mime=="image/png","unsupported clipboard MIME");("PNG",bytes)};let generation=format!("{}-{session_id}-{sequence}",fingerprint(cert));pending_clip=generation.clone();sequence+=1;let end=bytes.iter().rposition(|b|*b!=0).map(|i|i+1).unwrap_or(0);let hash=blake3::hash(&bytes[..end]).to_hex().to_string();let size=bytes.len();{let mut sources=sources.lock().unwrap();sources.insert(generation.clone(),Source::Memory(bytes));}write_frame(&mut writer,&json!({"type":"clipboard_offer","offer":{"generation":generation,"files":[],"formats":[{"id":0,"name":name,"size":size,"hash":hash}]}})).await?;},
+                    Command::RequestHostStream{mode,width,height,fps,mbps}=>{
                         allow_video = matches!(mode.as_str(), "extend" | "mirror") && !c.receive_input_only;
                         let method = match mode.as_str() {
                             "extend" => "display.quick_extend",
@@ -535,6 +656,7 @@ async fn session(
                             "params": {
                                 "width": width,
                                 "height": height,
+                                "fps":fps, "mbps":mbps,
                                 "codec": "h264"
                             }
                         })).await?;
@@ -603,7 +725,29 @@ async fn session(
         #[allow(unreachable_code)]
         Ok::<(), anyhow::Error>(())
     };
-    let result = tokio::select! {r=read_control=>r,r=video=>r,r=control=>r,r=datagrams=>r,r=files=>r};
+    // Session-local, lossy, and never fed through the input/control queue.
+    images.borrow_and_update();
+    let camera = async {
+        let mut seq=0u64;
+        while images.changed().await.is_ok() {
+            let jpeg=images.borrow_and_update().clone();
+            seq+=1;
+            let send=async {
+                let mut stream=connection.open_uni().await?;
+                stream.set_priority(-10)?;
+                write_frame(&mut stream,&json!({"channel":"camera/jpeg/1","seq":seq})).await?;
+                stream.write_all(&jpeg).await?;
+                stream.finish()?;
+                ensure!(stream.stopped().await?.is_none(),"preview rejected");
+                Ok::<_,anyhow::Error>(())
+            };
+            if !matches!(tokio::time::timeout(Duration::from_millis(350),send).await,Ok(Ok(()))) {
+                state(json!({"event":"preview.delivery_failed"}));
+            }
+        }
+        Ok::<_,anyhow::Error>(())
+    };
+    let result = tokio::select! {r=camera=>r,r=read_control=>r,r=video=>r,r=control=>r,r=datagrams=>r,r=files=>r};
     connection.close(0u32.into(), b"client session end");
     endpoint.close(0u32.into(), b"client exit");
     result

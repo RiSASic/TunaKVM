@@ -17,9 +17,11 @@ object NativeBridge {
     @JvmStatic external fun pairWithKey(config: String): String
     @JvmStatic external fun requestInputFocus(client: Long, active: Boolean): Boolean
     @JvmStatic external fun inputReply(client: Long, session: Long, epoch: Long, seq: Long, fraction: Double): Boolean
-    @JvmStatic external fun requestHostStream(client: Long, mode: String, width: Int, height: Int): Boolean
+    @JvmStatic external fun requestHostStream(client: Long, mode: String, width: Int, height: Int, fps: Int = 60, mbps: Int = 0): Boolean
     @JvmStatic external fun setAudio(client: Long, sendEnabled: Boolean, receiveEnabled: Boolean): Boolean
+    @JvmStatic external fun sendCamera(client: Long, jpeg: ByteArray): Boolean
     @JvmStatic external fun sendAudioPcm(client: Long, pcm: ByteArray): Boolean
+    @JvmStatic external fun sendFile(client: Long, name: String, fd: Int): Boolean
     @JvmStatic external fun sendClipboard(client: Long, mime: String, bytes: ByteArray): Boolean
 
     interface Callback {

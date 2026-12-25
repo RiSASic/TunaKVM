@@ -1,3 +1,4 @@
+import { PeerPreview } from '@/components/PeerPreview';
 import React, { useState } from 'react';
 import {
   ArrowDownLeft,
@@ -106,7 +107,8 @@ export const MediaView: React.FC = () => {
 
   return (
     <div className="space-y-5">
-      <h1 className="text-lg font-semibold text-[#111827] dark:text-[#F3F4F6]">声音与外设</h1>
+      <h1 className="text-lg font-semibold text-[#111827] dark:text-[#F3F4F6]">摄像头、声音与外设</h1>
+      <PeerPreview key={peer0?.id} peer={peer0?.id} name={peer0Name} />
 
       {/* 上半部分：极简声音收发模型（独立「收 / 发」大开关） */}
       <Card className="space-y-4 p-5">
@@ -115,6 +117,15 @@ export const MediaView: React.FC = () => {
           <h2 className="text-sm font-semibold text-[#111827] dark:text-[#F3F4F6]">
             跨机声音收发
           </h2>
+          <SegmentedControl<'mix' | 'focus' | 'local'>
+            value={settings.route}
+            options={[
+              {value: 'mix', label: '多机混音'},
+              {value: 'focus', label: '跟随焦点'},
+              {value: 'local', label: '关闭接收'}
+            ]}
+            onChange={route => void configureAudio({...settings, route, receive_enabled: route !== 'local'})}
+          />
         </div>
 
         {/* 两个直观的独立大开关 */}
@@ -208,17 +219,17 @@ export const MediaView: React.FC = () => {
                 <div className="flex items-center gap-2 text-sm font-semibold text-[#111827] dark:text-[#F3F4F6]">
                   <span>麦克风与移动端媒体桥接</span>
                   <Badge tone={settings.microphone ? 'green' : 'neutral'}>
-                    {settings.microphone ? '采集开启' : '待机'}
+                    {settings.microphone ? (audio?.capture_active ? '采集中' : '等待录音设备') : '待机'}
                   </Badge>
                 </div>
                 <div className="text-[11px] text-[#6B7280] dark:text-[#9CA3AF]">
-                  支持双向 PCM 语音桥接（桌面/Android 触控板麦克风）；采集帧 {audio?.captured_frames ?? 0} · 播放帧{' '}
+                  开启即改发本机麦克风，关闭后停止发送。采集帧 {audio?.captured_frames ?? 0} · 播放帧{' '}
                   {audio?.rendered_frames ?? 0}
                 </div>
               </div>
             </div>
             <div className="flex items-center gap-3">
-              {captureDevices.length > 0 && (
+              {settings.microphone && captureDevices.length > 0 && (
                 <select
                   value={settings.input ?? ''}
                   onChange={(e) =>
@@ -247,7 +258,8 @@ export const MediaView: React.FC = () => {
                   void configureAudio({
                     ...settings,
                     microphone: v,
-                    send_enabled: sendEnabled,
+                    input: v ? settings.input : null,
+                    send_enabled: v,
                     receive_enabled: receiveEnabled,
                     mute_local_on_send: muteLocalOnSend,
                   })
@@ -272,10 +284,7 @@ export const MediaView: React.FC = () => {
                 friendlyDeviceName(p.id, p.address.split(':')[0], false, deviceAliases);
               const peerCfg = settings.peers[p.id] ?? { gain: 1, mute: false, output: null };
               const pct = Math.round(peerCfg.gain * 100);
-              const peak =
-                peerCfg.mute || !receiveEnabled
-                  ? 0
-                  : Math.min(1, (audio?.render_peak ?? 0) * 1.45);
+              const stream = audio?.streams?.find(s => s.peer === p.id);
 
               return (
                 <div
@@ -325,11 +334,8 @@ export const MediaView: React.FC = () => {
                         className="flat-slider w-full"
                       />
 
-                      <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-[#E5E7EB] dark:bg-[#323640]">
-                        <div
-                          className="h-full origin-left rounded-full bg-[#10B981] transition-transform duration-150 will-change-transform"
-                          style={{ transform: `scaleX(${peak.toFixed(3)})` }}
-                        />
+                      <div className="mt-2 text-xs tabular-nums text-gray-500">
+                        {stream ? `缓冲 ${stream.buffer_frames}/${stream.target_frames} 帧 · 丢包 ${stream.lost} · 迟到 ${stream.late} · 欠载 ${stream.underruns}` : '暂无接收流'}
                       </div>
                     </div>
                   </div>
@@ -339,6 +345,12 @@ export const MediaView: React.FC = () => {
           )}
         </div>
       </Card>
+
+      {audio && <Card className="space-y-2 p-5 text-xs">
+        <strong>音频诊断</strong>
+        <p>流代次 {audio.epoch ?? '—'} · 静音包 {audio.silence_packets ?? '—'} · 重建 {audio.rebuilds ?? '—'} · 采集丢包 {audio.dropped_capture_packets ?? '—'}</p>
+        {audio.last_error && <p className="break-all text-red-500">{audio.last_error}</p>}
+      </Card>}
 
       {/* 下半部分：纯净外设共享（仅展示 U盘、移动硬盘、手柄、串口等真实外接设备） */}
       <Card className="space-y-3.5 p-5">
@@ -374,8 +386,8 @@ export const MediaView: React.FC = () => {
             shareableDevices.map((dev) => {
               const isAuthorized = Boolean(usbList?.state.authorizations[dev.fingerprint]);
               const lease = usbList?.state.leases[dev.fingerprint];
-              const currentOwner: 'local' | 'peer' =
-                lease && lease.state === 'active' ? 'peer' : 'local';
+              const holder = lease && (deviceAliases[lease.owner] ||
+                favorites.find(f => f.id === lease.owner)?.alias || lease.owner.slice(0, 12));
               const isWorking = busyFp === dev.fingerprint;
 
               return (
@@ -413,20 +425,18 @@ export const MediaView: React.FC = () => {
                         正在安全弹出并交接…
                       </div>
                     ) : (
-                      <SegmentedControl<'local' | 'peer'>
-                        value={currentOwner}
-                        disabled={!isAuthorized || !peer0}
-                        onChange={(val) =>
-                          void handleAssignUsb(
-                            dev.fingerprint,
-                            val === 'local' ? 'local' : peer0?.id ?? 'local'
-                          )
-                        }
-                        options={[
-                          { value: 'local', label: `留在 ${localName}` },
-                          { value: 'peer', label: `借给 ${peer0Name}` },
-                        ]}
-                      />
+                      lease ? (
+                        <button className="text-xs text-blue-500"
+                          onClick={() => void handleAssignUsb(dev.fingerprint, 'local')}>
+                          {holder} · {lease.state === 'active' ? '借用中' : '交接中'}，归还到 {localName}
+                        </button>
+                      ) : (
+                        <button className="text-xs text-blue-500 disabled:opacity-50"
+                          disabled={!isAuthorized || !peer0}
+                          onClick={() => peer0 && void handleAssignUsb(dev.fingerprint, peer0.id)}>
+                          {peer0 ? `借给 ${peer0Name}` : '等待设备上线'}
+                        </button>
+                      )
                     )}
                   </div>
                 </div>

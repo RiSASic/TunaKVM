@@ -56,6 +56,25 @@ async fn ensure_daemon_running(manager: State<'_, Arc<DaemonManager>>) -> Result
 }
 
 #[tauri::command]
+async fn open_peer_preview(app: AppHandle, peer: String) -> Result<(), String> {
+    if peer.len()!=64 || !peer.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("无效的配对设备".into());
+    }
+    let label = format!("preview-{peer}");
+    if let Some(view) = app.get_webview_window(&label) {
+        let _ = view.unminimize();
+        return view.set_focus().map_err(|e| e.to_string());
+    }
+    tauri::WebviewWindowBuilder::new(&app, label, tauri::WebviewUrl::App("index.html".into()))
+        .title(format!("TunaKVM Preview · {}", &peer[..8]))
+        .inner_size(800.0, 450.0)
+        .resizable(true)
+        .build()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn rpc_call(method: String, params: Option<Value>) -> Result<Value, String> {
     ipc::call_rpc(&method, params.unwrap_or_else(|| serde_json::json!({})))
         .await
@@ -353,6 +372,7 @@ pub fn run() {
         .manage(daemon_manager)
         .manage(tray_state.clone())
         .invoke_handler(tauri::generate_handler![
+            open_peer_preview,
             rpc_call,
             probe_daemon,
             get_local_host_info,

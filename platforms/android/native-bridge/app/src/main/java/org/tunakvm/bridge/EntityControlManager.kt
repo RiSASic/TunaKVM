@@ -56,6 +56,9 @@ object EntityControlManager : NativeBridge.Callback {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val listeners = CopyOnWriteArrayList<() -> Unit>()
 
+    @Synchronized fun sendFile(target:String, name:String, fd:Int):Boolean =
+        connected && hostFingerprint==target && client!=0L && NativeBridge.sendFile(client,name,fd)
+
     fun sendText(target:String, text:String):Boolean =
         connected && hostFingerprint==target && client!=0L &&
             NativeBridge.sendClipboard(client,"text/plain",text.toByteArray(Charsets.UTF_8))
@@ -162,16 +165,8 @@ object EntityControlManager : NativeBridge.Callback {
 
     override fun onData(mime: String, bytes: ByteArray) = receive(state.ticket,mime,bytes)
     private fun receive(ticket:Long,mime:String,bytes:ByteArray) {
-        if (mime == "text/plain") {
-            val ctx = appContext ?: return
-            mainHandler.post {
-                if (!state.accepts(ticket)) return@post
-                runCatching {
-                    (ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager)
-                        .setPrimaryClip(ClipData.newPlainText("TunaKVM", bytes.toString(Charsets.UTF_8)))
-                }
-            }
-        }
+        val ctx = appContext ?: return
+        ClipboardImageProvider.deliver(ctx,mime,bytes) { state.accepts(ticket) }
     }
 
     override fun onState(json: String) {
@@ -243,7 +238,24 @@ object MediaBridgeManager : NativeBridge.Callback {
         listeners.remove(cb)
     }
 
-    fun isAnyActive(): Boolean = micActive || speakerActive
+    @Volatile private var cameraOwner: Any? = null
+    fun isAnyActive(): Boolean = micActive || speakerActive || cameraOwner != null
+
+    @Synchronized fun startCamera(context: Context, host: SavedHost, owner: Any): Boolean {
+        if (cameraOwner != null || !ensureClient(context, host)) return false
+        cameraOwner = owner
+        return true
+    }
+
+    @Synchronized fun sendCamera(owner: Any, bytes: ByteArray): Boolean =
+        cameraOwner === owner && client != 0L && NativeBridge.sendCamera(client, bytes)
+
+    @Synchronized fun stopCamera(context: Context, owner: Any) {
+        if (cameraOwner !== owner) return
+        cameraOwner = null
+        runCatching { NativeBridge.sendCamera(client, byteArrayOf()) }
+        if (!isAnyActive()) stopAll(context)
+    }
 
     fun toggleMute() {
         speakerMuted = !speakerMuted
@@ -258,6 +270,11 @@ object MediaBridgeManager : NativeBridge.Callback {
     @Synchronized
     private fun ensureClient(context: Context, host: SavedHost): Boolean {
         if (client != 0L && targetId == host.fingerprint) return true
+        if (isAnyActive()) {
+            statusText = "请先停止当前设备的媒体共享"
+            notifyChanged()
+            return false
+        }
         if (EntityControlManager.enabled) {
             val shared = EntityControlManager.share(host.fingerprint)
             if (shared == 0L) { statusText="请先切换上线目标"; notifyChanged(); return false }
@@ -355,6 +372,7 @@ object MediaBridgeManager : NativeBridge.Callback {
 
     @Synchronized
     fun stopAll(context: Context) {
+        cameraOwner = null
         audio.stop()
         audio.silence()
         micActive = false
@@ -383,6 +401,10 @@ object MediaBridgeManager : NativeBridge.Callback {
 
     override fun onState(json: String) {
         val obj = runCatching { JSONObject(json) }.getOrNull() ?: return
+        if (obj.optString("event") == "preview.delivery_failed" && cameraOwner != null) {
+            statusText = "画面传输超时，请检查电脑端版本和连接"
+            notifyChanged()
+        }
         if (obj.optString("event") == "audio.epoch" || obj.optString("state") in listOf("disconnected","stopped")) audio.silence()
         if (obj.optString("state") in listOf("disconnected","stopped") && micActive) {
             audio.stop()

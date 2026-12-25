@@ -74,6 +74,8 @@ async fn dispatch(v: Value, app: &Arc<App>) -> Option<Value> {
             | "topology.set_peer_edge"
             | "switch"
             | "release"
+            | "sharing.init" | "sharing.set"
+            | "camera.take"
             | "clipboard.status"
             | "clipboard.resume"
             | "clipboard.cancel"

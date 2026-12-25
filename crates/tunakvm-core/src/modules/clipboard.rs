@@ -37,6 +37,7 @@ struct RemoteReader {
     revision: u64,
     clock: Arc<std::sync::atomic::AtomicU64>,
     cache: Mutex<std::collections::HashMap<u32, (u64, Vec<u8>)>>,
+    allowed: Arc<dyn Fn() -> bool + Send + Sync>,
     connect: Arc<dyn Fn() -> Result<quinn::Connection> + Send + Sync>,
     generation: String,
     handle: tokio::runtime::Handle,
@@ -47,6 +48,7 @@ impl ReadAt for RemoteReader {
         self.clock.load(Ordering::Acquire) == self.revision && (self.connect)().is_ok()
     }
     fn read_at(&self, id: u32, offset: u64, length: u32) -> Result<Vec<u8>> {
+        anyhow::ensure!((self.allowed)(),"clipboard access revoked");
         if self.progress.cancelled.load(Ordering::Acquire) {
             bail!("clipboard transfer cancelled")
         };
@@ -83,6 +85,7 @@ impl ReadAt for RemoteReader {
             };
             tokio::select!{result=read=>result,_=&mut cancelled=>bail!("clipboard transfer cancelled")}
         });
+        anyhow::ensure!((self.allowed)(),"clipboard access revoked");
         if let Ok(ref bytes) = result {
             self.progress
                 .bytes
@@ -157,7 +160,7 @@ impl App {
         offer: ClipboardOffer,
         revision: u64,
     ) -> Result<()> {
-        if !self.config.clipboard.enabled {
+        if !self.config.clipboard.enabled || !self.server_allows(peer,"allow_file") {
             return Ok(());
         };
         if !offer.generation.starts_with(peer)
@@ -187,9 +190,9 @@ impl App {
         let weak = Arc::downgrade(self);
         let source_peer = peer.to_owned();
         let connect = Arc::new(move || {
-            weak.upgrade()
-                .context("clipboard daemon stopped")?
-                .peer_connection(&source_peer)
+            let app=weak.upgrade().context("clipboard daemon stopped")?;
+            anyhow::ensure!(app.server_allows(&source_peer,"allow_file"),"clipboard disabled");
+            app.peer_connection(&source_peer)
         });
         self.clipboard
             .progress
@@ -201,6 +204,11 @@ impl App {
             revision,
             clock: self.clipboard.revision.clone(),
             cache: Default::default(),
+            allowed:{
+                let app=Arc::downgrade(self);
+                let peer=peer.to_owned();
+                Arc::new(move ||app.upgrade().is_some_and(|a|a.server_allows(&peer,"allow_file")))
+            },
             connect,
             generation: offer.generation.clone(),
             handle: tokio::runtime::Handle::current(),
@@ -224,9 +232,7 @@ impl App {
         loop {
             let (mut tx, mut rx) = connection.accept_bi().await?;
             let id = tunakvm_protocol::transport::peer_fingerprint(&connection)?;
-            if !self.server_allows(&id, "allow_file") {
-                continue;
-            }
+
             let a = self.clone();
             let c = connection.clone();
             tokio::spawn(async move {
@@ -238,7 +244,7 @@ impl App {
                     )
                     .await??;
                     if value["channel"] == "usb" {
-                        anyhow::ensure!(a.server_allows(&id, "local_only"), "USB unavailable");
+                        anyhow::ensure!(a.sharing.allows(&id,"usb") && a.server_allows(&id, "local_only"), "USB unavailable");
                         let _permit = a.usb.tunnels.clone().acquire_owned().await?;
                         return a
                             .serve_usb_tunnel(
@@ -251,6 +257,7 @@ impl App {
                             )
                             .await;
                     }
+                    anyhow::ensure!(a.server_allows(&id, "allow_file"),"file sharing disabled");
                     if value["channel"] != "file" {
                         bail!("unknown stream channel")
                     };
@@ -274,6 +281,8 @@ impl App {
                         .or_else(|| a.clipboard.source.lock().unwrap().clone())
                         .context("no exported clipboard offer")?;
                     let result = tokio::task::spawn_blocking(move || source.read(&request)).await?;
+                    anyhow::ensure!(a.server_allows(&id,"allow_file") &&
+                        a.peer_connection(&id)?.stable_id()==c.stable_id(),"clipboard session revoked");
                     match result {
                         Ok(bytes) => {
                             write_frame(
@@ -309,4 +318,20 @@ impl App {
             });
         }
     }
+}
+
+#[tokio::test]
+async fn revoked_clipboard_cannot_serve_cached_bytes() {
+    let allowed=Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let flag=allowed.clone();
+    let reader=RemoteReader {
+        revision:1, clock:Default::default(), generation:"test".into(),
+        cache:Mutex::new([(0,(0,b"sample".to_vec()))].into()),
+        allowed:Arc::new(move ||flag.load(Ordering::Acquire)),
+        connect:Arc::new(||panic!("cache hit should not dial")),
+        handle:tokio::runtime::Handle::current(),progress:Default::default(),
+    };
+    assert_eq!(reader.read_at(0,0,6).unwrap(),b"sample");
+    allowed.store(false,Ordering::Release);
+    assert!(reader.read_at(0,0,6).is_err());
 }

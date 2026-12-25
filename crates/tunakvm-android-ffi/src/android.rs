@@ -212,6 +212,8 @@ pub extern "system" fn Java_org_tunakvm_bridge_NativeBridge_requestHostStream(
     mode: JString,
     width: jni::sys::jint,
     height: jni::sys::jint,
+    fps: jni::sys::jint,
+    mbps: jni::sys::jint,
 ) -> jboolean {
     let result = (|| -> anyhow::Result<()> {
         let mode: String = env.get_string(&mode)?.into();
@@ -220,7 +222,9 @@ pub extern "system" fn Java_org_tunakvm_bridge_NativeBridge_requestHostStream(
             super::client::Command::RequestHostStream {
                 mode,
                 width: width.max(640) as u32,
-                height: height.max(480) as u32,
+                height: height.clamp(480,2160) as u32,
+                fps: fps.clamp(24,144) as u32,
+                mbps: mbps.clamp(0,50) as u32,
             },
         )
     })();
@@ -319,6 +323,42 @@ fn boolean_result(env: &mut JNIEnv, result: anyhow::Result<()>) -> jboolean {
             0
         }
     }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_tunakvm_bridge_NativeBridge_sendCamera(
+    mut env: JNIEnv, _class:JClass, id:jlong, bytes:jni::objects::JByteArray,
+)->jboolean {
+    let result=(|| -> anyhow::Result<()> {
+        let frame=env.convert_byte_array(bytes)?;
+        anyhow::ensure!(frame.len()<=98304,"oversize camera frame");
+        let clients=CLIENTS.get_or_init(Default::default).lock().unwrap();
+        let client=clients.get(&(id as u64)).ok_or_else(||anyhow::anyhow!("unknown camera client"))?;
+        client.camera.send_replace(frame);
+        Ok(())
+    })();
+    boolean_result(&mut env,result)
+}
+
+#[cfg(unix)]
+#[no_mangle]
+pub extern "system" fn Java_org_tunakvm_bridge_NativeBridge_sendFile(
+    mut env:JNIEnv, _class:JClass, id:jlong, name:JString, fd:jni::sys::jint,
+)->jboolean {
+    let result=(|| -> anyhow::Result<()> {
+        use std::os::fd::BorrowedFd;
+        let name:String=env.get_string(&name)?.into();
+        anyhow::ensure!(fd>=0 && !name.is_empty() && name.encode_utf16().count()<260
+            && !name.ends_with(['.', ' ']) && !name.contains(['/', '\\', ':', '*', '?', '"', '<','>','|'])
+            && !name.chars().any(char::is_control),"invalid file name");
+        // Kotlin holds the ParcelFileDescriptor open throughout this JNI call.
+        let owned=unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned()?;
+        let file=std::fs::File::from(owned);
+        let meta=file.metadata()?;
+        anyhow::ensure!(meta.is_file(),"a seekable regular file is required");
+        command(id,super::client::Command::File{name,file,size:meta.len(),modified:meta.modified()?})
+    })();
+    boolean_result(&mut env,result)
 }
 
 fn command(id: jlong, command: super::client::Command) -> anyhow::Result<()> {

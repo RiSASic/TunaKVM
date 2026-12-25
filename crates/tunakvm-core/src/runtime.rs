@@ -117,6 +117,7 @@ pub fn is_dial_initiator(local_fingerprint: &str, peer_fingerprint: &str) -> boo
 
 struct PeerState {
     outbound: bool,
+    camera: crate::modules::camera::Camera,
     session_token: u64,
     capabilities: tunakvm_protocol::capability::Capabilities,
     connection: quinn::Connection,
@@ -203,6 +204,7 @@ struct EndpointCtx {
 }
 
 pub struct App {
+    pub(crate) sharing: crate::modules::sharing::Sharing,
     pub(crate) server: crate::server_client::Server,
     pub video: crate::modules::video::VideoState,
     pub scene: crate::modules::scene::SceneState,
@@ -249,6 +251,7 @@ impl App {
     ) -> Arc<Self> {
         let group_mgr = crate::group_store::GroupManager::load(&c.identity_dir);
         Arc::new(Self {
+            sharing: crate::modules::sharing::Sharing::load(&c.identity_dir),
             key_mapping: Default::default(),
             clipboard: Default::default(),
             audio: Default::default(),
@@ -765,6 +768,13 @@ impl App {
             .capabilities
             .clone())
     }
+    pub(crate) fn receive_camera(&self, peer:&str, connection:usize, seq:u64, bytes:Vec<u8>) -> Result<()> {
+        anyhow::ensure!(self.server_allows(peer,"allow_video"),"camera denied");
+        let mut state=self.state.lock().unwrap();
+        let p=state.peers.get_mut(peer).context("unknown camera peer")?;
+        anyhow::ensure!(p.live() && p.connection.stable_id()==connection,"camera connection changed");
+        p.camera.push(seq,bytes)
+    }
     pub fn peer_connection(&self, peer: &str) -> Result<quinn::Connection> {
         Ok(self
             .state
@@ -905,6 +915,7 @@ impl App {
         if target == "local" {
             return Ok(());
         }
+        anyhow::ensure!(self.sharing.allows(target, "allow_input"), "input disabled locally");
         if self.platform.status().emergency_latched {
             bail!("emergency latch active");
         }
@@ -941,7 +952,7 @@ impl App {
     }
 
     fn update_routes(&self, s: &State) {
-        self.platform.input_routes(s.peers.values().any(PeerState::accepts_input));
+        self.platform.input_routes(s.peers.iter().any(|(id,p)| p.accepts_input() && self.sharing.allows(id,"allow_input")));
     }
 
     fn lease_tick(&self, peer: &str, token: u64) {
@@ -1367,6 +1378,7 @@ impl App {
                 peer.clone(),
                 PeerState {
                     outbound,
+                    camera: Default::default(),
                     session_token: token,
                     capabilities,
                     connection: connection.clone(),
@@ -1488,7 +1500,10 @@ impl App {
                     let Ok(_audio_guard)=audio_change.try_lock() else {continue};
                     let sessions=data_app.state.lock().unwrap();
                     if !sessions.peers.get(&data_peer).is_some_and(|p|p.session_token==token && p.capabilities.features.audio_epoch){continue}
+                    let focused = sessions.focus.as_ref().is_some_and(|(id,_)| id==&data_peer)
+                        || sessions.peers[&data_peer].receive_epoch.is_some();
                     drop(sessions);
+                    if !focused && data_app.audio.settings.lock().unwrap().route=="focus" {continue}
                     if !data_app.server_allows(&data_peer,"allow_audio") { continue; }
                     if let Err(e) = data_app.audio.receive(&data_peer, &data) {
                         tracing::warn!(event="audio_receive",error=%e);
@@ -1700,6 +1715,8 @@ impl App {
                         Err(anyhow::anyhow!("remote module method forbidden"))
                     } else if method == "topology.peer_edge" && params["peer_id"] != peer {
                         Err(anyhow::anyhow!("topology identity mismatch"))
+                    } else if matches!(method.as_str(),"usb.import"|"usb.assign") && !a.sharing.allows(&peer,"usb") {
+                        Err(anyhow::anyhow!("USB disabled locally"))
                     } else if method == "usb.import" && params["owner"] != peer {
                         Err(anyhow::anyhow!("USB exporter identity mismatch"))
                     } else if method == "video.enter" {
@@ -2372,6 +2389,31 @@ impl App {
                     self.refresh_group_peers()?;
                     Ok(json!({ "left": true }))
                 }
+                "sharing.init" | "sharing.set" => {
+                    let rules = serde_json::from_value(params)?;
+                    let app=self.clone();
+                    let init=method=="sharing.init";
+                    // No live USB tunnel may outlast a successful revocation.
+                    let _export=self.usb.transaction.lock().await;
+                    let _import=self.usb.import_transaction.lock().await;
+                    self.check_usb_rules(&rules)?;
+                    let stored=tokio::task::spawn_blocking(move ||
+                        app.sharing.save(&app.config.identity_dir,rules,init)).await??;
+                    let mut s=self.state.lock().unwrap();
+                    self.update_routes(&s);
+                    if s.peers.iter().any(|(id,p)| (s.owns_input(id)||p.receive_epoch.is_some())
+                        && !self.sharing.allows(id,"allow_input")) {
+                        self.release_locked(&mut s,"sharing_revoked",true)?;
+                    }
+                    Ok(json!(stored))
+                }
+                "camera.take" => {
+                    let peer=params["peer"].as_str().context("camera peer required")?;
+                    anyhow::ensure!(self.server_allows(peer,"allow_video"),"camera denied");
+                    let frame=self.state.lock().unwrap().peers.get_mut(peer)
+                        .filter(|p|p.live()).context("camera offline")?.camera.take();
+                    Ok(json!({"jpeg":frame.map(hex::encode)}))
+                }
                 "clipboard.status" => Ok(
                     json!({"offer":self.clipboard.remote.lock().unwrap().as_ref().map(|x|&x.1),"source":self.clipboard.source.lock().unwrap().as_ref().map(|s|&s.offer),"metadata_enqueue_rtt_ms":*self.clipboard.ack_ms.lock().unwrap(),"transfer":self.clipboard.progress.status()}),
                 ),
@@ -2812,6 +2854,11 @@ mod reconnect_stability_tests {
             app
         };
         let app = make();
+        assert!(app.audio_rpc("audio.configure",json!({"send_enabled":true,"microphone":true})).is_err());
+        app.audio_rpc("audio.route",json!({"mode":"focus"}))?;
+        assert_eq!(app.audio.settings.lock().unwrap().route,"focus");
+        app.audio_rpc("audio.route",json!({"mode":"mix"}))?;
+        assert_eq!(app.audio.settings.lock().unwrap().route,"mix");
         let method = "audio.set_transceiver";
         app.audio_request(method, serde_json::json!({"send_enabled":false,"receive_enabled":true}), true)?;
         app.audio_rpc(method, serde_json::json!({"send_enabled":false,"receive_enabled":false}))?;

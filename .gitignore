@@ -67,3 +67,4 @@ scripts/*
 /apps/desktop-ui/src-tauri/resources/tunakvm-daemon
 /apps/desktop-ui/src-tauri/resources/tunakvm-cli
 /apps/desktop-ui/src-tauri/gen/schemas/linux-schema.json
+!scripts/check_feature_links.py

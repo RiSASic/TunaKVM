@@ -126,6 +126,8 @@ class DisplaySessionActivity : Activity(), SurfaceHolder.Callback, NativeBridge.
         hostAlias = intent.getStringExtra("host_alias").orEmpty().ifBlank { "远程主机" }
         hostAddress = intent.getStringExtra("host_address").orEmpty()
         hostCert = intent.getStringExtra("host_cert").orEmpty()
+        superDisplayWidth = resources.displayMetrics.widthPixels.coerceIn(640,2560)
+        superDisplayHeight = resources.displayMetrics.heightPixels.coerceIn(480,1600)
         workspaceType = intent.getStringExtra("initial_mode").orEmpty().ifBlank { "mirror" }
         tabletOnlyBlackMode = workspaceType == "pad"
         virtualSuperDisplay = workspaceType == "extend"
@@ -785,7 +787,7 @@ class DisplaySessionActivity : Activity(), SurfaceHolder.Callback, NativeBridge.
             "auto" -> "自动"
             "hd" -> "高清 8M"
             "uhd" -> "超清 14M"
-            else -> "原画 30M"
+            else -> "高码率 30M"
         }
         addMenuNavRow(menuCard, "显示", "${targetFps}帧 · ${if (qualityMode == "preset") presetName else "${customBitrateMbps}M"}") {
             drawerPage = DrawerPage.DISPLAY
@@ -843,7 +845,7 @@ class DisplaySessionActivity : Activity(), SurfaceHolder.Callback, NativeBridge.
         }
         if (qualityMode == "preset") {
             val presets = listOf(
-                Triple("auto", "自动", "动态码率 · 约 2.4 GB/小时"),
+                Triple("auto", "自动", "按主机编码器与分辨率设置"),
                 Triple("hd", "高清 8M", "8 Mbps · 约 3.6 GB/小时"),
                 Triple("uhd", "超清 14M", "14 Mbps · 约 6.3 GB/小时"),
                 Triple("lossless", "原画 30M", "30 Mbps · 约 13.5 GB/小时")
@@ -1182,15 +1184,21 @@ class DisplaySessionActivity : Activity(), SurfaceHolder.Callback, NativeBridge.
         }
     }
 
+    private fun targetMbps() = if (qualityMode == "custom") customBitrateMbps else when (qualityPreset) {
+        "hd" -> 8
+        "uhd" -> 14
+        "lossless" -> 30
+        else -> 0
+    }
     private fun applyDisplayStreamRequest() {
         if (client == 0L || tabletOnlyBlackMode) return
         val mode = if (virtualSuperDisplay) "extend" else "mirror"
         val w = superDisplayWidth.coerceIn(640, 3840)
         val h = superDisplayHeight.coerceIn(480, 2160)
         runCatching {
-            NativeBridge.requestHostStream(client, mode, w, h)
-        }
-        statusLabel.text = "$hostAlias · ${w}×${h} @ ${targetFps}fps"
+            check(NativeBridge.requestHostStream(client, mode, w, h, targetFps, targetMbps()))
+        }.onSuccess { statusLabel.text = "$hostAlias · 等待主机确认画面" }
+         .onFailure { statusLabel.text = "推流请求失败，请重试" }
     }
 
     private fun exitRemoteSession() {
@@ -1281,7 +1289,7 @@ class DisplaySessionActivity : Activity(), SurfaceHolder.Callback, NativeBridge.
                 background = roundedBg("#2563EB", 10)
                 setPadding(dp(18), dp(8), dp(18), dp(8))
                 setOnClickListener {
-                    requestStreamFromHost(if (workspaceType == "extend") "extend" else "mirror")
+                    requestStreamFromHost(if (virtualSuperDisplay) "extend" else "mirror")
                 }
             }
             box.addView(retryBtn)
@@ -1357,13 +1365,11 @@ class DisplaySessionActivity : Activity(), SurfaceHolder.Callback, NativeBridge.
 
     private fun requestStreamFromHost(mode: String) {
         if (client == 0L) return
-        val w = resources.displayMetrics.widthPixels.coerceIn(640, 2560)
-        val h = resources.displayMetrics.heightPixels.coerceIn(480, 1600)
-        superDisplayWidth = w
-        superDisplayHeight = h
+        val w = superDisplayWidth
+        val h = superDisplayHeight
         waitingStatus.text = if (mode == "extend") "正在请求 $hostAlias 创建并推送无线扩展屏…" else "正在请求 $hostAlias 镜像主屏画面…"
         runCatching {
-            check(NativeBridge.requestHostStream(client, mode, w, h)) { "请求队列已满" }
+            check(NativeBridge.requestHostStream(client, mode, w, h, targetFps, targetMbps())) { "请求队列已满" }
         }.onFailure { err ->
             waitingStatus.text = "推流请求发送失败：${err.message}"
         }
@@ -1420,10 +1426,10 @@ class DisplaySessionActivity : Activity(), SurfaceHolder.Callback, NativeBridge.
             if (inputForeground) output.play(bytes)
             return
         }
-        if (mime == "text/plain" && clipboardSyncEnabled) {
-            Handler(Looper.getMainLooper()).post {
-                (getSystemService(CLIPBOARD_SERVICE) as ClipboardManager)
-                    .setPrimaryClip(ClipData.newPlainText("TunaKVM", bytes.toString(Charsets.UTF_8)))
+        val session = client
+        if (clipboardSyncEnabled && session != 0L) {
+            ClipboardImageProvider.deliver(this, mime, bytes) {
+                clipboardSyncEnabled && session == client && !isDestroyed
             }
         }
     }
@@ -1448,7 +1454,7 @@ class DisplaySessionActivity : Activity(), SurfaceHolder.Callback, NativeBridge.
                         statusLabel.text = "$hostAlias · 数位板"
                     } else {
                         statusLabel.text = "$hostAlias · 等待首帧"
-                        requestStreamFromHost(if (intent.getStringExtra("initial_mode") == "extend") "extend" else "mirror")
+                        requestStreamFromHost(if (virtualSuperDisplay) "extend" else "mirror")
                     }
                 }
                 "disconnected" -> {
@@ -1492,7 +1498,8 @@ class DisplaySessionActivity : Activity(), SurfaceHolder.Callback, NativeBridge.
                 }
                 videoAllowed = true
                 Handler(Looper.getMainLooper()).post {
-                    statusLabel.text = "$hostAlias · ${streamWidth}×${streamHeight}"
+                    val rate = state.optJSONObject("spec")?.optInt("refresh_hz") ?: 0
+                    statusLabel.text = "$hostAlias · ${streamWidth}×${streamHeight} · 上限 $rate fps"
                 }
             }
             "video.stopped" -> {
