@@ -49,9 +49,9 @@ final class NativeServer {
  }
  func flags()->CGEventFlags{var value:CGEventFlags=[];for code in pressed{switch code{case 55,54:value.insert(.maskCommand);case 59,62:value.insert(.maskControl);case 56,60:value.insert(.maskShift);case 58,61:value.insert(.maskAlternate);default:break}};return value}
  func key(_ code:CGKeyCode,_ down:Bool){if down{pressed.insert(code)}else{pressed.remove(code)};let e=CGEvent(keyboardEventSource:nil,virtualKey:code,keyDown:down);e?.flags=flags();e?.setIntegerValueField(.eventSourceUserData,value:injectedTag);e?.post(tap:.cghidEventTap);injected+=1}
- func release(){lock.lock();defer{lock.unlock()};forwarding=false;for code in Array(pressed){key(code,false)};for button in buttons{mouseButton(button,false)};buttons.removeAll();if penDown{penDown=false;mouseButton(0,false)}}
+ func release(){lock.lock();defer{lock.unlock()};forwarding=false;for code in Array(pressed){key(code,false)};for button in Array(buttons){mouseButton(button,false)};buttons.removeAll();if penDown{penDown=false;mouseButton(0,false)}}
  func emergency(){release();Task{await self.stopAll()};emit(["event":"emergency"])}
- func mouseButton(_ button:Int,_ down:Bool){let mapping:[CGMouseButton]=[.left,.right,.center];let b=button<3 ? mapping[button]:CGMouseButton(rawValue:UInt32(button))!;let type:CGEventType=button==0 ? (down ? .leftMouseDown:.leftMouseUp):button==1 ? (down ? .rightMouseDown:.rightMouseUp):(down ? .otherMouseDown:.otherMouseUp);let e=CGEvent(mouseEventSource:nil,mouseType:type,mouseCursorPosition:CGEvent(source:nil)?.location ?? .zero,mouseButton:b);e?.setIntegerValueField(.eventSourceUserData,value:injectedTag);e?.post(tap:.cghidEventTap);if down{buttons.insert(button)}else{buttons.remove(button)};injected+=1}
+ func mouseButton(_ button:Int,_ down:Bool){guard (0...4).contains(button) else{return};let mapping:[CGMouseButton]=[.left,.right,.center];let b=button<3 ? mapping[button]:CGMouseButton(rawValue:UInt32(button))!;let type:CGEventType=button==0 ? (down ? .leftMouseDown:.leftMouseUp):button==1 ? (down ? .rightMouseDown:.rightMouseUp):(down ? .otherMouseDown:.otherMouseUp);let e=CGEvent(mouseEventSource:nil,mouseType:type,mouseCursorPosition:CGEvent(source:nil)?.location ?? .zero,mouseButton:b);e?.setIntegerValueField(.eventSourceUserData,value:injectedTag);e?.post(tap:.cghidEventTap);if down{buttons.insert(button)}else{buttons.remove(button)};injected+=1}
  func place(_ x:Double,_ y:Double){let e=CGEvent(mouseEventSource:nil,mouseType:buttons.contains(0) ? .leftMouseDragged:.mouseMoved,mouseCursorPosition:CGPoint(x:x,y:y),mouseButton:.left);e?.setIntegerValueField(.eventSourceUserData,value:injectedTag);e?.post(tap:.cghidEventTap);injected+=1}
  func injectPacket(_ p:[String:Any])throws{guard AXIsProcessTrusted(),!latched else{throw NSError(domain:"input permission missing or emergency latch",code:1)};lock.lock();defer{lock.unlock()};switch p["kind"] as? String{
  case "key":guard let vk=p["vk"] as? UInt16,let code=smartCode(vk,smart) else{throw NSError(domain:"unmapped key",code:2)};key(code,p["down"] as? Bool ?? false)
@@ -119,15 +119,30 @@ final class NativeServer {
  case "INPUT_RELEASE_ALL":release()
  default:throw NSError(domain:"unsupported input frame type",code:5)}}
  func topology()->[[String:Any]]{var ids=[CGDirectDisplayID](repeating:0,count:64);var count:UInt32=0;CGGetActiveDisplayList(64,&ids,&count);return ids.prefix(Int(count)).map{id in let rect=CGDisplayBounds(id);let width=CGDisplayPixelsWide(id);let height=CGDisplayPixelsHigh(id);let mode=CGDisplayCopyDisplayMode(id);let rate=mode?.refreshRate ?? 60;return ["name":String(id),"rect":[Int(rect.minX),Int(rect.minY),Int(rect.maxX),Int(rect.maxY)],"physical":[width,height],"dpi":[Int(96*Double(width)/rect.width),Int(96*Double(height)/rect.height)],"primary":CGDisplayIsMain(id) != 0,"refresh_hz":Int(rate>0 ? rate.rounded():60)]}}
+ // The tap and screen-change notification are both delivered on the main run loop.
+ private var desktopBounds = CGRect.null
+ private var screenObserver: NSObjectProtocol?
+ private func updateBounds() {
+  var ids = [CGDirectDisplayID](repeating: 0, count: 64)
+  var count: UInt32 = 0
+  guard CGGetActiveDisplayList(64, &ids, &count) == .success else { return }
+  desktopBounds = ids.prefix(Int(count)).reduce(CGRect.null) { $0.union(CGDisplayBounds($1)) }
+  edgeSide = ""
+  edgeAt = nil
+ }
  func installTap(){guard tap==nil,CGPreflightListenEventAccess(),AXIsProcessTrusted() else{return};let types:[CGEventType]=[.keyDown,.keyUp,.flagsChanged,.mouseMoved,.leftMouseDragged,.rightMouseDragged,.otherMouseDragged,.leftMouseDown,.leftMouseUp,.rightMouseDown,.rightMouseUp,.otherMouseDown,.otherMouseUp,.scrollWheel];let mask=types.reduce(CGEventMask(0)){$0|1<<$1.rawValue};tap=CGEvent.tapCreate(tap:.cgSessionEventTap,place:.headInsertEventTap,options:.defaultTap,eventsOfInterest:mask,callback:{_,type,event,ref in guard let ref=ref else{return Unmanaged.passUnretained(event)};return Unmanaged<NativeServer>.fromOpaque(ref).takeUnretainedValue().event(type,event)},userInfo:Unmanaged.passUnretained(self).toOpaque());if let tap=tap{let source=CFMachPortCreateRunLoopSource(kCFAllocatorDefault,tap,0);CFRunLoopAddSource(CFRunLoopGetMain(),source,.commonModes);CGEvent.tapEnable(tap:tap,enable:true)}}
  func event(_ type:CGEventType,_ e:CGEvent)->Unmanaged<CGEvent>?{
-  if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput{if let tap=tap{CGEvent.tapEnable(tap:tap,enable:true)};return Unmanaged.passUnretained(e)}
-  let code=CGKeyCode(e.getIntegerValueField(.keyboardEventKeycode));if type == .keyDown&&code==111&&e.flags.contains(.maskControl)&&e.flags.contains(.maskAlternate){emergency();return nil}
-  if e.getIntegerValueField(.eventSourceUserData)==injectedTag{
+  if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput{release();emit(["event":"alive","ready":false]);if let tap=tap{CGEvent.tapEnable(tap:tap,enable:true)};return Unmanaged.passUnretained(e)}
+  let own = e.getIntegerValueField(.eventSourceUserData) == injectedTag
+  if !own && e.getIntegerValueField(.eventSourceUnixProcessID) > 0 {
+   return Unmanaged.passUnretained(e)
+  }
+  let code=CGKeyCode(truncatingIfNeeded:e.getIntegerValueField(.keyboardEventKeycode));if !own && type == .keyDown&&code==111&&e.flags.contains(.maskControl)&&e.flags.contains(.maskAlternate){emergency();return nil}
+  if own{
    if type == .mouseMoved {
     lock.lock();let isFwd=forwarding;let isLatched=latched;let activeEdges=edges;lock.unlock()
-    if !isFwd && !isLatched {
-     let rect=topology().compactMap{$0["rect"] as? [Int]}.reduce(CGRect.null){$0.union(CGRect(x:$1[0],y:$1[1],width:$1[2]-$1[0],height:$1[3]-$1[1]))}
+    if !isFwd && !isLatched && !desktopBounds.isEmpty {
+     let rect=desktopBounds
      let point=e.location
      let side=point.x<=rect.minX+1 ? "left":point.x>=rect.maxX-2 ? "right":point.y<=rect.minY+1 ? "top":point.y>=rect.maxY-2 ? "bottom":""
      if activeEdges.contains(side){
@@ -141,7 +156,7 @@ final class NativeServer {
    return Unmanaged.passUnretained(e)
   }
   lock.lock();defer{lock.unlock()};if latched{return Unmanaged.passUnretained(e)}
-  if !forwarding{if type == .mouseMoved {let rect=topology().compactMap{$0["rect"] as? [Int]}.reduce(CGRect.null){$0.union(CGRect(x:$1[0],y:$1[1],width:$1[2]-$1[0],height:$1[3]-$1[1]))};let point=e.location;let side=point.x<=rect.minX+1 ? "left":point.x>=rect.maxX-2 ? "right":point.y<=rect.minY+1 ? "top":point.y>=rect.maxY-2 ? "bottom":"";if edges.contains(side){if edgeSide != side{edgeSide=side;edgeAt=Date()};if Date().timeIntervalSince(edgeAt ?? Date())>0.15&&Date().timeIntervalSince(lastEdge)>1{lastEdge=Date();emit(["event":"edge","side":side,"fraction":(side=="left"||side=="right") ? (point.y-rect.minY)/rect.height:(point.x-rect.minX)/rect.width])}}else{edgeSide="";edgeAt=nil}};return Unmanaged.passUnretained(e)}
+  if !forwarding{if type == .mouseMoved && !desktopBounds.isEmpty {let rect=desktopBounds;let point=e.location;let side=point.x<=rect.minX+1 ? "left":point.x>=rect.maxX-2 ? "right":point.y<=rect.minY+1 ? "top":point.y>=rect.maxY-2 ? "bottom":"";if edges.contains(side){if edgeSide != side{edgeSide=side;edgeAt=Date()};if Date().timeIntervalSince(edgeAt ?? Date())>0.15&&Date().timeIntervalSince(lastEdge)>1{lastEdge=Date();emit(["event":"edge","side":side,"fraction":(side=="left"||side=="right") ? (point.y-rect.minY)/rect.height:(point.x-rect.minX)/rect.width])}}else{edgeSide="";edgeAt=nil}};return Unmanaged.passUnretained(e)}
   switch type{
   case .keyDown,.keyUp:if let pair=macCodes.first(where:{$0.value==code}){var vk=pair.key;if smart{vk=[0x5b:UInt16(0xa2),0x5c:0xa3,0xa2:0x5b,0xa3:0x5c][vk] ?? vk};emit(["event":"input","packet":["kind":"key","vk":vk,"scan":0,"extended":false,"down":type == .keyDown]])}
   case .flagsChanged:
@@ -155,7 +170,7 @@ final class NativeServer {
     emit(["event":"input","packet":["kind":"key","vk":vk,"scan":0,"extended":false,"down":down]])
    }
   case .mouseMoved,.leftMouseDragged,.rightMouseDragged,.otherMouseDragged:emit(["event":"input","packet":["kind":"motion","dx":e.getIntegerValueField(.mouseEventDeltaX),"dy":e.getIntegerValueField(.mouseEventDeltaY)]])
-  case .leftMouseDown,.leftMouseUp,.rightMouseDown,.rightMouseUp,.otherMouseDown,.otherMouseUp:let button=type == .leftMouseDown||type == .leftMouseUp ? 0:type == .rightMouseDown||type == .rightMouseUp ? 1:2;emit(["event":"input","packet":["kind":"button","button":button,"down":[CGEventType.leftMouseDown,.rightMouseDown,.otherMouseDown].contains(type)]])
+  case .leftMouseDown,.leftMouseUp,.rightMouseDown,.rightMouseUp,.otherMouseDown,.otherMouseUp:let button=type == .leftMouseDown||type == .leftMouseUp ? 0:type == .rightMouseDown||type == .rightMouseUp ? 1:Int(e.getIntegerValueField(.mouseEventButtonNumber));emit(["event":"input","packet":["kind":"button","button":button,"down":[CGEventType.leftMouseDown,.rightMouseDown,.otherMouseDown].contains(type)]])
   case .scrollWheel:
    let continuous = e.getIntegerValueField(.scrollWheelEventIsContinuous) != 0
    scrollX += continuous ? e.getDoubleValueField(.scrollWheelEventPointDeltaAxis2) * 3 : e.getDoubleValueField(.scrollWheelEventDeltaAxis2) * 120
@@ -171,11 +186,24 @@ final class NativeServer {
   signal(SIGPIPE,SIG_IGN);guard socketPath.utf8.count<104,!FileManager.default.fileExists(atPath:socketPath) else{throw NSError(domain:"invalid existing socket",code:1)}
   let fd=socket(AF_UNIX,SOCK_STREAM,0);guard fd>=0 else{throw NSError(domain:"socket",code:Int(errno))};var addr=sockaddr_un();addr.sun_family=sa_family_t(AF_UNIX);withUnsafeMutableBytes(of:&addr.sun_path){dst in socketPath.utf8CString.withUnsafeBytes{src in memcpy(dst.baseAddress!,src.baseAddress!,src.count)}}
   let bound=withUnsafePointer(to:&addr){$0.withMemoryRebound(to:sockaddr.self,capacity:1){Darwin.bind(fd,$0,socklen_t(MemoryLayout<sockaddr_un>.size))}};guard bound==0,chmod(socketPath,0o600)==0,listen(fd,16)==0 else{close(fd);throw NSError(domain:"bind",code:Int(errno))}
-  installTap()
+  updateBounds()
+  screenObserver = NotificationCenter.default.addObserver(
+   forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
+  ) { [weak self] _ in self?.updateBounds() }
   DispatchQueue.main.async{
    Timer.scheduledTimer(withTimeInterval:0.2,repeats:true){[weak self] _ in
     guard let self=self else{return}
-    if self.tap==nil{self.installTap()}
+    guard CGPreflightListenEventAccess(), AXIsProcessTrusted() else {
+     if let tap = self.tap {
+      CGEvent.tapEnable(tap: tap, enable: false)
+      CFMachPortInvalidate(tap)
+      self.tap = nil
+      self.release()
+     }
+     self.emit(["event":"alive","ready":false])
+     return
+    }
+    if self.tap == nil { self.installTap() }
     let live = self.tap.map { CGEvent.tapIsEnabled(tap: $0) } ?? false
     self.emit(["event":"alive","ready":live && CGPreflightListenEventAccess() && AXIsProcessTrusted()])
    }
@@ -194,11 +222,11 @@ final class NativeServer {
  }
  func execute(_ method:String,_ p:[String:Any])async throws->Any{
   switch method{
-  case "audio.configure":try await audio.configure(send:p["send_enabled"] as? Bool ?? false,receive:p["receive_enabled"] as? Bool ?? false,muteLocal:p["mute_local_on_send"] as? Bool ?? false);return audio.status()
+  case "audio.configure":try await audio.configure(send:p["send_enabled"] as? Bool ?? false,receive:p["receive_enabled"] as? Bool ?? false,muteLocal:p["mute_local_on_send"] as? Bool ?? false,microphone:p["microphone"] as? Bool ?? false);return audio.status()
   case "audio.status":return audio.status()
   case "audio.stop":await audio.stop();return true
-  case "audio.devices":let device=try audio.defaultOutput();return [["id":String(device),"name":"CoreAudio default output","flow":"render","default":true],["id":"sck-system","name":"ScreenCaptureKit system audio","flow":"capture","default":true]]
-  case "permissions":return ["screen_recording":CGPreflightScreenCaptureAccess(),"accessibility":AXIsProcessTrusted(),"input_monitoring":CGPreflightListenEventAccess()]
+  case "audio.devices":let device=try audio.defaultOutput();return [["id":String(device),"name":"CoreAudio default output","flow":"render","default":true],["id":"mic-default","name":"系统默认麦克风","flow":"capture","default":true]]
+  case "permissions":return ["screen_recording":CGPreflightScreenCaptureAccess(),"accessibility":AXIsProcessTrusted(),"input_monitoring":CGPreflightListenEventAccess(),"microphone":AVCaptureDevice.authorizationStatus(for:.audio) == .authorized]
   case "topology":return topology()
   case "edges":lock.lock();edges=p["edges"] as? [String] ?? [];lock.unlock();return true
   case "forward":lock.lock();defer{lock.unlock()};guard !latched||p["active"] as? Bool != true else{throw NSError(domain:"emergency latch",code:1)};generation=(p["generation"] as? NSNumber)?.uint64Value ?? 0;scrollX=0;scrollY=0;forwarding=p["active"] as? Bool ?? false;return true

@@ -87,7 +87,7 @@ export const DeviceDetailView: React.FC = () => {
   const usbLease = shareableUsb ? usbList?.state.leases[shareableUsb.fingerprint] : undefined;
   const usbLentHere = Boolean(usbLease && usbLease.owner === nodeId && usbLease.state === 'active');
 
-  const primaryDisplay = displays[0];
+  const primaryDisplay = displays.find(d => d.policy?.ddc_supported !== false);
   const primaryProbe = primaryDisplay ? displayProbes[primaryDisplay.id] : undefined;
   const clipboardBlocked = !isLocal && permissions.clipboardBlacklist.includes(nodeId);
 

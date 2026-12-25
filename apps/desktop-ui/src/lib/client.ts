@@ -24,7 +24,7 @@ class TunaKvmClient {
   }
 
   public async openMacosPrivacySettings(
-    pane: 'screen_recording' | 'accessibility' | 'input_monitoring'
+    pane: 'screen_recording' | 'accessibility' | 'input_monitoring' | 'microphone'
   ): Promise<void> {
     if (!isTauriRuntime()) return;
     await invoke<void>('open_macos_privacy_settings', { pane });

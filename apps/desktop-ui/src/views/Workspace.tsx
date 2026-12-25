@@ -1,3 +1,4 @@
+import {isMacOsPlatform,platformShortcut} from '@/lib/platform';
 import {useState} from 'react';
 import {Camera,Mic,MonitorSmartphone,Maximize,Files,Usb,Plus,ArrowRight,RefreshCw} from 'lucide-react';
 import {catalog} from '@/lib/catalog';
@@ -42,7 +43,7 @@ function Sharing(){
  return <div className="tk-box tk-row flex-wrap">
   {([['allowInput','键鼠共享'],['allowClipboard','剪贴板'],['allowAudio','音频共享']] as const).map(([key,label])=>
     <div className="tk-row" key={key}>{label}<Switch ariaLabel={label} checked={s.permissions[key]} onChange={v=>void s.updatePermissions({[key]:v})}/></div>)}
-  <button className="tk-btn ml-auto" onClick={()=>void s.emergencyRelease()}>收回控制　Ctrl + Alt + F12</button>
+  <button className="tk-btn ml-auto" onClick={()=>void s.emergencyRelease()}>收回控制　{platformShortcut('⌃ + ⌥ + F12','Ctrl + Alt + F12')}</button>
  </div>
 }
 function Devices({list=false}:{list?:boolean}){
@@ -79,7 +80,7 @@ function Devices({list=false}:{list?:boolean}){
   </div>}
   <aside className="tk-box tk-stack">
    <h2 className="truncate" title={name(selected)}>{name(selected)}</h2>
-   {selected===local?<p>{s.localHost?.is_elevated?'管理员运行':'普通用户'} · {status?.controlled_by?'正在被控':'本地桌面'}</p>:
+   {selected===local?<p>{isMacOsPlatform()?'macOS 用户会话':s.localHost?.is_elevated?'管理员运行':'普通用户'} · {status?.controlled_by?'正在被控':'本地桌面'}</p>:
     <><p>{active?Math.round(active.rtt_ms)+' ms · '+(focus===selected?'正在控制':active.input_control_ack?'支持焦点确认':'等待能力确认'):'设备离线'}</p>
     <div className="tk-row">允许键鼠<Switch checked={!denied&&s.permissions.allowInput} disabled={!s.permissions.allowInput} onChange={()=>s.toggleBlacklist('inputBlacklist',selected)}/></div>
     <select className="tk-btn" value={edge(selected)} onChange={e=>place(selected,e.target.value as StitchSide)}>{sides.map((side,i)=><option key={side} value={side}>位于本机{labels[i]}</option>)}</select>
@@ -111,7 +112,7 @@ export function Workspace(){
   <div className="tk-row flex-wrap"><button className="tk-btn tk-primary" onClick={()=>s.setTransferPopoverOpen(true)}>查看传输</button>
   <button className="tk-btn" disabled={!transfer} onClick={()=>void (transfer?.cancelled?s.resumeClipboard():s.cancelClipboard())}>{transfer?.cancelled?'恢复':'取消'}传输</button>
   <button className="tk-btn" onClick={()=>void s.clearClipboardCache()}>清理缓存</button></div></div></section>;
- case 'scenes':return <section className="tk-stack"><h1>场景与快捷键</h1><ScenePanel/><Sharing/><p>右键系统托盘图标可快速操作。按 Ctrl + Alt + F12 紧急收回本地控制。</p></section>;
+ case 'scenes':return <section className="tk-stack"><h1>场景与快捷键</h1><ScenePanel/><Sharing/><p>右键系统托盘图标可快速操作。按 {platformShortcut('⌃ + ⌥ + F12','Ctrl + Alt + F12')} 紧急收回本地控制。</p></section>;
  default:return null;
  }
 }

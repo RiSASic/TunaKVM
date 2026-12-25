@@ -59,11 +59,11 @@ impl AudioService for Audio {
     }
     fn configure(&self, s: AudioSettings) -> Result<()> {
         ensure!(
-            s.codec == "pcm" && !s.microphone,
-            "macOS native bridge currently supports system PCM audio"
+            s.codec == "pcm",
+            "macOS native bridge currently supports PCM audio"
         );
         ensure!(
-            s.output.is_none() && s.input.is_none(),
+            s.output.is_none() && matches!(s.input.as_deref(), None | Some("mic-default")),
             "macOS explicit endpoint routing unavailable"
         );
         ensure!(
@@ -97,12 +97,17 @@ impl AudioService for Audio {
         }
         let io = all.get_mut(&peer).unwrap();
         let bytes: Vec<_> = frame.samples.iter().flat_map(|s| s.to_le_bytes()).collect();
-        io.write_all(&(bytes.len() as u32).to_le_bytes())?;
-        io.write_all(&bytes)?;
+        if let Err(err) = io.write_all(&(bytes.len() as u32).to_le_bytes())
+            .and_then(|_|io.write_all(&bytes)) {
+            all.remove(&peer);
+            return Err(err.into());
+        }
         Ok(())
     }
     fn status(&self) -> Result<Value> {
-        Ok(self.status.get().unwrap_or(Value::Null))
+        let mut snapshot = self.status.get().unwrap_or_else(|| json!({}));
+        snapshot["settings"] = serde_json::to_value(self.settings.lock().unwrap().clone())?;
+        Ok(snapshot)
     }
     fn stop(&self) -> Result<()> {
         self.system.rpc("audio.stop", json!({}))?;

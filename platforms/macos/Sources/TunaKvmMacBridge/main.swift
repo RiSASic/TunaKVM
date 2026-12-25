@@ -1,5 +1,6 @@
 import Foundation
 import AppKit
+import AVFoundation
 import ScreenCaptureKit
 import VideoToolbox
 import CoreMedia
@@ -8,6 +9,20 @@ import ApplicationServices
 let args=CommandLine.arguments
 func option(_ key:String)->String?{guard let i=args.firstIndex(of:key),i+1<args.count else{return nil};return args[i+1]}
 func output(_ value:[String:Any]){if let data=try? JSONSerialization.data(withJSONObject:value,options:[.sortedKeys]),let line=String(data:data,encoding:.utf8){print(line);if let path=option("--report"){try? data.write(to:URL(fileURLWithPath:path),options:.atomic)}}}
+if let pane = option("--request-pane") {
+    switch pane {
+    case "accessibility":
+        let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String:true] as CFDictionary
+        _ = AXIsProcessTrustedWithOptions(options)
+    case "input_monitoring": _ = CGRequestListenEventAccess()
+    case "screen_recording": _ = CGRequestScreenCaptureAccess()
+    case "microphone":
+        AVCaptureDevice.requestAccess(for:.audio) { _ in exit(0) }
+        RunLoop.main.run(until:Date().addingTimeInterval(90))
+    default: exit(2)
+    }
+    exit(0)
+}
 if args.contains("--request-permissions") {
     let app=NSApplication.shared
     app.setActivationPolicy(.regular)

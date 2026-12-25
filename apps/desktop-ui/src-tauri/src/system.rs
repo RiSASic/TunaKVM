@@ -103,6 +103,12 @@ pub fn is_elevated() -> bool {
 }
 
 pub fn get_local_host_info() -> LocalHostInfo {
+    #[cfg(target_os = "macos")]
+    let computer_name = Command::new("/usr/sbin/scutil").args(["--get", "ComputerName"])
+        .output().ok().filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        .filter(|s| !s.is_empty()).unwrap_or_else(|| "本机 Mac".into());
+    #[cfg(not(target_os = "macos"))]
     let computer_name = std::env::var("COMPUTERNAME")
         .or_else(|_| std::env::var("HOSTNAME"))
         .unwrap_or_else(|_| "本机".into());
@@ -138,8 +144,15 @@ pub fn open_macos_privacy_settings(pane: &str) -> Result<()> {
             "screen_recording" => "Privacy_ScreenCapture",
             "accessibility" => "Privacy_Accessibility",
             "input_monitoring" => "Privacy_ListenEvent",
-            _ => "Privacy",
+            "microphone" => "Privacy_Microphone",
+            _ => bail!("未知权限类别"),
         };
+        // Request only the pane explicitly opened by the user.
+        let helper = std::env::current_exe()?.with_file_name("../Resources/tunakvm-macos-bridge");
+        if helper.is_file() {
+            let mut child = Command::new(helper).args(["--request-pane", pane]).spawn()?;
+            std::thread::spawn(move || { let _ = child.wait(); });
+        }
         let url = format!("x-apple.systempreferences:com.apple.preference.security?{anchor}");
         Command::new("open")
             .arg(url)
@@ -151,6 +164,66 @@ pub fn open_macos_privacy_settings(pane: &str) -> Result<()> {
     {
         let _ = pane;
         bail!("仅 macOS 支持跳转系统 TCC 隐私设置")
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod login {
+    use super::*;
+    const LABEL: &str = "io.tunakvm.desktop.login";
+
+    fn path() -> Result<PathBuf> {
+        Ok(PathBuf::from(std::env::var_os("HOME").context("缺少用户目录")?)
+            .join("Library/LaunchAgents").join(format!("{LABEL}.plist")))
+    }
+
+    fn plist(minimized: bool) -> Result<String> {
+        let exe = std::env::current_exe()?;
+        let exe = exe.to_str().context("应用路径不是 UTF-8")?
+            .replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+        let arg = if minimized { "<string>--minimized</string>" } else { "" };
+        Ok(format!(r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>Label</key><string>{LABEL}</string>
+<key>ProgramArguments</key><array><string>{exe}</string>{arg}</array>
+<key>LimitLoadToSessionType</key><string>Aqua</string>
+<key>RunAtLoad</key><true/>
+</dict></plist>"#))
+    }
+
+    pub fn status() -> AutostartStatus {
+        let data = path().ok().and_then(|p| std::fs::read_to_string(p).ok());
+        let minimized = data.as_ref().is_none_or(|s| s.contains("--minimized"));
+        let enabled = data.is_some() && data == plist(minimized).ok();
+        AutostartStatus {
+            supported: true, enabled, minimized,
+            command: Some(if enabled { "登录后启动 · 当前 Mac 用户" } else { "登录后自动启动 TunaKVM" }.into()),
+        }
+    }
+
+    pub fn set(enabled: bool, minimized: bool) -> Result<AutostartStatus> {
+        let file = path()?;
+        if enabled {
+            std::fs::create_dir_all(file.parent().unwrap())?;
+            let tmp = file.with_extension(format!("{}.tmp", std::process::id()));
+            let mut writer = std::fs::File::create_new(&tmp)?;
+            let result = (|| -> Result<()> {
+                use std::io::Write;
+                writer.write_all(plist(minimized)?.as_bytes())?;
+                writer.sync_all()?;
+                anyhow::ensure!(Command::new("/usr/bin/plutil").arg("-lint").arg(&tmp)
+                    .status()?.success(), "登录项配置格式错误");
+                std::fs::rename(&tmp, &file)?;
+                Ok(())
+            })();
+            if result.is_err() { let _ = std::fs::remove_file(tmp); }
+            result?;
+        } else if file.try_exists()? {
+            std::fs::remove_file(file)?;
+        }
+        let current = status();
+        anyhow::ensure!(current.enabled == enabled, "登录项写入未生效");
+        Ok(current)
     }
 }
 
@@ -190,7 +263,9 @@ pub fn get_autostart_status() -> AutostartStatus {
             command: None,
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    { login::status() }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         AutostartStatus {
             supported: false,
@@ -269,7 +344,9 @@ pub fn set_autostart(enabled: bool, minimized: bool) -> Result<AutostartStatus> 
 
         Ok(current)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    { login::set(enabled, minimized) }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = (enabled, minimized);
         Ok(get_autostart_status())

@@ -84,6 +84,8 @@ impl System {
                 socket.to_str().context("socket UTF8")?,
                 "--auto-exit-secs",
                 &self.seconds.min(3600).to_string(),
+                "--owner-pid",
+                &std::process::id().to_string(),
             ])
             .stdout(std::process::Stdio::null())
             .spawn()?;
@@ -104,19 +106,17 @@ impl System {
             "display.create",
             json!({"width":spec.width,"height":spec.height,"refresh_hz":spec.refresh_millihz as f64/1000.,"hidpi":spec.dpi>=144}),
         );
-        match result {
-            Ok(v) => Ok(DisplayChild {
-                child,
-                socket,
-                id: v["display_id"].as_u64().context("display ID missing")? as u32,
-                spec: spec.clone(),
-            }),
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = std::fs::remove_file(socket);
-                Err(e)
+        // Take ownership before parsing so a malformed response cannot leak a display.
+        let mut display = DisplayChild { child, socket, id: 0, spec: spec.clone() };
+        display.id = result?["display_id"].as_u64().context("display ID missing")?.try_into()?;
+        let until = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let screens: Vec<Monitor> = serde_json::from_value(self.rpc("topology", json!({}))?)?;
+            if screens.iter().any(|m| m.name == display.id.to_string()) {
+                return Ok(display);
             }
+            ensure!(std::time::Instant::now() < until, "virtual display did not become active");
+            std::thread::sleep(Duration::from_millis(50));
         }
     }
     fn actual(&self, id: &str) -> Result<u32> {
@@ -303,6 +303,21 @@ impl Native {
         self.stopped.store(true, Ordering::Release);
         let _ = self.release();
         self.system.owned.lock().unwrap().clear();
+    }
+}
+impl crate::services::DisplayService for Native {
+    fn execute(&self, method: &str, _params: Value) -> Result<Value> {
+        let mut screens = self.topology()?;
+        screens.sort_by_key(|m| !m.primary);
+        let items = screens.into_iter().map(|m| match method {
+            "display.list" => Ok(json!({
+                "id": m.name, "description": format!("Mac · {} × {}",m.physical[0],m.physical[1]),
+                "rect": m.rect, "policy": {"ddc_supported":false,"ddc_write_only":false}
+            })),
+            "display.probe" => Ok(json!({"id":m.name,"skipped":"macOS 未提供 DDC/CI 写入接口"})),
+            _ => anyhow::bail!("macOS 暂不支持显示器硬件控制 {method}"),
+        }).collect::<Result<Vec<_>>>()?;
+        Ok(Value::Array(items))
     }
 }
 impl Desktop for Native {

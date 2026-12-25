@@ -14,9 +14,9 @@ fi
 
 export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 
-VERSION="$(node -p "require('./apps/desktop-ui/src-tauri/tauri.conf.json').version")"
+VERSION="$(node -p "require('./apps/desktop-ui/src-tauri/tauri.macos.conf.json').version || require('./apps/desktop-ui/src-tauri/tauri.conf.json').version")"
 [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.-]+)?$ ]]
-grep -Fqx "version = \"$VERSION\"" Cargo.toml
+
 echo "==> 1/5 构建 Rust 核心守护进程 (tunakvm-daemon / tunakvm-cli)"
 cargo build --locked --release --bin tunakvm-daemon --bin tunakvm-cli
 

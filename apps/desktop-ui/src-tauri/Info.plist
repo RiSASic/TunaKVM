@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>NSMicrophoneUsageDescription</key><string>开启麦克风共享后向已配对的电脑发送声音。</string>
+<key>NSLocalNetworkUsageDescription</key><string>发现并连接局域网内已授权的设备。</string>
+</dict></plist>

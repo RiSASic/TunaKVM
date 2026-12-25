@@ -244,7 +244,7 @@ export const SettingsView: React.FC = () => {
                 macOS 系统权限向导（TCC）
               </div>
               <div className="mt-0.5 text-xs text-[#6B7280] dark:text-[#9CA3AF]">
-                请在「系统设置 → 隐私与安全性」中仅需为单一 <strong className="font-semibold text-[#111827] dark:text-[#F3F4F6]">TunaKVM.app</strong> 勾选以下三项权限
+                请在「系统设置 → 隐私与安全性」中按系统提示为 <strong className="font-semibold text-[#111827] dark:text-[#F3F4F6]">TunaKVM.app</strong> 或对应的桥接进程启用所需权限
               </div>
             </div>
             <button

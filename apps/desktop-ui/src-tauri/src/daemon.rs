@@ -498,6 +498,8 @@ pub fn ensure_default_config(path: &Path, exe_dir: Option<&Path>) -> Result<()> 
             [
                 d.join("default_node.toml"),
                 d.join("resources").join("default_node.toml"),
+                #[cfg(target_os = "macos")]
+                d.join("../Resources/resources/default_node.toml"),
             ]
             .into_iter()
             .find(|p| p.exists())

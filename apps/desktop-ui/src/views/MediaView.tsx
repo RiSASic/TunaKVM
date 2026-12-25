@@ -1,3 +1,4 @@
+import {isMacOsPlatform} from '@/lib/platform';
 import { PeerPreview } from '@/components/PeerPreview';
 import React, { useState } from 'react';
 import {
@@ -65,7 +66,7 @@ export const MediaView: React.FC = () => {
     peers: {},
   };
 
-  const renderDevices = audioDevices.filter((dev) => dev.flow === 'render');
+  const renderDevices = isMacOsPlatform() ? [] : audioDevices.filter((dev) => dev.flow === 'render');
   const captureDevices = audioDevices.filter((dev) => dev.flow === 'capture');
   const selectedPeerId = useTunaKvmStore((s) => s.selectedPeerId);
   const usbOnly = useTunaKvmStore(s => s.tab === 'usb');
@@ -114,6 +115,7 @@ export const MediaView: React.FC = () => {
         </select>
         <button className="tk-btn" onClick={()=>setTab('readiness')}>环境检查</button>
       </span></h1>
+      {!usbOnly && isMacOsPlatform() && <div className="tk-box">使用系统默认输入和输出。系统声音共享需要屏幕录制权限，首次共享麦克风请先在「环境检查」授权。接收的摄像头画面可通过 OBS 窗口采集提供给会议软件。</div>}
       {!usbOnly && <>
       <PeerPreview key={peer0?.id} peer={peer0?.id} name={peer0Name} />
 
@@ -236,7 +238,7 @@ export const MediaView: React.FC = () => {
               </div>
             </div>
             <div className="flex items-center gap-3">
-              {settings.microphone && captureDevices.length > 0 && (
+              {settings.microphone && !isMacOsPlatform() && captureDevices.length > 0 && (
                 <select
                   value={settings.input ?? ''}
                   onChange={(e) =>
@@ -360,7 +362,8 @@ export const MediaView: React.FC = () => {
       </Card>}
 
       </>}
-      {usbOnly && <>
+      {usbOnly && isMacOsPlatform() && <div className="tk-box">当前版本的 USB/IP 外设借用需要两台 Windows 电脑。在两端打开「环境检查」确认导入和导出驱动。Mac 可通过「文件与剪贴板」共享文件。</div>}
+      {usbOnly && !isMacOsPlatform() && <>
       {/* 下半部分：纯净外设共享（仅展示 U盘、移动硬盘、手柄、串口等真实外接设备） */}
       <Card className="space-y-3.5 p-5">
         <div className="flex items-center justify-between">

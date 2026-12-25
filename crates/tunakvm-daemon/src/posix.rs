@@ -92,6 +92,8 @@ async fn run(config: tunakvm_core::config::Config, seconds: Option<u64>, test: b
         stop,
     );
     app.attach_endpoint_identity(endpoint.clone(), cert, key);
+    #[cfg(target_os = "macos")]
+    let _ = app.scene.display.set(native.clone());
     #[cfg(target_os = "linux")]
     let _ = app
         .video

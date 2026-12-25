@@ -13,7 +13,10 @@ withUnsafeMutableBytes(of:&address.sun_path){ dst in _=path.utf8CString.withUnsa
 let bound=withUnsafePointer(to:&address){p in p.withMemoryRebound(to:sockaddr.self,capacity:1){bind(server,$0,socklen_t(MemoryLayout<sockaddr_un>.size))}}
 guard bound==0,chmod(path,0o600)==0,listen(server,4)==0 else {fatalError("bind/listen: \(errno)")}
 var owned:[UInt32:UnsafeMutableRawPointer]=[:]
-let deadline=Date().addingTimeInterval(seconds)
+// Only a direct child may follow an owner. Standalone probes stay time bounded.
+let owner = option("--owner-pid").flatMap(Int32.init)
+if let owner = owner, owner <= 1 || owner != getppid() { exit(2) }
+let deadline = owner == nil ? Date().addingTimeInterval(seconds) : Date.distantFuture
 func exact(_ fd:Int32,_ size:Int)->Data? {
     var data=Data(count:size);var n=0
     while n<size { let got=data.withUnsafeMutableBytes{read(fd,$0.baseAddress!.advanced(by:n),size-n)}; if got<=0{return nil}; n+=got }
@@ -26,7 +29,7 @@ func respond(_ fd:Int32,_ v:[String:Any]) {
     data.withUnsafeBytes{p in var n=0; while n<p.count {let sent=write(fd,p.baseAddress!.advanced(by:n),p.count-n);if sent<=0{break};n+=sent}}
 }
 signal(SIGPIPE,SIG_IGN)
-while Date()<deadline {
+while Date() < deadline && (owner == nil || owner == getppid()) {
     var event=pollfd(fd:server,events:Int16(POLLIN),revents:0)
     guard poll(&event,1,100)>0 else {continue}
     let fd=accept(server,nil,nil);if fd<0{continue}

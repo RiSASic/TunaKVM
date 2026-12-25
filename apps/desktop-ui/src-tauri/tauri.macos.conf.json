@@ -1,8 +1,8 @@
 {
+  "version": "0.0.4",
   "bundle": {
     "targets": ["app"],
-    "resources": {
-      "resources/default_node.toml": "default_node.toml"
-    }
+    "resources": ["resources/default_node.toml"],
+    "macOS": { "minimumSystemVersion": "14.0" }
   }
 }

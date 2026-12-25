@@ -4,7 +4,7 @@ import { ChevronDown, ExternalLink, RefreshCw } from 'lucide-react';
 import { client, isTauriRuntime } from '@/lib/client';
 
 type Flag = boolean | null | undefined;
-type Pane = 'accessibility' | 'input_monitoring' | 'screen_recording';
+type Pane = 'accessibility' | 'input_monitoring' | 'screen_recording' | 'microphone';
 interface Report {
   platform: string;
   connected: boolean;
@@ -75,9 +75,9 @@ function checks(data: Report): Item[] {
       steps: '在系统“服务”中找到 Windows Audio，启动服务并检查其依赖服务。回到系统声音设置确认本机可以正常播放。',
     });
   } else if (data.platform === 'macos') {
-    for (const [pane, name] of [['accessibility', '辅助功能'], ['input_monitoring', '输入监控'], ['screen_recording', '屏幕录制']] as const) {
+    for (const [pane, name] of [['accessibility', '辅助功能'], ['input_monitoring', '输入监控'], ['screen_recording', '屏幕录制'], ['microphone', '麦克风']] as const) {
       const ok = data.system?.[pane];
-      rows.push({ name, ok, pane, detail: status(ok, '已授权', '未授权'), steps: '在系统隐私设置中允许实际运行的 TunaKVM 后台程序，重启应用及后台后复检。' });
+      rows.push({ name, ok, pane, detail: status(ok, '已授权', '未授权'), steps: '点击下方按钮发起该项权限申请。在系统设置中允许 TunaKVM 或系统列出的桥接进程。完全退出托盘程序，重新打开后复检。' });
     }
   } else if (data.platform === 'linux') {
     const state = data.system?.uinput;
