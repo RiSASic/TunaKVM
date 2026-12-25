@@ -224,7 +224,6 @@ pub fn get_macos_signing_status() -> Option<serde_json::Value> {
             .unwrap_or("")
             .to_string();
         let stable = out.status.success() && !adhoc && !authority.is_empty();
-        let autostart = login::status().enabled;
         let helper_ready = bundle
             .join("Contents/Resources/setup_macos_local_signing.sh")
             .is_file();
@@ -232,7 +231,6 @@ pub fn get_macos_signing_status() -> Option<serde_json::Value> {
             "stable": stable,
             "adhoc": adhoc,
             "authority": authority,
-            "autostart": autostart,
             "helper_ready": helper_ready,
             "bundle_path": bundle.to_string_lossy(),
         }))
@@ -265,20 +263,13 @@ pub fn run_macos_local_signing_setup() -> Result<PathBuf> {
         anyhow::ensure!(script.is_file(), "安装包内缺少签名配置脚本，请更新到最新版本");
 
         let user = std::env::var("USER").context("无法获取当前 macOS 用户名")?;
-        let home = std::env::var("HOME").context("无法获取当前用户主目录")?;
-        let uid_out = Command::new("/usr/bin/id").arg("-u").output()?;
-        let uid = String::from_utf8_lossy(&uid_out.stdout).trim().to_string();
-        anyhow::ensure!(!uid.is_empty(), "无法获取当前用户 UID");
-
         let shell_cmd = format!(
-            "/bin/bash {} {} {} {} {}",
+            "/bin/bash {} {} {}",
             sh_single_quote(&script.to_string_lossy()),
             sh_single_quote(&bundle.to_string_lossy()),
             sh_single_quote(&user),
-            sh_single_quote(&uid),
-            sh_single_quote(&home),
         );
-        let prompt = "TunaKVM 需要管理员权限安装本地受信签名证书并配置后台自启服务，完成后升级应用不再丢失系统权限。";
+        let prompt = "TunaKVM 需要管理员权限安装本地永久签名证书并重签应用，完成后升级不再丢失系统权限。";
         let applescript = format!(
             "do shell script {} with administrator privileges with prompt {}",
             applescript_quote(&shell_cmd),
@@ -344,12 +335,39 @@ mod login {
     }
 
     pub fn status() -> AutostartStatus {
-        let data = path().ok().and_then(|p| std::fs::read_to_string(p).ok());
+        let file = match path() {
+            Ok(p) => p,
+            Err(_) => {
+                return AutostartStatus {
+                    supported: true,
+                    enabled: false,
+                    minimized: true,
+                    command: Some("登录后自动启动 TunaKVM（macOS LaunchAgent）".into()),
+                }
+            }
+        };
+        let data = std::fs::read_to_string(&file).ok();
         let minimized = data.as_ref().is_none_or(|s| s.contains("--minimized"));
-        let enabled = data.is_some() && data == plist(minimized).ok();
+        let enabled = match (&data, plist(minimized).ok()) {
+            (Some(actual), Some(expected)) => {
+                actual.trim() == expected.trim()
+                    || (actual.contains(LABEL)
+                        && std::env::current_exe()
+                            .ok()
+                            .and_then(|p| p.to_str().map(str::to_owned))
+                            .is_some_and(|exe| actual.contains(&exe)))
+            }
+            _ => false,
+        };
         AutostartStatus {
-            supported: true, enabled, minimized,
-            command: Some(if enabled { "LaunchAgent 后台登录自启 · 当前 Mac 用户" } else { "登录后自动启动 TunaKVM（macOS LaunchAgent）" }.into()),
+            supported: true,
+            enabled,
+            minimized,
+            command: Some(if enabled {
+                "LaunchAgent 后台登录自启 · 当前 Mac 用户"
+            } else {
+                "登录后自动启动 TunaKVM（macOS LaunchAgent）"
+            }.into()),
         }
     }
 

@@ -64,7 +64,7 @@ fn audio_summary(devices: &Value) -> Option<Value> {
 }
 
 pub async fn check() -> Value {
-    let (permissions, audio, usb, windows, signing) = tokio::join!(
+    let (permissions, audio, usb, windows, signing, autostart) = tokio::join!(
         query("permissions.get"),
         query("audio.list-devices"),
         async {
@@ -80,6 +80,11 @@ pub async fn check() -> Value {
                 .await
                 .ok()
                 .flatten()
+        },
+        async {
+            tokio::task::spawn_blocking(crate::system::get_autostart_status)
+                .await
+                .ok()
         }
     );
     let env = &usb["environment"];
@@ -94,7 +99,8 @@ pub async fn check() -> Value {
         "exportTool": env["export_tool_ready"],
         "importTool": env["import_tool_ready"],
         "windows": windows,
-        "signing": signing
+        "signing": signing,
+        "autostart": autostart
     })
 }
 

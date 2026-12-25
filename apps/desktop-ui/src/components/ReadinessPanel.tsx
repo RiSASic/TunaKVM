@@ -14,7 +14,8 @@ interface Report {
   video?: { ready: Flag; reason?: string | null } | null;
   audio?: { render: number; capture: number } | null;
   windows?: Record<'obs' | 'camera' | 'exportDriver' | 'importDriver' | 'exportExe' | 'audioService', Flag> | null;
-  signing?: { stable: boolean; adhoc: boolean; authority: string; autostart: boolean; helper_ready: boolean; bundle_path: string } | null;
+  signing?: { stable: boolean; adhoc: boolean; authority: string; helper_ready: boolean; bundle_path: string } | null;
+  autostart?: { supported: boolean; enabled: boolean; minimized: boolean; command?: string | null } | null;
   exportTool: Flag;
   importTool: Flag;
 }
@@ -26,6 +27,7 @@ interface Item {
   repo?: string;
   pane?: Pane;
   setupSigning?: boolean;
+  enableAutostart?: boolean;
 }
 
 function status(flag: Flag, yes = '已检出', no = '未检出') {
@@ -79,17 +81,28 @@ function checks(data: Report): Item[] {
   } else if (data.platform === 'macos') {
     const sig = data.signing;
     if (sig) {
-      const ok = Boolean(sig.stable && sig.autostart);
       rows.push({
-        name: '本地永久签名与后台服务',
-        ok,
-        setupSigning: !ok && sig.helper_ready,
+        name: '本地永久签名',
+        ok: sig.stable,
+        setupSigning: !sig.stable && sig.helper_ready,
         detail: sig.stable
-          ? `签名：${sig.authority} · 后台自启${sig.autostart ? '已注册' : '未启用'}`
-          : `当前为临时签名（升级后将失效并需重授权限）· 后台自启${sig.autostart ? '已注册' : '未启用'}`,
+          ? `已签名：${sig.authority}（升级不丢失系统权限）`
+          : '当前为临时签名（升级后将失效并需重授权限）',
         steps: sig.stable
-          ? '已绑定本机受信代码签名证书，后续覆盖升级 TunaKVM 不会丢失辅助功能/输入监控/屏幕录制授权。'
-          : '点击下方按钮并通过系统管理员密码或触控 ID 确认，应用将自动安装本地受信签名证书、重签自身、注册后台自启服务并自动重启，之后再勾选下方系统权限即可长期保持有效。',
+          ? '已绑定本机固定代码签名证书，后续覆盖升级 TunaKVM 不会丢失辅助功能、输入监控和屏幕录制授权。'
+          : '点击下方按钮并通过系统管理员密码或触控 ID 确认，应用将自动安装本地代码签名证书、重签自身并自动重启，之后再勾选系统权限即可长期有效。',
+      });
+    }
+    if (data.autostart?.supported) {
+      const enabled = data.autostart.enabled;
+      rows.push({
+        name: '后台登录自启（LaunchAgent）',
+        ok: enabled,
+        enableAutostart: !enabled,
+        detail: enabled ? '已注册当前 Mac 用户后台登录自启' : '未启用后台登录自启',
+        steps: enabled
+          ? '已通过用户级 LaunchAgent 注册，开机登录自动静默运行，异常退出自动拉起。'
+          : '点击下方按钮即可一键注册当前用户级 LaunchAgent（无需管理员密码）。',
       });
     }
     for (const [pane, name] of [['accessibility', '辅助功能'], ['input_monitoring', '输入监控'], ['screen_recording', '屏幕录制'], ['microphone', '麦克风']] as const) {
@@ -192,6 +205,23 @@ export function ReadinessPanel() {
       setPending(false);
     }
   }
+  async function enableMacosAutostart() {
+    if (active.current) return;
+    active.current = true;
+    setPending(true);
+    setError('');
+    setNotice('');
+    try {
+      await client.setAutostart(true, true);
+      setReport(await invoke<Report>('get_host_readiness'));
+      setNotice('已注册当前用户后台登录自启（LaunchAgent）。');
+    } catch (e) {
+      setError('启用后台登录自启失败：' + String(e));
+    } finally {
+      active.current = false;
+      setPending(false);
+    }
+  }
   useEffect(() => { void refresh(); }, []);
   const items = report ? checks(report) : [];
   const macMissing = report?.platform === 'macos' && (['accessibility', 'input_monitoring', 'screen_recording', 'microphone'] as const).some(k => report.system?.[k] === false);
@@ -221,7 +251,7 @@ export function ReadinessPanel() {
       {notice && <p role="status" className="text-xs text-emerald-700 dark:text-emerald-400">{notice}</p>}
       {error && <p role="alert" className="text-sm text-red-600 dark:text-red-400">{error}</p>}
       {report && <div key={JSON.stringify(report)} className="divide-y divide-line overflow-hidden rounded-xl border border-line bg-surface-light dark:divide-line-dark dark:border-line-dark dark:bg-surface-dark">
-        {items.map(({ name, detail, steps, ok, repo, pane, setupSigning }) => (
+        {items.map(({ name, detail, steps, ok, repo, pane, setupSigning, enableAutostart }) => (
           <details key={name} className="group" open={ok === false}>
             <summary className="flex cursor-pointer list-none items-center gap-3 px-4 py-3 hover:bg-subtle-light dark:hover:bg-subtle-dark">
               <div className="min-w-0 flex-1">
@@ -236,7 +266,12 @@ export function ReadinessPanel() {
               <p>{steps}</p>
               {setupSigning && (
                 <button type="button" disabled={pending} onClick={setupMacosSigning} className="mt-2 inline-flex items-center gap-1.5 rounded-lg bg-accent px-3 py-1.5 text-xs font-medium text-white disabled:opacity-60">
-                  一键配置永久签名与后台服务（需系统管理员授权）
+                  一键配置本地永久签名（需系统管理员授权）
+                </button>
+              )}
+              {enableAutostart && (
+                <button type="button" disabled={pending} onClick={enableMacosAutostart} className="mt-2 inline-flex items-center gap-1.5 rounded-lg bg-accent px-3 py-1.5 text-xs font-medium text-white disabled:opacity-60">
+                  一键启用后台登录自启
                 </button>
               )}
               {(repo || pane) && <button type="button" className="mt-2 inline-flex items-center gap-1 text-accent dark:text-blue-400" onClick={() => {
