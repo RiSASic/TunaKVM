@@ -24,4 +24,4 @@ export CC_x86_64_pc_windows_msvc=clang-cl AR_x86_64_pc_windows_msvc=llvm-lib
 export CFLAGS_x86_64_pc_windows_msvc="--target=x86_64-pc-windows-msvc -imsvc$sdk/include -imsvc$sdk/ucrt -imsvc$sdk/um -imsvc$sdk/shared"
 export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link
 export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS="-Lnative=$sdk/lib/x64 -Lnative=$sdk/ucrt/x64 -Lnative=$sdk/um/x64 -Cdebuginfo=1 -Ctarget-feature=+crt-static"
-cargo build --offline --locked --target x86_64-pc-windows-msvc --manifest-path apps/desktop-ui/src-tauri/Cargo.toml
+cargo build --features admin-preview --offline --locked --target x86_64-pc-windows-msvc --manifest-path apps/desktop-ui/src-tauri/Cargo.toml

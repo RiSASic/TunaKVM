@@ -173,7 +173,7 @@ pub fn get_autostart_status() -> AutostartStatus {
                 } else {
                     String::from_utf8_lossy(&o.stdout).into_owned()
                 };
-                let level = if xml.contains("HighestAvailable") { "旧版高权限任务" } else { "登录任务" };
+                let level = if xml.contains("HighestAvailable") { "管理员登录任务" } else { "登录任务" };
                 let minimized = xml.contains("--minimized");
                 return AutostartStatus {
                     supported: true,
@@ -206,6 +206,9 @@ pub fn set_autostart(enabled: bool, minimized: bool) -> Result<AutostartStatus> 
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
+        if cfg!(feature = "admin-preview") {
+            bail!("管理员预览版保留正式版登录任务。请通过预览版快捷方式启动并确认 Windows 权限提示。");
+        }
         if enabled {
             let exe = std::env::current_exe().context("cannot determine current executable")?;
             let exe_esc = exe.to_string_lossy().replace('\'', "''");

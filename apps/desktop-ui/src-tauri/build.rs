@@ -49,7 +49,14 @@ fn emit_msvc_manifest() {
     if target_os == "windows" && target_env == "msvc" {
         let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR missing"));
         let manifest_path = out_dir.join("app.manifest");
-        std::fs::write(&manifest_path, APP_MANIFEST).expect("failed to write app.manifest");
+        // The preview desktop entry prompts via Windows UAC. Helpers inherit
+        // the interactive user's token and never request UIAccess.
+        let manifest = if cfg!(feature = "admin-preview") {
+            APP_MANIFEST.replace("level=\"asInvoker\"", "level=\"requireAdministrator\"")
+        } else {
+            APP_MANIFEST.to_owned()
+        };
+        std::fs::write(&manifest_path, manifest).expect("failed to write app.manifest");
         println!("cargo:rustc-link-arg-bins=/MANIFESTUAC:NO");
         println!("cargo:rustc-link-arg-bins=/MANIFEST:EMBED");
         println!("cargo:rustc-link-arg-bins=/MANIFESTINPUT:{}", manifest_path.display());
