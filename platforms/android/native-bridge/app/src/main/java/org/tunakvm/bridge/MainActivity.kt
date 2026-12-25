@@ -24,26 +24,12 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 
-/**
- * TunaKVM v0.0.3-dev-alpha2 Android 产品级主界面：
- * - 极简中性灰/石墨色/纯白深浅自适应设计，仅主操作使用统一蓝 (#2563EB)
- * - 平板横屏自动切换双栏导航（左导航栏 + 右主内容区），手机自动切换紧凑底部标签栏
- * - 五大清晰模块：设备 · 工作空间 · 媒体 · 文件 · 权限与设置
- */
 class MainActivity : Activity() {
-    private enum class Tab(val label: String) {
-        DEVICES("设备"),
-        WORKSPACES("工作空间"),
-        MEDIA("媒体"),
-        FILES("文件"),
-        SETTINGS("权限与设置")
-    }
-
-    private var activeTab = Tab.DEVICES
+    private var activeTab = Section.HOME
     private var selectedHostFp: String = ""
     private var statusMessage: String = "就绪"
     private lateinit var contentContainer: FrameLayout
-    private lateinit var navButtons: MutableMap<Tab, Button>
+    private lateinit var navButtons: MutableMap<Section, Button>
 
     private var isDark = false
     private val bgMain get() = if (isDark) Color.parseColor("#111318") else Color.parseColor("#F5F6F8")
@@ -140,7 +126,7 @@ class MainActivity : Activity() {
                     setTextColor(textMuted)
                     setPadding(dp(8), 0, 0, dp(18))
                 })
-                Tab.entries.forEach { tab ->
+                Section.entries.forEach { tab ->
                     val btn = makeNavBtn(tab, true)
                     navButtons[tab] = btn
                     rail.addView(btn, LinearLayout.LayoutParams(
@@ -149,7 +135,7 @@ class MainActivity : Activity() {
                     ).apply { bottomMargin = dp(6) })
                 }
 
-                addView(rail, LinearLayout.LayoutParams(dp(208), LinearLayout.LayoutParams.MATCH_PARENT))
+                addView(ScrollView(this@MainActivity).apply { addView(rail) }, LinearLayout.LayoutParams(dp(184), LinearLayout.LayoutParams.MATCH_PARENT))
                 addView(View(this@MainActivity).apply { setBackgroundColor(borderCol) }, LinearLayout.LayoutParams(dp(1), LinearLayout.LayoutParams.MATCH_PARENT))
 
                 contentContainer = FrameLayout(this@MainActivity).apply { setBackgroundColor(bgMain) }
@@ -190,18 +176,22 @@ class MainActivity : Activity() {
                     setBackgroundColor(bgNav)
                     setPadding(dp(6), dp(6), dp(6), dp(8))
                 }
-                Tab.entries.forEach { tab ->
+                Section.entries.forEach { tab ->
                     val btn = makeNavBtn(tab, false)
                     navButtons[tab] = btn
-                    bottomBar.addView(btn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                    bottomBar.addView(btn, LinearLayout.LayoutParams(dp(96), LinearLayout.LayoutParams.WRAP_CONTENT))
                 }
-                addView(bottomBar)
+                addView(HorizontalScrollView(this@MainActivity).apply { addView(bottomBar) })
             }
         }
     }
 
-    private fun makeNavBtn(tab: Tab, isRail: Boolean): Button = Button(this).apply {
-        text = tab.label
+    private fun makeNavBtn(tab: Section, isRail: Boolean): Button = Button(this).apply {
+        text = tab.title
+        if (isRail) {
+            setCompoundDrawablesRelativeWithIntrinsicBounds(tab.icon, 0, 0, 0)
+            compoundDrawablePadding = dp(10)
+        }
         isAllCaps = false
         textSize = if (isRail) 13f else 11f
         gravity = if (isRail) (Gravity.START or Gravity.CENTER_VERTICAL) else Gravity.CENTER
@@ -215,6 +205,7 @@ class MainActivity : Activity() {
     private fun refreshNavHighlight() {
         navButtons.forEach { (tab, btn) ->
             val selected = tab == activeTab
+            btn.compoundDrawableTintList = android.content.res.ColorStateList.valueOf(if (selected) accentBlue else textMuted)
             btn.background = boxDrawable(
                 if (selected) (if (isDark) Color.parseColor("#1D3557") else Color.parseColor("#EFF6FF")) else Color.TRANSPARENT,
                 r = 10
@@ -233,11 +224,29 @@ class MainActivity : Activity() {
             setPadding(dp(20), dp(18), dp(20), dp(24))
         }
         when (activeTab) {
-            Tab.DEVICES -> renderDevicesTab(page)
-            Tab.WORKSPACES -> renderWorkspacesTab(page)
-            Tab.MEDIA -> renderMediaTab(page)
-            Tab.FILES -> renderFilesTab(page)
-            Tab.SETTINGS -> renderSettingsTab(page)
+            Section.HOME, Section.DEVICES -> renderDevicesTab(page)
+            Section.MEDIA -> renderMediaTab(page)
+            Section.FILES -> renderFilesTab(page)
+            Section.PERMISSIONS -> renderSettingsTab(page)
+            Section.SETTINGS -> {
+                page.addView(sectionTitle("设置与诊断", statusMessage))
+                page.addView(card {
+                    addView(sectionTitle("连接状态", EntityControlManager.statusMessage))
+                    addView(sectionTitle("本机版本", packageManager.getPackageInfo(packageName, 0).versionName))
+                    addView(secondaryBtn("权限与电池检查") { navigate(Section.PERMISSIONS) })
+                    addView(secondaryBtn("应用系统设置") {
+                        startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
+                    })
+                })
+            }
+            Section.SCENES -> {
+                page.addView(sectionTitle("场景与快捷键", "在电脑端的「场景与快捷键」保存布局和分配。电脑按 Ctrl + Alt + F12 可紧急收回控制。"))
+                tools(page, listOf(Tool.MIRROR, Tool.TOUCH, Tool.STYLUS, Tool.PAD))
+            }
+            else -> {
+                page.addView(sectionTitle(activeTab.title, currentHost()?.alias ?: "请先配对电脑"))
+                tools(page, Tool.entries.filter { activeTab == Section.ALL || it.section == activeTab })
+            }
         }
         scroll.addView(page)
         contentContainer.addView(scroll, FrameLayout.LayoutParams(
@@ -316,7 +325,7 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(0, 0, 0, dp(12))
         }
-        topRow.addView(sectionTitle("设备", "$groupLabel · $statusMessage"), LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        topRow.addView(sectionTitle(activeTab.title, "$groupLabel · $statusMessage"), LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         topRow.addView(primaryBtn("配对新电脑") { showPairDialog() })
         page.addView(topRow)
 
@@ -370,7 +379,14 @@ class MainActivity : Activity() {
             addView(row)
         })
 
-        // 设备列表（紧凑信息卡片）
+        if (activeTab == Section.HOME) {
+            page.addView(sectionTitle("常用工具", host?.alias ?: "尚未选择电脑"))
+            tools(page, Tool.shortcuts)
+            page.addView(secondaryBtn("查看全部功能") { navigate(Section.ALL) })
+            page.addView(secondaryBtn("检查权限与电池优化") { navigate(Section.PERMISSIONS) })
+            return
+        }
+        // 设备列表
         if (hosts.isEmpty()) {
             page.addView(card {
                 addView(TextView(this@MainActivity).apply {
@@ -426,7 +442,7 @@ class MainActivity : Activity() {
                     })
                 } else {
                     row.addView(primaryBtn("进入工作空间") {
-                        activeTab = Tab.WORKSPACES
+                        activeTab = Section.ALL
                         renderActiveTab()
                     })
                 }
@@ -436,142 +452,84 @@ class MainActivity : Activity() {
     }
 
     // ==================== 2. 工作空间页（Alpha 3 UU 风格重构） ====================
-    private fun renderWorkspacesTab(page: LinearLayout) {
-        val host = currentHost()
-        page.addView(sectionTitle(
-            "工作空间",
-            if (host != null) "当前目标：${host.alias} (${host.address}) · 四大独立工作空间，退出自动释放显示与输入资源"
-            else "请先在「设备」页选择或加入组网目标电脑"
-        ))
+    private fun navigate(target: Section) {
+        activeTab = target
+        renderActiveTab()
+    }
 
-        // 1. 远程屏幕（合并原镜像屏与虚拟扩展屏，统一管理目标显示器、分辨率、刷新率与画质）
-        page.addView(card {
-            val col = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.VERTICAL }
-            col.addView(TextView(this@MainActivity).apply {
-                text = "1. 远程屏幕（镜像 / 虚拟扩展显示器）"
-                textSize = 15f
-                typeface = Typeface.DEFAULT_BOLD
-                setTextColor(textPrimary)
-            })
-            col.addView(TextView(this@MainActivity).apply {
-                text = "统一远控显示：支持镜像本机显示器或创建独立虚拟扩展屏，支持 30/60/90/120/144 FPS、自定义码率、画面缩放与右侧悬浮操作面板"
-                textSize = 12f
-                setTextColor(textMuted)
-                setPadding(0, dp(4), 0, dp(10))
-            })
-            val btnRow = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.HORIZONTAL }
-            btnRow.addView(primaryBtn("镜像主屏") { launchWorkspace(host, "mirror") }, LinearLayout.LayoutParams(0, dp(38), 1f).apply { rightMargin = dp(8) })
-            btnRow.addView(secondaryBtn("虚拟扩展屏") { launchWorkspace(host, "extend") }, LinearLayout.LayoutParams(0, dp(38), 1f))
-            col.addView(btnRow)
-            addView(col)
-        })
-
-        // 2. 数位屏 · 3. 数位板 · 4. 屏幕批注
-        val items = listOf(
-            Triple("2. 数位屏", "远程画面 + 全链路手写笔压感、倾斜、悬停与坐标映射（左侧工具栏默认收起）", "stylus"),
-            Triple("3. 数位板", "不传输远程画面、纯黑省电工作区映射到目标显示器，专注原生压感笔输入", "pad"),
-            Triple("4. 屏幕批注", "独立透明覆盖层批注工作空间（画笔/荧光笔/激光/箭头/图形/文字/截图，支持批注优先与操作优先）", "annotate")
-        )
-
-        items.forEach { (title, desc, mode) ->
-            page.addView(card {
-                val row = LinearLayout(this@MainActivity).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    gravity = Gravity.CENTER_VERTICAL
-                }
-                val col = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.VERTICAL }
-                col.addView(TextView(this@MainActivity).apply {
-                    text = title
-                    textSize = 15f
-                    typeface = Typeface.DEFAULT_BOLD
-                    setTextColor(textPrimary)
-                })
-                col.addView(TextView(this@MainActivity).apply {
-                    text = desc
-                    textSize = 12f
-                    setTextColor(textMuted)
-                    setPadding(0, dp(3), dp(12), 0)
-                })
-                row.addView(col, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-                row.addView(primaryBtn("进入") {
-                    if (mode == "annotate") {
-                        startActivity(Intent(this@MainActivity, ScreenAnnotationActivity::class.java)
-                            .putExtra("host_alias", host?.alias.orEmpty())
-                            .putExtra("host_address", host?.address.orEmpty())
-                            .putExtra("host_cert", host?.certPath.orEmpty()))
-                    } else {
-                        launchWorkspace(host, mode)
-                    }
-                })
-                addView(row)
-            })
+    private fun tools(page: LinearLayout, items: List<Tool>) {
+        val count = when {
+            resources.configuration.screenWidthDp >= 940 -> 3
+            resources.configuration.screenWidthDp >= 550 -> 2
+            else -> 1
         }
-
-        // 独立 macOS 逻辑无线触控板 + 独立数位笔设置中心
-        page.addView(card {
-            val row = LinearLayout(this@MainActivity).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-            }
-            val col = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.VERTICAL }
-            col.addView(TextView(this@MainActivity).apply {
-                text = "macOS 逻辑无线触控板"
-                textSize = 15f
-                typeface = Typeface.DEFAULT_BOLD
-                setTextColor(textPrimary)
-            })
-            col.addView(TextView(this@MainActivity).apply {
-                text = "独立左右键区 + 单/双/三/四指手势 + 自然惯性滚动 + 低延迟后台队列（不含媒体控件）"
-                textSize = 12f
-                setTextColor(textMuted)
-                setPadding(0, dp(3), dp(12), 0)
-            })
-            row.addView(col, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-            row.addView(secondaryBtn("打开") {
-                if (host == null) {
-                    statusMessage = "请先选择目标电脑"
-                    activeTab = Tab.DEVICES
-                    renderActiveTab()
-                } else {
-                    startActivity(Intent(this@MainActivity, RemoteTouchpadActivity::class.java)
-                        .putExtra("host_alias", host.alias)
-                        .putExtra("host_address", host.address)
-                        .putExtra("host_cert", host.certPath))
+        items.chunked(count).forEach { group ->
+            val row = LinearLayout(this)
+            repeat(count) { index ->
+                val tool = group.getOrNull(index)
+                val tile = if (tool == null) View(this) else card {
+                    addView(TextView(this@MainActivity).apply {
+                        text = tool.title
+                        setTextColor(textPrimary)
+                        textSize = 15f
+                        typeface = Typeface.DEFAULT_BOLD
+                        setCompoundDrawablesRelativeWithIntrinsicBounds(tool.icon, 0, 0, 0)
+                        compoundDrawableTintList = android.content.res.ColorStateList.valueOf(accentBlue)
+                        compoundDrawablePadding = dp(10)
+                    })
+                    addView(TextView(this@MainActivity).apply {
+                        text = tool.hint
+                        setTextColor(textMuted)
+                        textSize = 12f
+                        setPadding(0, dp(8), 0, 0)
+                    })
+                    setOnClickListener { openTool(tool) }
                 }
-            })
-            addView(row)
-        })
-
-        page.addView(card {
-            val row = LinearLayout(this@MainActivity).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
+                row.addView(tile, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f).apply {
+                    rightMargin = dp(8)
+                    bottomMargin = dp(10)
+                })
             }
-            val col = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.VERTICAL }
-            col.addView(TextView(this@MainActivity).apply {
-                text = "数位笔设置中心（压感曲线与测试区）"
-                textSize = 15f
-                typeface = Typeface.DEFAULT_BOLD
-                setTextColor(textPrimary)
-            })
-            col.addView(TextView(this@MainActivity).apply {
-                text = "可拖动贝塞尔压感曲线、实时压力/倾斜/悬停测试画布、Windows Ink 与工作区域映射"
-                textSize = 12f
-                setTextColor(textMuted)
-                setPadding(0, dp(3), dp(12), 0)
-            })
-            row.addView(col, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-            row.addView(secondaryBtn("配置") {
-                startActivity(Intent(this@MainActivity, PenSettingsActivity::class.java))
-            })
-            addView(row)
-        })
+            page.addView(row)
+        }
+    }
+
+    private fun openTool(tool: Tool) {
+        val host = currentHost()
+        when (tool) {
+            Tool.CONTROL -> navigate(Section.DEVICES)
+            Tool.MIRROR -> launchWorkspace(host,"mirror")
+            Tool.EXTEND -> launchWorkspace(host,"extend")
+            Tool.PAD -> launchWorkspace(host,"pad")
+            Tool.STYLUS -> launchWorkspace(host,"stylus")
+            Tool.PEN -> startActivity(Intent(this, PenSettingsActivity::class.java))
+            Tool.TOUCH, Tool.ANNOTATE -> {
+                if (host == null && tool == Tool.TOUCH) return navigate(Section.DEVICES)
+                val screen = if (tool == Tool.TOUCH) RemoteTouchpadActivity::class.java else ScreenAnnotationActivity::class.java
+                startActivity(Intent(this, screen)
+                    .putExtra("host_alias", host?.alias.orEmpty())
+                    .putExtra("host_address", host?.address.orEmpty())
+                    .putExtra("host_cert", host?.certPath.orEmpty()))
+            }
+            Tool.CAMERA -> if (host == null) navigate(Section.DEVICES) else startActivity(
+                Intent(this, CameraBridgeActivity::class.java)
+                    .putExtra("host_alias", host.alias)
+                    .putExtra("camera_peer", host.fingerprint)
+            )
+            Tool.MIC, Tool.SPEAKER -> navigate(Section.MEDIA)
+            Tool.FILE, Tool.TEXT -> navigate(Section.FILES)
+            Tool.USB -> android.app.AlertDialog.Builder(this)
+                .setTitle("USB 与外设")
+                .setMessage("有线联网需数据线与系统 USB 网络共享支持。连接后在系统设置开启 USB 网络共享，再使用电脑对应网卡地址配对。外设借用仅支持电脑之间，请在两端打开环境检查并按提示安装 USB/IP 驱动。")
+                .setPositiveButton("系统设置") { _, _ -> startActivity(Intent(Settings.ACTION_SETTINGS)) }
+                .setNegativeButton("关闭", null).show()
+        }
     }
 
     private fun launchWorkspace(host: SavedHost?, mode: String) {
         if (host == null) {
             statusMessage = "请先配对并选择一台电脑"
-            activeTab = Tab.DEVICES
+            activeTab = Section.DEVICES
             renderActiveTab()
             return
         }

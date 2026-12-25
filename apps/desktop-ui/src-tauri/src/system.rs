@@ -201,14 +201,19 @@ pub fn get_autostart_status() -> AutostartStatus {
     }
 }
 
-/// 以普通用户身份在登录时启动托盘。
+/// 登录任务权限须与应用清单一致。
 pub fn set_autostart(enabled: bool, minimized: bool) -> Result<AutostartStatus> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        if cfg!(feature = "admin-preview") {
+        let admin = cfg!(feature = "admin-preview");
+        if admin && std::env::current_exe()?.parent() != Some(
+            std::path::PathBuf::from(std::env::var_os("ProgramFiles").context("ProgramFiles unavailable")?)
+                .join("TunaKVM").as_path()
+        ) {
             bail!("管理员预览版保留正式版登录任务。请通过预览版快捷方式启动并确认 Windows 权限提示。");
         }
+        let level = if admin { "Highest" } else { "Limited" };
         if enabled {
             let exe = std::env::current_exe().context("cannot determine current executable")?;
             let exe_esc = exe.to_string_lossy().replace('\'', "''");
@@ -225,7 +230,7 @@ pub fn set_autostart(enabled: bool, minimized: bool) -> Result<AutostartStatus> 
                 "$ErrorActionPreference = 'Stop'; $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value; \
                  $act = New-ScheduledTaskAction -Execute '{exe_esc}'{arg_clause} -WorkingDirectory '{work_dir}'; \
                  $trg = New-ScheduledTaskTrigger -AtLogOn -User $sid; \
-                 $pri = New-ScheduledTaskPrincipal -UserId $sid -LogonType Interactive -RunLevel Limited; \
+                 $pri = New-ScheduledTaskPrincipal -UserId $sid -LogonType Interactive -RunLevel {level}; \
                  $set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero); \
                  Register-ScheduledTask -TaskName '{AUTOSTART_TASK_NAME}' -Action $act -Trigger $trg -Principal $pri -Settings $set -Force | Out-Null"
             );
@@ -529,7 +534,9 @@ pub fn check_github_update() -> Result<UpdateInfo> {
 }
 
 pub fn open_external_url(url: &str) -> Result<()> {
-    if !url.starts_with("https://github.com/") {
+    if !url.starts_with("https://github.com/")
+        || !url.bytes().all(|b| b.is_ascii_alphanumeric() || b":/._-+".contains(&b))
+    {
         bail!("只允许打开 GitHub 官方发布链接");
     }
     #[cfg(windows)]

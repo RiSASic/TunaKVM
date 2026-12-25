@@ -1,0 +1,161 @@
+import { useEffect, useRef, useState } from 'react';
+import { invoke } from '@tauri-apps/api/core';
+import { ChevronDown, ExternalLink, RefreshCw } from 'lucide-react';
+import { client, isTauriRuntime } from '@/lib/client';
+
+type Flag = boolean | null | undefined;
+type Pane = 'accessibility' | 'input_monitoring' | 'screen_recording';
+interface Report {
+  platform: string;
+  connected: boolean;
+  elevated: boolean;
+  blocked: Flag;
+  system?: (Partial<Record<Pane, boolean>> & { uinput?: string }) | null;
+  video?: { ready: Flag; reason?: string | null } | null;
+  audio?: { render: number; capture: number } | null;
+  windows?: Record<'obs' | 'camera' | 'exportDriver' | 'importDriver' | 'exportExe' | 'audioService', Flag> | null;
+  exportTool: Flag;
+  importTool: Flag;
+}
+interface Item {
+  name: string;
+  ok: Flag;
+  detail: string;
+  steps: string;
+  repo?: string;
+  pane?: Pane;
+}
+
+function status(flag: Flag, yes = '已检出', no = '未检出') {
+  return flag == null ? '未确认' : flag ? yes : no;
+}
+
+function all(...flags: Flag[]): Flag {
+  return flags.includes(false) ? false : flags.every(Boolean) ? true : null;
+}
+
+function checks(data: Report): Item[] {
+  const rows: Item[] = [{
+    name: '后台服务', ok: data.connected,
+    detail: status(data.connected, '权限查询成功', '后台服务没有响应'),
+    steps: '在服务控制中启动本机后台，确认程序版本一致后复检。若服务正在启动，请稍候再试。',
+  }];
+  if (data.platform === 'windows') {
+    const w = data.windows;
+    const busy = data.video?.reason?.includes('no unoccupied');
+    const blocked = data.blocked;
+    rows.push({
+      name: '键鼠控制权限', ok: all(data.elevated, blocked == null ? null : !blocked),
+      detail: status(data.elevated, '控制台已提权', '控制台未提权') + ' · ' + status(blocked, '输入受限', '未报告输入受限'),
+      steps: '退出后以管理员身份启动 TunaKVM，确认后台也已提权。遇到安全桌面请先在本机解锁或确认系统提示，再重新切入。',
+    }, {
+      name: '无线扩展屏', ok: data.video?.ready,
+      detail: status(data.video?.ready, 'MttVDD 有空闲输出', busy ? 'MttVDD 输出已占用' : '未检出兼容的虚拟屏'),
+      steps: busy ? '若正在扩展，当前占用是正常现象。结束扩展后复检。如仍占用，请在显示设置中断开闲置的虚拟屏。'
+        : '在提供扩展画面的电脑安装适配本机系统的已签名 Virtual Display Driver。重启后在设备管理器的显示适配器中确认驱动无警告，并留出一个未连接的虚拟输出。',
+      repo: 'VirtualDrivers/Virtual-Display-Driver',
+    }, {
+      name: 'USB 共享 · 导出端', ok: all(data.exportTool, w?.exportExe, w?.exportDriver),
+      detail: 'usbipd ' + status(data.exportTool) + ' · 默认路径 ' + status(w?.exportExe) + ' · VBoxUSBMon ' + status(w?.exportDriver),
+      steps: '在插着外设的电脑将 usbipd-win 安装到默认目录。按安装器提示重启，复检后在 USB 页面授权并分配一台非关键外设，确认接收端能使用和归还。',
+      repo: 'dorssel/usbipd-win',
+    }, {
+      name: 'USB 共享 · 接收端', ok: all(data.importTool, w?.importDriver),
+      detail: 'usbip ' + status(data.importTool) + ' · usbip2_ude ' + status(w?.importDriver),
+      steps: '在使用外设的电脑安装带正式签名的 usbip-win2，选择虚拟控制器组件。重启后复检，再实际挂载与归还测试设备。请勿使用唯一的键盘或鼠标做测试。',
+      repo: 'vadimgrn/usbip-win2',
+    }, {
+      name: '摄像头共享 · 会议软件', ok: w?.camera,
+      detail: 'OBS 默认路径 ' + status(w?.obs) + ' · 虚拟摄像头注册 ' + status(w?.camera),
+      steps: '仅在会议软件需要摄像头时安装 OBS Studio 及 Virtual Camera。打开 TunaKVM 摄像头预览，用 OBS 窗口采集选中预览，启动虚拟摄像头。在会议软件中选择 OBS Virtual Camera 并检查画面。便携安装可能不在默认路径。',
+      repo: 'obsproject/obs-studio',
+    }, {
+      name: 'Windows Audio', ok: w?.audioService,
+      detail: status(w?.audioService, '服务运行中', '服务未运行'),
+      steps: '在系统“服务”中找到 Windows Audio，启动服务并检查其依赖服务。回到系统声音设置确认本机可以正常播放。',
+    });
+  } else if (data.platform === 'macos') {
+    for (const [pane, name] of [['accessibility', '辅助功能'], ['input_monitoring', '输入监控'], ['screen_recording', '屏幕录制']] as const) {
+      const ok = data.system?.[pane];
+      rows.push({ name, ok, pane, detail: status(ok, '已授权', '未授权'), steps: '在系统隐私设置中允许实际运行的 TunaKVM 后台程序，重启应用及后台后复检。' });
+    }
+  } else if (data.platform === 'linux') {
+    const state = data.system?.uinput;
+    rows.push({ name: '虚拟输入设备', ok: state == null ? null : state === 'writable',
+      detail: state === 'missing' ? '缺少 /dev/uinput' : state === 'denied' ? '无写入权限' : state === 'writable' ? '可写入' : '未确认',
+      steps: '请管理员确认 uinput 模块已加载，并通过系统设备规则为当前用户授予访问权限。重新登录后复检。' });
+  }
+  for (const [flow, name, steps] of [
+    ['render', '声音播放与系统回环', '连接扬声器或耳机并设为默认播放设备，播放测试音，再到音频页面核对路由。'],
+    ['capture', '录音设备', '仅在需要录音时连接并启用麦克风，检查系统麦克风隐私权限，录音测试后复检。'],
+  ] as const) {
+    const n = data.audio?.[flow];
+    rows.push({ name, steps, ok: n == null ? null : n > 0, detail: n == null ? '设备枚举未返回' : n + ' 个活动端点' });
+  }
+  return rows;
+}
+
+export function ReadinessPanel() {
+  const [report, setReport] = useState<Report>();
+  const [error, setError] = useState('');
+  const [pending, setPending] = useState(false);
+  const active = useRef(false);
+  async function refresh() {
+    if (active.current) return;
+    if (!isTauriRuntime()) {
+      setError('请在 TunaKVM 桌面应用中检测本机驱动与权限。');
+      return;
+    }
+    active.current = true;
+    setPending(true);
+    setError('');
+    try {
+      setReport(await invoke<Report>('get_host_readiness'));
+    } catch (e) {
+      setReport(undefined);
+      setError('检测未完成，请确认桌面应用版本。' + String(e));
+    } finally {
+      active.current = false;
+      setPending(false);
+    }
+  }
+  useEffect(() => { void refresh(); }, []);
+  const items = report ? checks(report) : [];
+  return (
+    <section className="space-y-4 text-ink-primary dark:text-ink-darkPrimary" aria-busy={pending}>
+      <header className="flex items-center justify-between gap-4">
+        <div>
+          <h2 className="text-lg font-semibold">驱动与环境检查</h2>
+          <p className="mt-1 text-xs leading-5 text-ink-secondary dark:text-ink-darkSecondary">只需满足所用功能的条件。检测不会自动安装驱动，也不会更改安全设置。</p>
+        </div>
+        <button type="button" disabled={pending} onClick={refresh} className="flex shrink-0 items-center gap-2 rounded-lg bg-accent px-3 py-2 text-sm text-white disabled:opacity-60">
+          <RefreshCw size={15} className={pending ? 'animate-spin' : ''}/>{pending ? '检测中' : '重新检测'}
+        </button>
+      </header>
+      {error && <p role="alert" className="text-sm text-red-600 dark:text-red-400">{error}</p>}
+      {report && <div key={JSON.stringify(report)} className="divide-y divide-line overflow-hidden rounded-xl border border-line bg-surface-light dark:divide-line-dark dark:border-line-dark dark:bg-surface-dark">
+        {items.map(({ name, detail, steps, ok, repo, pane }) => (
+          <details key={name} className="group" open={ok === false}>
+            <summary className="flex cursor-pointer list-none items-center gap-3 px-4 py-3 hover:bg-subtle-light dark:hover:bg-subtle-dark">
+              <div className="min-w-0 flex-1">
+                <h3 className="text-sm font-medium">{name}</h3>
+                <p className="mt-1 text-xs text-ink-secondary dark:text-ink-darkSecondary">{detail}</p>
+              </div>
+              <span className={'text-xs font-medium ' + (ok == null ? 'text-ink-secondary dark:text-ink-darkSecondary' : ok ? 'text-emerald-700 dark:text-emerald-400' : 'text-amber-700 dark:text-amber-400')}>{status(ok, '已检出', '需检查')}</span>
+              <ChevronDown size={14} className="group-open:rotate-180"/>
+            </summary>
+            <div className="px-4 pb-4 text-xs leading-5 text-ink-secondary dark:text-ink-darkSecondary">
+              {ok == null && <p>检查未返回结果。请检查后台服务或系统访问权限后复检，再决定是否需要安装。</p>}
+              <p>{steps}</p>
+              {(repo || pane) && <button type="button" className="mt-2 inline-flex items-center gap-1 text-accent dark:text-blue-400" onClick={() => {
+                const action = pane ? client.openMacosPrivacySettings(pane) : client.openExternalUrl('https://github.com/' + repo + '/releases');
+                void action.catch(e => setError('打开失败。' + String(e)));
+              }}>{pane ? '打开系统设置' : '项目发布页 · ' + repo}<ExternalLink size={13}/></button>}
+            </div>
+          </details>
+        ))}
+      </div>}
+      <p className="text-xs leading-5 text-ink-secondary dark:text-ink-darkSecondary">展开项目查看步骤。检出组件后，请用实际设备验证功能。仅安装来源可信、签名有效的驱动，保持安全启动与签名验证开启。</p>
+    </section>
+  );
+}

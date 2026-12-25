@@ -159,6 +159,7 @@ pub fn open_or_focus_main_window(app: &AppHandle) -> tauri::Result<()> {
         WebviewUrl::App("index.html".into()),
     )
     .title("TunaKVM")
+    .disable_drag_drop_handler()
     .resizable(true)
     .center()
     .visible(true);

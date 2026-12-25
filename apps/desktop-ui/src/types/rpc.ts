@@ -60,6 +60,10 @@ export interface PermissionsStatus {
 }
 
 export interface PeerConnectionInfo {
+  device_name?: string;
+  input_control_ack?: boolean;
+  input_sink?: boolean;
+  input_focused?: boolean;
   id: string;
   address: string;
   rtt_ms: number;
@@ -459,7 +463,7 @@ export interface LocalHostInfo {
   is_elevated: boolean;
 }
 
-export type NavTab = 'console' | 'device' | 'permissions' | 'media' | 'settings';
+export type NavTab = 'readiness' | 'all' | 'screens' | 'input' | 'files' | 'usb' | 'network' | 'scenes' | 'console' | 'device' | 'permissions' | 'media' | 'settings';
 export type ThemeMode = 'system' | 'light' | 'dark';
 
 export interface LocalPermissions {

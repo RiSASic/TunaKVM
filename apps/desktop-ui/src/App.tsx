@@ -1,6 +1,8 @@
 import React, { useEffect, useState } from 'react';
 import { AlertTriangle, Download, Loader2, RotateCw, X } from 'lucide-react';
 import { client } from '@/lib/client';
+import { Workspace } from './views/Workspace';
+import { ReadinessPanel } from './components/ReadinessPanel';
 import { Sidebar } from '@/components/Sidebar';
 import { TopBar } from '@/components/TopBar';
 import { PairModal } from '@/components/PairModal';
@@ -186,12 +188,14 @@ export const App: React.FC = () => {
             </button>
           </div>
         )}
-        <main className="flex flex-1 flex-col overflow-y-auto px-6 py-5">
+        <main key={tab} className="flex flex-1 flex-col overflow-y-auto px-6 py-5">
           <div className="mx-auto flex w-full max-w-5xl flex-1 flex-col">
-            {tab === 'console' && <ConsoleView />}
+            {tab === 'screens' && <ConsoleView />}
             {tab === 'device' && <DeviceDetailView />}
             {tab === 'permissions' && <PermissionsView />}
-            {tab === 'media' && <MediaView />}
+            {(tab === 'media' || tab === 'usb') && <MediaView />}
+            {tab === 'readiness' && <ReadinessPanel />}
+            <Workspace />
             {tab === 'settings' && <SettingsView />}
           </div>
         </main>

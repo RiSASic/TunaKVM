@@ -26,8 +26,6 @@ import {
 } from 'lucide-react';
 import { Badge, Card, Switch } from '@/components/ui';
 import { DisplayMatrixPanel } from '@/components/DisplayMatrixPanel';
-import { DeviceGroupPanel } from '@/components/DeviceGroupPanel';
-import { GroupServerPanel } from '@/components/GroupServerPanel';
 import { useTunaKvmStore } from '@/store/useTunaKvmStore';
 import { connectionQualityLabel, friendlyDeviceName } from '@/lib/i18n';
 import { platformShortcut } from '@/lib/platform';
@@ -104,12 +102,10 @@ export const ConsoleView: React.FC = () => {
 
   const peers = status?.peers ?? [];
   const peer0 =
-    (selectedPeerId ? peers.find((p) => p.id === selectedPeerId) : undefined) ??
-    peers[0] ??
-    null;
+    (selectedPeerId ? peers.find((p) => p.id === selectedPeerId) : peers[0]) ?? null;
   const fav0 = peer0
     ? favorites.find((f) => f.id === peer0.id)
-    : favorites[0] ?? null;
+    : (selectedPeerId ? favorites.find(f=>f.id===selectedPeerId) : favorites[0]) ?? null;
   const peer0Ip = peer0?.address.split(':')[0] ?? fav0?.address.split(':')[0];
   const peer0Name = peer0
     ? deviceAliases[peer0.id] || fav0?.alias || friendlyDeviceName(peer0.id, peer0Ip, false, deviceAliases)
@@ -167,7 +163,7 @@ export const ConsoleView: React.FC = () => {
   };
 
   const handleOpenTakeover = () => {
-    const targetPeer = peer0 ?? peers[0];
+    const targetPeer = peer0;
     if (!targetPeer) {
       pushToast('warn', '暂无在线副机可接管', '请先确认目标电脑已开机并在线');
       return;
@@ -419,7 +415,7 @@ export const ConsoleView: React.FC = () => {
       <div className="flex shrink-0 flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-2">
           <h1 className="text-lg font-semibold text-[#111827] dark:text-[#F3F4F6]">
-            {localName}
+            屏幕与远控 · {localName}
           </h1>
           <button
             type="button"
@@ -470,7 +466,6 @@ export const ConsoleView: React.FC = () => {
       </div>
 
       {/* 中央组网服务器管理面板 */}
-      <GroupServerPanel />
 
       {/* 管理员窗口提示横幅 */}
       {status?.input.uipi_blocked && (
@@ -661,7 +656,7 @@ export const ConsoleView: React.FC = () => {
       ) : (
         <>
           {/* 三大核心工作模式切换（双机协同 / 扩展屏矩阵 / 全屏接管） */}
-          <div className="grid shrink-0 grid-cols-1 gap-3 md:grid-cols-3">
+          <div id="虚拟扩展屏" className="grid shrink-0 grid-cols-1 gap-3 md:grid-cols-3">
             <button
               type="button"
               disabled={switchingMode}
@@ -1064,7 +1059,6 @@ export const ConsoleView: React.FC = () => {
       )}
 
       {/* 启用单机全屏接管模式确认弹窗 */}
-      <DeviceGroupPanel />
       {takeoverModalOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4">
           <Card className="w-full max-w-md p-5 shadow-xl">

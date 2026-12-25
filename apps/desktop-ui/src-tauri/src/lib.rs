@@ -1,6 +1,7 @@
 mod daemon;
 mod ipc;
 mod pairing;
+mod readiness;
 mod single_instance;
 mod system;
 mod tray;
@@ -13,6 +14,11 @@ use std::sync::Arc;
 use system::{AutostartStatus, FirewallStatus, LocalHostInfo, UpdateInfo};
 use tauri::{AppHandle, Manager, RunEvent, State};
 use tray::{TraySnapshot, TrayState};
+
+#[tauri::command]
+async fn get_host_readiness() -> Value {
+    readiness::check().await
+}
 
 #[tauri::command]
 async fn get_local_host_info() -> LocalHostInfo {
@@ -372,6 +378,7 @@ pub fn run() {
         .manage(daemon_manager)
         .manage(tray_state.clone())
         .invoke_handler(tauri::generate_handler![
+            get_host_readiness,
             open_peer_preview,
             rpc_call,
             probe_daemon,

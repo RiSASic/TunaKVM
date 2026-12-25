@@ -291,8 +291,7 @@ export const useTunaKvmStore = create<TunaKvmStore>((set, get) => ({
       return;
     }
 
-    saveJson('tunakvm_stitch_side', side);
-    set({ stitchSide: side });
+
 
     const sideLabelMap: Record<StitchSide, string> = {
       left: '左侧',
@@ -314,10 +313,14 @@ export const useTunaKvmStore = create<TunaKvmStore>((set, get) => ({
       }
     }
 
+    if (!targetPeerId || get().selectedPeerId === targetPeerId) {
+      saveJson('tunakvm_stitch_side', side);
+      set({ stitchSide: side });
+    }
     const cfgPath = get().daemonRuntime?.config_path ?? get().configSummary?.path;
     if (cfgPath) {
       if (targetPeerId) {
-        await client.updatePeerEdgeConfig(cfgPath, targetPeerId, side).catch(() => {});
+        await client.updatePeerEdgeConfig(cfgPath, targetPeerId, side).catch(e => get().pushToast('warn','方位仅本次生效，保存失败',String(e)));
       } else {
         await client
           .updateEdgeConfig(
@@ -460,7 +463,13 @@ export const useTunaKvmStore = create<TunaKvmStore>((set, get) => ({
         (curSelected ? status.peers.find((p) => p.id === curSelected) : undefined) ??
         (status.focus !== 'local' ? status.peers.find((p) => p.id === status.focus) : undefined) ??
         status.peers[0];
-      if (peer0 && peer0.id !== curSelected) {
+      const prev = get().status?.peers ?? [];
+      if (prev.length !== status.peers.length || status.peers.some(p=>!prev.some(q=>q.id===p.id))) {
+        void Promise.all([client.rpc<TopologyResponse>('topology'), client.rpc<CapabilitiesResponse>('capabilities.get')])
+          .then(([topology,capabilities])=>{ if(get().status?.peers.every(p=>status.peers.some(q=>q.id===p.id))) set({topology,capabilities}); })
+          .catch(()=>{});
+      }
+      if (peer0 && !curSelected) {
         saveJson('tunakvm_selected_peer', peer0.id);
         set({ selectedPeerId: peer0.id });
       }

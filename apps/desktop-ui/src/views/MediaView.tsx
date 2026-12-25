@@ -68,9 +68,9 @@ export const MediaView: React.FC = () => {
   const renderDevices = audioDevices.filter((dev) => dev.flow === 'render');
   const captureDevices = audioDevices.filter((dev) => dev.flow === 'capture');
   const selectedPeerId = useTunaKvmStore((s) => s.selectedPeerId);
-  const peer0 =
-    (selectedPeerId ? status?.peers.find((p) => p.id === selectedPeerId) : undefined) ??
-    status?.peers[0];
+  const usbOnly = useTunaKvmStore(s => s.tab === 'usb');
+  const {setSelectedPeerId, setTab} = useTunaKvmStore();
+  const peer0 = selectedPeerId ? status?.peers.find(p=>p.id===selectedPeerId) : status?.peers[0];
   const localIp = status?.listen?.split(':')[0] ?? localHost?.local_ip;
   const localName = friendlyDeviceName(
     status?.node_id ?? 'local',
@@ -107,7 +107,14 @@ export const MediaView: React.FC = () => {
 
   return (
     <div className="space-y-5">
-      <h1 className="text-lg font-semibold text-[#111827] dark:text-[#F3F4F6]">摄像头、声音与外设</h1>
+      <h1 className="text-lg font-semibold text-[#111827] dark:text-[#F3F4F6]"><span className="tk-row">{usbOnly?'USB 与外设':'摄像头与声音'}
+        <select className="tk-btn ml-auto" aria-label="目标设备" value={peer0?.id ?? ''} onChange={e=>setSelectedPeerId(e.target.value)}>
+          <option value="" disabled>请选择在线设备</option>
+          {status?.peers.map(p=><option key={p.id} value={p.id}>{deviceAliases[p.id] || p.device_name || p.id}</option>)}
+        </select>
+        <button className="tk-btn" onClick={()=>setTab('readiness')}>环境检查</button>
+      </span></h1>
+      {!usbOnly && <>
       <PeerPreview key={peer0?.id} peer={peer0?.id} name={peer0Name} />
 
       {/* 上半部分：极简声音收发模型（独立「收 / 发」大开关） */}
@@ -217,7 +224,7 @@ export const MediaView: React.FC = () => {
               </div>
               <div>
                 <div className="flex items-center gap-2 text-sm font-semibold text-[#111827] dark:text-[#F3F4F6]">
-                  <span>麦克风与移动端媒体桥接</span>
+                  <span id="麦克风共享">麦克风与移动端媒体桥接</span>
                   <Badge tone={settings.microphone ? 'green' : 'neutral'}>
                     {settings.microphone ? (audio?.capture_active ? '采集中' : '等待录音设备') : '待机'}
                   </Badge>
@@ -352,6 +359,8 @@ export const MediaView: React.FC = () => {
         {audio.last_error && <p className="break-all text-red-500">{audio.last_error}</p>}
       </Card>}
 
+      </>}
+      {usbOnly && <>
       {/* 下半部分：纯净外设共享（仅展示 U盘、移动硬盘、手柄、串口等真实外接设备） */}
       <Card className="space-y-3.5 p-5">
         <div className="flex items-center justify-between">
@@ -444,7 +453,7 @@ export const MediaView: React.FC = () => {
             })
           )}
         </div>
-      </Card>
+      </Card></>}
     </div>
   );
 };
