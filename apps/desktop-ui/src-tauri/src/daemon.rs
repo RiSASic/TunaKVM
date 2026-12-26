@@ -9,6 +9,17 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 
+#[cfg(windows)]
+pub fn service_managed() -> Result<bool> {
+    use windows_service::{service::ServiceAccess, service_manager::{ServiceManager,ServiceManagerAccess}};
+    let scm = ServiceManager::local_computer(None::<&str>,ServiceManagerAccess::CONNECT)?;
+    match scm.open_service("TunaKVM",ServiceAccess::QUERY_STATUS) {
+        Ok(_) => Ok(true),
+        Err(windows_service::Error::Winapi(e)) if e.raw_os_error()==Some(1060) => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
 const MAX_LOG_LINES: usize = 200;
 
 #[cfg(windows)]
@@ -145,6 +156,20 @@ impl DaemonManager {
         exe_override: Option<String>,
         cfg_override: Option<String>,
     ) -> Result<u32> {
+        #[cfg(windows)]
+        if service_managed()? {
+            anyhow::ensure!(exe_override.as_deref().is_none_or(str::is_empty) && cfg_override.as_deref().is_none_or(str::is_empty),
+                "服务模式使用登录账户的默认配置");
+            for _ in 0..40 {
+                if crate::ipc::probe_daemon().await {
+                    return find_running_daemon_pid().context("无法确认当前会话的 Worker");
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+            let msg = "TunaKVM 服务未就绪，请检查服务状态、物理控制台会话及服务日志";
+            *self.last_error.lock().unwrap() = Some(msg.into());
+            bail!(msg);
+        }
         let pid = self.start(exe_override, cfg_override)?;
         for _ in 0..24 {
             tokio::time::sleep(std::time::Duration::from_millis(150)).await;
@@ -185,6 +210,8 @@ impl DaemonManager {
     }
 
     pub fn start(&self, exe_override: Option<String>, cfg_override: Option<String>) -> Result<u32> {
+        #[cfg(windows)]
+        anyhow::ensure!(!service_managed()?, "由系统服务管理 Worker");
         if let Some(e) = exe_override.filter(|s| !s.trim().is_empty()) {
             *self.exe_path.lock().unwrap() = e;
         }
@@ -338,6 +365,7 @@ fn find_running_daemon_pid() -> Option<u32> {
 
         #[link(name = "kernel32")]
         extern "system" {
+            fn ProcessIdToSessionId(pid:u32, session:*mut u32)->i32;
             fn CreateToolhelp32Snapshot(dw_flags: u32, th32_process_id: u32) -> Handle;
             fn Process32FirstW(h_snapshot: Handle, lppe: *mut ProcessEntry32W) -> i32;
             fn Process32NextW(h_snapshot: Handle, lppe: *mut ProcessEntry32W) -> i32;
@@ -345,6 +373,8 @@ fn find_running_daemon_pid() -> Option<u32> {
         }
 
         unsafe {
+            let mut own = 0;
+            if ProcessIdToSessionId(std::process::id(), &mut own)==0 { return None; }
             let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
             if snap.is_null() || snap == INVALID_HANDLE_VALUE {
                 return None;
@@ -360,7 +390,9 @@ fn find_running_daemon_pid() -> Option<u32> {
                         .position(|&c| c == 0)
                         .unwrap_or(entry.sz_exe_file.len());
                     let name = String::from_utf16_lossy(&entry.sz_exe_file[..end]);
-                    if name.eq_ignore_ascii_case("tunakvm-daemon.exe") {
+                    let mut session = 0;
+                    if name.eq_ignore_ascii_case("tunakvm-daemon.exe")
+                        && ProcessIdToSessionId(entry.th32_process_id, &mut session)!=0 && session==own {
                         found = Some(entry.th32_process_id);
                         break;
                     }
@@ -452,6 +484,8 @@ fn unix_hms() -> String {
 
 /// 获取用户可写数据目录：`%APPDATA%\TunaKVM`（适配 Program Files 只读安装目录）
 pub fn user_data_dir() -> PathBuf {
+    #[cfg(windows)]
+    if let Ok(dir) = profile::data_dir() { return dir; }
     if let Some(appdata) = std::env::var_os("APPDATA") {
         return PathBuf::from(appdata).join("TunaKVM");
     }
@@ -842,3 +876,8 @@ mod tests {
         Ok(())
     }
 }
+
+
+#[cfg(windows)]
+#[path = "../../../../crates/tunakvm-platform/src/windows/profile.rs"]
+mod profile;

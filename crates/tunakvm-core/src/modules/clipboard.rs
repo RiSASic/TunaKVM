@@ -243,6 +243,7 @@ impl App {
                         read_frame(&mut rx),
                     )
                     .await??;
+                    if value["channel"] == "usb-serial/1" { return a.serial_request(&id,tx,rx); }
                     if value["channel"] == "usb" {
                         anyhow::ensure!(a.sharing.allows(&id,"usb") && a.server_allows(&id, "local_only"), "USB unavailable");
                         let _permit = a.usb.tunnels.clone().acquire_owned().await?;

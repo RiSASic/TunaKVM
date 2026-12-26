@@ -1,10 +1,20 @@
 #[cfg(windows)]
+mod service;
+#[cfg(any(windows,test))]
+mod session;
+#[cfg(windows)]
 mod diagnostics;
 #[cfg(windows)]
 use anyhow::Context;
 use anyhow::Result;
 #[cfg(windows)]
 fn main() -> Result<()> {
+    let mut owner = None;
+    let first = std::env::args().nth(1).unwrap_or_default();
+    if first.ends_with("-service") {
+        anyhow::ensure!(std::env::args().count()==2,"unexpected service arguments");
+        return service::command(&first);
+    }
     // Must precede runtime, window, and display initialization.
     tunakvm_platform::windows::input::dpi_init()?;
     let mut args = std::env::args().skip(1);
@@ -12,6 +22,14 @@ fn main() -> Result<()> {
     let mut debug_watchdog=None;
     while let Some(a) = args.next() {
         match a.as_str() {
+            "--worker" => {
+                let pid=args.next().context("missing supervisor")?.parse()?;
+                let session=args.next().context("missing session")?.parse()?;
+                anyhow::ensure!(std::env::args().count()==4 && service::active(pid,session)?,"inactive supervisor");
+                owner=Some((pid,session));
+                let root=tunakvm_platform::windows::profile::data_dir()?;
+                config=Some(root.join("config.toml").into_os_string().into_string().map_err(|_|anyhow::anyhow!("invalid profile path"))?);
+            }
             "--config" => config = Some(args.next().context("--config requires path")?),
             "--auto-exit-secs" => {
                 lifetime = Some(args.next().context("missing lifetime")?.parse::<u64>()?)
@@ -30,9 +48,7 @@ fn main() -> Result<()> {
             anyhow::bail!("auto-exit-secs outside 1..3600");
         }
     }
-    let config = tunakvm_core::config::Config::load(std::path::Path::new(
-        &config.context("--config required")?,
-    ))?;
+
     let log = tracing_appender::non_blocking(std::io::stdout());
     let (writer, _log_guard) = log;
     use tracing_subscriber::prelude::*;
@@ -40,7 +56,7 @@ fn main() -> Result<()> {
         .unwrap_or_else(|_| "info".into())
         .parse::<tracing_subscriber::filter::Targets>()
         .context("RUST_LOG module filter")?;
-    let (health,_health_guard)=match diagnostics::open(){
+    let (health,_health_guard)=match diagnostics::open(owner.is_some()){
         Ok((layer,guard))=>(Some(layer),Some(guard)),
         Err(error)=>{eprintln!("health log unavailable: {error}");(None,None)}
     };
@@ -52,12 +68,15 @@ fn main() -> Result<()> {
                 .with_filter(targets),
         )
         .init();
+    let config = tunakvm_core::config::Config::load(std::path::Path::new(
+        &config.context("--config required")?,
+    )).inspect_err(|_| tracing::error!(event="input_config_failed", reason="invalid_or_unavailable_profile"))?;
     let runtime=tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .thread_stack_size(512 * 1024)
         .enable_all()
         .build()?;
-    let result=runtime.block_on(run(config, lifetime, test_rpc, debug_watchdog));
+    let result=runtime.block_on(run(config, lifetime, test_rpc, debug_watchdog, owner));
     // Native cleanup has its own barrier. Detached discovery or driver calls
     // must not keep the process alive during Runtime::drop.
     runtime.shutdown_timeout(std::time::Duration::from_millis(20));
@@ -69,6 +88,7 @@ async fn run(
     seconds: Option<u64>,
     test_rpc: bool,
     debug_watchdog: Option<u64>,
+    owner: Option<(u32,u32)>,
 ) -> Result<()> {
     use tunakvm_platform::{
         traits::Desktop,
@@ -324,7 +344,8 @@ async fn run(
     };
     let lifecycle_error = tokio::select! {
         _=timer=>None,
-        r=tokio::signal::ctrl_c()=>r.err().map(anyhow::Error::from),
+        _=service::detached(owner)=>None,
+        r=tokio::signal::ctrl_c(), if owner.is_none()=>r.err().map(anyhow::Error::from),
         r=&mut ipc=>match r {Ok(Ok(()))=>None,Ok(Err(e))=>Some(e),Err(e)=>Some(e.into())},
         _=stop.wait_for(|stopping| *stopping)=>None,
         r=watchdog_liveness=>r.err(),

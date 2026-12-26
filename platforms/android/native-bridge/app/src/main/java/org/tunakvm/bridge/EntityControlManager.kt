@@ -14,6 +14,7 @@ import java.util.concurrent.CopyOnWriteArrayList
 object EntityControlManager : NativeBridge.Callback {
     @Volatile var enabled: Boolean = false
         private set
+    private var dialing = ""
     @Volatile var connected: Boolean = false
         private set
     @Volatile var hostAlias: String = ""
@@ -79,6 +80,7 @@ object EntityControlManager : NativeBridge.Callback {
 
     @Synchronized
     fun start(context: Context, host: SavedHost): Boolean {
+        if (!TunaKvmAccessibilityService.isRunning()) return false
         if (enabled && host.fingerprint == hostFingerprint) return true
         if (MediaBridgeManager.isAnyActive() || FeatureSession.busy()) {
             statusMessage="请先停止独立媒体通道再开启键鼠控制"
@@ -152,6 +154,7 @@ object EntityControlManager : NativeBridge.Callback {
         client = 0L
         enabled = false
         connected = false
+        dialing = ""
         statusMessage = "已关闭"
         if (handle != 0L) {
             runCatching { NativeBridge.disconnect(handle) }
@@ -181,9 +184,15 @@ object EntityControlManager : NativeBridge.Callback {
         val obj = runCatching { JSONObject(json) }.getOrNull() ?: return
         if (MediaBridgeManager.isAnyActive()) MediaBridgeManager.onState(json)
         val st = obj.optString("state")
-        if (st == "connected") {
+        if (st == "connecting") {
+            dialing = obj.optString("address")
+            statusMessage = "正在连接 $hostAlias · $dialing"
+            notifyChanged()
+        } else if (st == "connected") {
             connected = true
-            statusMessage = "已连接 $hostAlias，可随时滑入鼠标控制本机"
+            val address=dialing.substringBeforeLast(':',"")
+            val network=if(WiredRoute.available().any { it.accepts(address) }) "USB 网段" else "网络"
+            statusMessage = "已连接 $hostAlias · $network $dialing"
             notifyChanged()
         } else if (st == "disconnected" || st == "stopped") {
             connected = false

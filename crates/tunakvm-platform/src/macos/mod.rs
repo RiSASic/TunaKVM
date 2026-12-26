@@ -186,6 +186,7 @@ impl Native {
     pub fn start(
         tx: tokio::sync::mpsc::Sender<DesktopEvent>,
         seconds: Option<u64>,
+        dwell_ms: u64,
     ) -> Result<Arc<Self>> {
         // LaunchServices starts the signed application in the logged-in user's session.
         let socket = std::env::var_os("TUNAKVM_MAC_SOCKET")
@@ -247,6 +248,7 @@ impl Native {
             owned: Mutex::new(Default::default()),
             next: AtomicU64::new(1),
         });
+        system.rpc("edge.configure", json!({"dwell_ms": dwell_ms}))?;
         let permissions = system.rpc("permissions", json!({}))?;
         if permissions["accessibility"] != true || permissions["input_monitoring"] != true {
             eprintln!("macOS input disabled by TCC: {permissions}");
@@ -342,6 +344,7 @@ impl Desktop for Native {
     }
     fn input_generation(&self)->u64 {self.generation.load(Ordering::Acquire)}
     fn input_ready(&self)->bool {self.ready.load(Ordering::Acquire) && !self.stopped.load(Ordering::Acquire)}
+    fn sharing_ready(&self) -> bool { self.input_ready() }
     fn capture_ready(&self)->bool {self.input_ready()}
     fn set_forwarding(&self, a: bool) -> Result<()> {
         if a {ensure!(self.input_ready(),"tap unavailable")} else {self.generation.fetch_add(1,Ordering::AcqRel);}
@@ -371,10 +374,13 @@ impl Desktop for Native {
         Ok(())
     }
     fn system_permissions(&self) -> Option<Value> {
-        self.system.rpc("permissions", json!({})).ok()
+        let mut info = self.system.rpc("permissions", json!({})).ok()?;
+        info["input_ready"] = json!(self.input_ready()
+            && info["accessibility"] == true && info["input_monitoring"] == true);
+        Some(info)
     }
     fn status(&self) -> DesktopStatus {
-        self.status.get()
+        let mut status = self.status.get()
             .and_then(|value| serde_json::from_value(value).ok())
             .unwrap_or(DesktopStatus {
                 captured_keys: 0,
@@ -383,7 +389,9 @@ impl Desktop for Native {
                 injected_events: 0,
                 uipi_blocked: true,
                 emergency_latched: true,
-            })
+            });
+        status.uipi_blocked |= !self.input_ready();
+        status
     }
     fn memory_bytes(&self) -> Result<u64> {
         let out = std::process::Command::new("/bin/ps")

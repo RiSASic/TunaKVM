@@ -395,6 +395,8 @@ pub fn request_exit(app: AppHandle, all:bool){
         std::process::exit(124);
     });
     tauri::async_runtime::spawn(async move {
+        #[cfg(windows)]
+        let all = all && !crate::daemon::service_managed().unwrap_or(true);
         if all {
             let manager=app.state::<Arc<DaemonManager>>().inner().clone();
             let _=manager.stop().await;

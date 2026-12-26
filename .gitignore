@@ -13,11 +13,12 @@ artifacts/
 *.tar
 *.tar.gz
 *.zip
-releases/*.exe
-releases/*.apk
-releases/*.dmg
-releases/*.msi
-releases/*.deb
+releases/**/*.exe
+releases/**/*.apk
+releases/**/*.dmg
+releases/**/*.msi
+releases/**/*.deb
+releases/**/TunaKVM-Server-Linux-*
 
 # Keys, certificates & local secrets (NEVER commit)
 *.keystore
@@ -68,3 +69,6 @@ scripts/*
 /apps/desktop-ui/src-tauri/resources/tunakvm-cli
 /apps/desktop-ui/src-tauri/gen/schemas/linux-schema.json
 !scripts/check_feature_links.py
+!scripts/provision_windows_service.ps1
+!scripts/migrate_windows_profile.ps1
+!scripts/test_linux_package.py

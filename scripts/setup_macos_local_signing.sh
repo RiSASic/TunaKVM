@@ -3,7 +3,7 @@
 # Focused strictly on operations requiring admin rights:
 #   1. Ensure a persistent "TunaKVM Local Signing" code-signing identity exists in System.keychain.
 #   2. Atomically re-sign a staging copy of TunaKVM.app, verify it strictly, and swap it in place.
-#   3. Reset stale ad-hoc TCC entries so macOS binds future grants to the persistent leaf certificate.
+# Existing privacy grants are left intact. Reset only on explicit user request.
 set -euo pipefail
 
 if [[ "$(uname -s)" != "Darwin" ]]; then
@@ -107,7 +107,4 @@ STAGING=""
 rm -rf "$BACKUP"
 BACKUP=""
 
-if [[ "$(id -u)" -eq 0 ]]; then
-  /usr/bin/sudo -u "$USER_NAME" /usr/bin/tccutil reset All io.tunakvm.desktop >/dev/null 2>&1 || true
-fi
 echo "OK:$CERT_HASH"

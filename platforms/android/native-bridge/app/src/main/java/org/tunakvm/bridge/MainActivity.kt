@@ -49,16 +49,49 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         isDark = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
-        HostStore.identityDir(this)
-        val saved = HostStore.list(this)
-        selectedHostFp = HostStore.getLastConnected(this)?.fingerprint.orEmpty().ifBlank { saved.firstOrNull()?.fingerprint.orEmpty() }
-        navButtons = mutableMapOf()
-        setContentView(buildShell())
-        renderActiveTab()
     }
 
-    override fun onResume() {
-        super.onResume()
+    private var inWorkspace = false
+    private val permissionWatch = object : Runnable {
+        override fun run() {
+            if (inWorkspace != TunaKvmAccessibilityService.isRunning()) updateAccess()
+            window.decorView.postDelayed(this, 500)
+        }
+    }
+
+    private fun updateAccess() {
+        if (!TunaKvmAccessibilityService.isRunning()) {
+            inWorkspace = false
+            detachWorkspace()
+            if (EntityControlManager.enabled) EntityControlManager.stop(this, false)
+            if (MediaBridgeManager.isAnyActive()) MediaBridgeManager.stopAll(this)
+            val page = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(24), dp(32), dp(24), dp(24))
+                addView(sectionTitle("TunaKVM · 完成键鼠授权", "服务连接后自动进入工作区。撤销权限将暂停共享。"))
+                addView(card {
+                    addView(sectionTitle("无障碍服务 · 未连接",
+                        "允许已配对电脑在受控模式下模拟点击、滑动、按键和返回。请在系统无障碍设置中找到 TunaKVM 并启用。"))
+                    addView(primaryBtn("打开无障碍设置") {
+                        runCatching { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+                            .onFailure { Toast.makeText(this@MainActivity, "请手动打开系统无障碍设置", Toast.LENGTH_LONG).show() }
+                    })
+                    addView(secondaryBtn("重新检测") { updateAccess() })
+                })
+                addView(secondaryBtn("仅使用蓝牙触控板（无需无障碍）") { openBluetooth() })
+                addView(secondaryBtn("退出") { finishAndRemoveTask() })
+            }
+            setContentView(ScrollView(this).apply { setBackgroundColor(bgMain); addView(page) })
+            return
+        }
+        if (!inWorkspace) {
+            HostStore.identityDir(this)
+            val saved = HostStore.list(this)
+            selectedHostFp = HostStore.getLastConnected(this)?.fingerprint.orEmpty().ifBlank { saved.firstOrNull()?.fingerprint.orEmpty() }
+            navButtons = mutableMapOf()
+            setContentView(buildShell())
+            inWorkspace = true
+        }
         EntityControlManager.foreground(true)
         EntityControlManager.restore(this)
         EntityControlManager.addListener(stateListener)
@@ -66,19 +99,30 @@ class MainActivity : Activity() {
         renderActiveTab()
     }
 
-    override fun onPause() {
+    override fun onResume() {
+        super.onResume()
+        updateAccess()
+        window.decorView.postDelayed(permissionWatch, 500)
+    }
+
+    private fun detachWorkspace() {
         EntityControlManager.removeListener(stateListener)
         EntityControlManager.foreground(false)
         MediaBridgeManager.removeListener(stateListener)
+    }
+
+    override fun onPause() {
+        window.decorView.removeCallbacks(permissionWatch)
+        detachWorkspace()
         super.onPause()
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         isDark = (newConfig.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
-        navButtons = mutableMapOf()
-        setContentView(buildShell())
-        renderActiveTab()
+        detachWorkspace()
+        inWorkspace = false
+        if (hasWindowFocus()) updateAccess()
     }
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
@@ -100,7 +144,7 @@ class MainActivity : Activity() {
 
     private fun buildShell(): View {
         val widthDp = resources.configuration.screenWidthDp
-        val wideLayout = widthDp >= 680
+        val wideLayout = BuildConfig.HD && widthDp >= 600
 
         return if (wideLayout) {
             LinearLayout(this).apply {
@@ -113,7 +157,7 @@ class MainActivity : Activity() {
                     setPadding(dp(14), dp(20), dp(14), dp(16))
                 }
                 rail.addView(TextView(this@MainActivity).apply {
-                    text = "TunaKVM"
+                    text = if (BuildConfig.HD) "TunaKVM HD" else "TunaKVM"
                     textSize = 18f
                     typeface = Typeface.DEFAULT_BOLD
                     setTextColor(textPrimary)
@@ -153,7 +197,7 @@ class MainActivity : Activity() {
                     setPadding(dp(16), dp(14), dp(16), dp(12))
                 }
                 header.addView(TextView(this@MainActivity).apply {
-                    text = "TunaKVM"
+                    text = if (BuildConfig.HD) "TunaKVM HD" else "TunaKVM"
                     textSize = 17f
                     typeface = Typeface.DEFAULT_BOLD
                     setTextColor(textPrimary)
@@ -216,6 +260,7 @@ class MainActivity : Activity() {
     }
 
     private fun renderActiveTab() {
+        if (!inWorkspace) return
         refreshNavHighlight()
         contentContainer.removeAllViews()
         val scroll = ScrollView(this).apply { isFillViewport = true }
@@ -345,9 +390,9 @@ class MainActivity : Activity() {
             })
             val accOk = TunaKvmAccessibilityService.isRunning()
             val detail = when {
-                !accOk -> "上线不需要无障碍，接收键鼠需开启无障碍"
+                !accOk -> "接收键鼠需要启用无障碍服务"
                 EntityControlManager.enabled && EntityControlManager.connected ->
-                    "运行中 · ${EntityControlManager.hostAlias} 可直接操控本机（已接收 ${EntityControlManager.injectedEvents} 事件，离开前台即释放）"
+                    "${EntityControlManager.statusMessage}（离开前台即释放）"
                 EntityControlManager.enabled -> EntityControlManager.statusMessage
                 else -> "上线后自动重连，仅在前台接收控制"
             }
@@ -459,8 +504,8 @@ class MainActivity : Activity() {
 
     private fun tools(page: LinearLayout, items: List<Tool>) {
         val count = when {
-            resources.configuration.screenWidthDp >= 940 -> 3
-            resources.configuration.screenWidthDp >= 550 -> 2
+            BuildConfig.HD && resources.configuration.screenWidthDp >= 900 -> 3
+            resources.configuration.screenWidthDp >= (if (BuildConfig.HD) 500 else 380) -> 2
             else -> 1
         }
         items.chunked(count).forEach { group ->
@@ -490,7 +535,7 @@ class MainActivity : Activity() {
                     bottomMargin = dp(10)
                 })
             }
-            page.addView(row)
+            page.addView(row, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
         }
     }
 
@@ -518,11 +563,53 @@ class MainActivity : Activity() {
             )
             Tool.MIC, Tool.SPEAKER -> navigate(Section.MEDIA)
             Tool.FILE, Tool.TEXT -> navigate(Section.FILES)
-            Tool.USB -> android.app.AlertDialog.Builder(this)
-                .setTitle("USB 与外设")
-                .setMessage("有线联网需数据线与系统 USB 网络共享支持。连接后在系统设置开启 USB 网络共享，再使用电脑对应网卡地址配对。外设借用仅支持电脑之间，请在两端打开环境检查并按提示安装 USB/IP 驱动。")
-                .setPositiveButton("系统设置") { _, _ -> startActivity(Intent(Settings.ACTION_SETTINGS)) }
-                .setNegativeButton("关闭", null).show()
+            Tool.USB -> wiredDialog()
+            Tool.BLUETOOTH -> openBluetooth()
+        }
+    }
+
+    private fun openBluetooth() {
+        if (Build.VERSION.SDK_INT < 28) {
+            Toast.makeText(this, "蓝牙 HID 需要 Android 9 及以上", Toast.LENGTH_LONG).show()
+        } else startActivity(Intent(this, BluetoothPadActivity::class.java))
+    }
+
+    private fun wiredDialog() {
+        val links = WiredRoute.available()
+        val host = currentHost()
+        val input = EditText(this).apply {
+            hint = "电脑 USB 网卡 IPv4 地址"
+            setSingleLine()
+        }
+        val details = links.joinToString("\n") { "${it.name} · ${it.ip}/${it.prefix}" }
+        val dialog = AlertDialog.Builder(this).setTitle("USB 有线直连")
+            .setMessage("用数据线连接电脑，在系统网络设置打开 USB 网络共享。无需 USB 调试。\n\n" +
+                details.ifBlank { "未检测到活动 USB 网络接口，请开启后返回重试。" } +
+                "\n\n" + if (host == null) "输入电脑端地址开始配对。" else "切换 ${host.alias} 的首选地址，保留原证书和备用地址。")
+            .setView(input)
+            .setNeutralButton("网络设置") { _, _ ->
+                runCatching { startActivity(Intent(Settings.ACTION_WIRELESS_SETTINGS)) }
+                    .onFailure { startActivity(Intent(Settings.ACTION_SETTINGS)) }
+            }
+            .setPositiveButton(if (host == null) "配对" else "切换地址", null)
+            .setNegativeButton("取消",null).show()
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            val ip=input.text.toString().trim()
+            if (WiredRoute.available().none { it.accepts(ip) }) {
+                input.error="请填写与本机 USB 网卡同网段的电脑地址"
+                return@setOnClickListener
+            }
+            if (host == null) { dialog.dismiss();showPairDialog(ip);return@setOnClickListener }
+            if (host.groupId.isNotEmpty()) {input.error="组内地址由服务器管理，请使用直接配对的电脑";return@setOnClickListener}
+            if (FeatureSession.busy() || MediaBridgeManager.isAnyActive()) {input.error="请先结束当前媒体或投屏会话";return@setOnClickListener}
+            val address="$ip:${host.address.substringAfterLast(':', "24872")}"
+            val restart=EntityControlManager.enabled && EntityControlManager.hostFingerprint==host.fingerprint
+            if (restart) EntityControlManager.stop(this,false)
+            HostStore.updateAddress(this,host.fingerprint,address)
+            if (restart) EntityControlManager.start(this,host.copy(address=address))
+            statusMessage="已设置首选地址 $address，连接状态以握手结果为准"
+            Toast.makeText(this,statusMessage,Toast.LENGTH_LONG).show()
+            dialog.dismiss();renderActiveTab()
         }
     }
 
@@ -556,7 +643,7 @@ class MainActivity : Activity() {
             }
             val col = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.VERTICAL }
             col.addView(TextView(this@MainActivity).apply {
-                text = "麦克风共享（Android 平板 → $targetName）"
+                text = "麦克风共享（Android 本机 → $targetName）"
                 textSize = 14f
                 typeface = Typeface.DEFAULT_BOLD
                 setTextColor(textPrimary)
@@ -601,7 +688,7 @@ class MainActivity : Activity() {
             }
             val col = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.VERTICAL }
             col.addView(TextView(this@MainActivity).apply {
-                text = "扬声器接收（$targetName → Android 平板扬声器）"
+                text = "扬声器接收（$targetName → Android 本机扬声器）"
                 textSize = 14f
                 typeface = Typeface.DEFAULT_BOLD
                 setTextColor(textPrimary)
@@ -644,7 +731,7 @@ class MainActivity : Activity() {
             }
             val col = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.VERTICAL }
             col.addView(TextView(this@MainActivity).apply {
-                text = "摄像头共享（Android 平板摄像头 → $targetName）"
+                text = "摄像头共享（Android 本机摄像头 → $targetName）"
                 textSize = 14f
                 typeface = Typeface.DEFAULT_BOLD
                 setTextColor(textPrimary)
@@ -747,20 +834,16 @@ class MainActivity : Activity() {
         page.addView(sectionTitle("权限与设置", "所有权限均读取自系统真实状态，点击未授权项直接跳转对应系统授权页"))
 
         val accOk = TunaKvmAccessibilityService.isRunning()
-        val overlayOk = Settings.canDrawOverlays(this)
         val micOk = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         val camOk = checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
         val notifOk = getSystemService(NotificationManager::class.java).areNotificationsEnabled()
         val batteryOk = getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(packageName)
-        val adbOk = Settings.Global.getInt(contentResolver, Settings.Global.ADB_ENABLED, 0) == 1
+        val wired = WiredRoute.available().isNotEmpty()
 
         data class PermItem(val name: String, val desc: String, val ok: Boolean, val stateText: String, val onClick: () -> Unit)
         val perms = listOf(
             PermItem("无障碍服务", "用于「电脑控制本机」模式注入键鼠点击、滑动与返回", accOk, if (accOk) "已授权" else "需要用户操作") {
                 startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-            },
-            PermItem("悬浮窗权限", "用于在被控模式下渲染远程鼠标光标叠加层", overlayOk, if (overlayOk) "已授权" else "需要用户操作") {
-                startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
             },
             PermItem("麦克风权限", "用于将平板麦克风音频发送给电脑", micOk, if (micOk) "已授权" else "未授权") {
                 if (!micOk) requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 74)
@@ -775,11 +858,11 @@ class MainActivity : Activity() {
                     startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, packageName))
                 }
             },
-            PermItem("忽略电池优化", "防止平板息屏或退到后台后断开 QUIC 连接", batteryOk, if (batteryOk) "已授权" else "需要用户操作") {
+            PermItem("忽略电池优化", "防止本机息屏或退到后台后断开 QUIC 连接", batteryOk, if (batteryOk) "已授权" else "需要用户操作") {
                 startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
             },
-            PermItem("USB 调试", "用于有线 ADB 隧道加速与低延迟直连", adbOk, if (adbOk) "已开启" else "未开启") {
-                startActivity(Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS))
+            PermItem("USB 网络", "使用数据线和系统网络共享，无需开启 USB 调试", wired, if (wired) "网卡已就绪" else "无网卡") {
+                wiredDialog()
             }
         )
 
@@ -838,12 +921,12 @@ class MainActivity : Activity() {
         })
     }
 
-    private fun showPairDialog() {
+    private fun showPairDialog(initialIp: String = "") {
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(20), dp(12), dp(20), dp(8))
         }
-        val ipInput = EditText(this).apply { hint = "对方局域网 IP（例如 192.168.1.101）" }
+        val ipInput = EditText(this).apply { setText(initialIp);hint = "对方局域网 IP（例如 192.168.1.101）" }
         val keyInput = EditText(this).apply { hint = "双方一致的连接密钥" }
         val aliasInput = EditText(this).apply { hint = "备注名称（可选，如 PC1）" }
         box.addView(ipInput)

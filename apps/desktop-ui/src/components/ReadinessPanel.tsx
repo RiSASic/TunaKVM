@@ -10,7 +10,7 @@ interface Report {
   connected: boolean;
   elevated: boolean;
   blocked: Flag;
-  system?: (Partial<Record<Pane, boolean>> & { uinput?: string }) | null;
+  system?: (Partial<Record<Pane, boolean>> & { uinput?: string; input_ready?: boolean }) | null;
   video?: { ready: Flag; reason?: string | null } | null;
   audio?: { render: number; capture: number } | null;
   windows?: Record<'obs' | 'camera' | 'exportDriver' | 'importDriver' | 'exportExe' | 'audioService', Flag> | null;
@@ -86,11 +86,11 @@ function checks(data: Report): Item[] {
         ok: sig.stable,
         setupSigning: !sig.stable && sig.helper_ready,
         detail: sig.stable
-          ? `已签名：${sig.authority}（升级不丢失系统权限）`
+          ? `已签名：${sig.authority}`
           : '当前为临时签名（升级后将失效并需重授权限）',
         steps: sig.stable
-          ? '已绑定本机固定代码签名证书，后续覆盖升级 TunaKVM 不会丢失辅助功能、输入监控和屏幕录制授权。'
-          : '点击下方按钮并通过系统管理员密码或触控 ID 确认，应用将自动安装本地代码签名证书、重签自身并自动重启，之后再勾选系统权限即可长期有效。',
+          ? '已检出代码签名。升级后请核对下方的系统权限和跨屏监听状态。'
+          : '点击下方按钮并通过系统管理员密码或触控 ID 确认，应用将自动安装本地代码签名证书、重签自身并自动重启，之后请核对各项系统权限。',
       });
     }
     if (data.autostart?.supported) {
@@ -105,6 +105,12 @@ function checks(data: Report): Item[] {
           : '点击下方按钮即可一键注册当前用户级 LaunchAgent（无需管理员密码）。',
       });
     }
+    const live = data.system?.input_ready;
+    rows.push({
+      name: '跨屏键鼠监听', ok: live,
+      detail: status(live, '后台已接收系统事件监听心跳', '跨屏暂不可用'),
+      steps: '请开启辅助功能和输入监控。两项均已开启仍未就绪时，点击“重启后台并复检”。屏幕录制和麦克风不影响键鼠跨屏。',
+    });
     for (const [pane, name] of [['accessibility', '辅助功能'], ['input_monitoring', '输入监控'], ['screen_recording', '屏幕录制'], ['microphone', '麦克风']] as const) {
       const ok = data.system?.[pane];
       const steps = pane === 'microphone'
@@ -171,7 +177,7 @@ export function ReadinessPanel() {
     }
   }
   async function resetMacosPermissions() {
-    if (active.current) return;
+    if (active.current || !window.confirm('将清除 TunaKVM 的全部隐私授权，键鼠、录屏和麦克风需要重新授权。确定继续？')) return;
     active.current = true;
     setPending(true);
     setError('');
@@ -222,9 +228,14 @@ export function ReadinessPanel() {
       setPending(false);
     }
   }
-  useEffect(() => { void refresh(); }, []);
+  useEffect(() => {
+    void refresh();
+    const onFocus = () => { void refresh(); };
+    window.addEventListener('focus', onFocus);
+    return () => window.removeEventListener('focus', onFocus);
+  }, []);
   const items = report ? checks(report) : [];
-  const macMissing = report?.platform === 'macos' && (['accessibility', 'input_monitoring', 'screen_recording', 'microphone'] as const).some(k => report.system?.[k] === false);
+  const macMissing = report?.platform === 'macos' && (report.system?.input_ready !== true || (['accessibility', 'input_monitoring', 'screen_recording', 'microphone'] as const).some(k => report.system?.[k] === false));
   return (
     <section className="space-y-4 text-ink-primary dark:text-ink-darkPrimary" aria-busy={pending}>
       <header className="flex flex-wrap items-center justify-between gap-3">

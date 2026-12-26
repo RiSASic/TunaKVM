@@ -60,7 +60,7 @@ async fn run(config: tunakvm_core::config::Config, seconds: Option<u64>, test: b
     let native =
         tunakvm_platform::unix::x11::Native::start(tx, config.edge.clone(), config.edge_dwell_ms)?;
     #[cfg(target_os = "macos")]
-    let native = tunakvm_platform::macos::Native::start(tx, seconds)?;
+    let native = tunakvm_platform::macos::Native::start(tx, seconds, config.edge_dwell_ms)?;
     let (cert, key) = tunakvm_core::config::identity(
         &config.identity_dir,
         |b| native.protect_secret(b),
@@ -104,7 +104,7 @@ async fn run(config: tunakvm_core::config::Config, seconds: Option<u64>, test: b
     let _ = app
         .video
         .service
-        .set(tunakvm_platform::unix::video::NativeVideo::new());
+        .set(tunakvm_platform::unix::video::NativeVideo::new(native.clone()));
     #[cfg(target_os = "macos")]
     let _ = app
         .video

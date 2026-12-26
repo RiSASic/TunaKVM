@@ -10,12 +10,21 @@ use tracing_subscriber::Layer;
 
 pub struct Diagnostics(NonBlocking);
 
-pub fn open() -> anyhow::Result<(Diagnostics, WorkerGuard)> {
-    let dir = std::path::PathBuf::from(
-        std::env::var_os("LOCALAPPDATA")
-            .ok_or_else(|| anyhow::anyhow!("missing local application directory"))?,
-    )
-    .join("TunaKVM/Diagnostics");
+pub fn open(worker: bool) -> anyhow::Result<(Diagnostics, WorkerGuard)> {
+    let dir = if worker {
+        std::path::PathBuf::from(
+            std::env::var_os("ProgramData")
+                .ok_or_else(|| anyhow::anyhow!("ProgramData unavailable"))?,
+        )
+        .join("TunaKVM/logs")
+        .join(tunakvm_platform::windows::ipc::current_sid()?)
+    } else {
+        std::path::PathBuf::from(
+            std::env::var_os("LOCALAPPDATA")
+                .ok_or_else(|| anyhow::anyhow!("missing local application directory"))?,
+        )
+        .join("TunaKVM/Diagnostics")
+    };
     std::fs::create_dir_all(&dir)?;
     let log = RollingFileAppender::builder()
         .rotation(Rotation::DAILY)

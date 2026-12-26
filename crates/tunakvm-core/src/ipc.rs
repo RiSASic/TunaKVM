@@ -72,6 +72,7 @@ async fn dispatch(v: Value, app: &Arc<App>) -> Option<Value> {
             | "video.status"
             | "topology"
             | "topology.set_peer_edge"
+            | "topology.set_entry_monitor"
             | "switch"
             | "release"
             | "sharing.init" | "sharing.set"
@@ -100,7 +101,7 @@ async fn dispatch(v: Value, app: &Arc<App>) -> Option<Value> {
             | "scene.apply"
     ) || matches!(
         method,
-        "usb.list" | "usb.status" | "usb.authorize" | "usb.assign"
+        "usb.serial.ports" | "usb.serial.share" | "usb.serial.connect" | "usb.serial.write" | "usb.serial.status" | "usb.serial.stop" | "usb.list" | "usb.status" | "usb.authorize" | "usb.assign"
     ) || matches!(
         method,
         "audio.list-devices"

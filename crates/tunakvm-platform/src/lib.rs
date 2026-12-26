@@ -18,3 +18,6 @@ pub mod video;
 pub mod macos;
 
 pub mod input_codes;
+
+#[cfg(any(windows, test))]
+mod input_retry;

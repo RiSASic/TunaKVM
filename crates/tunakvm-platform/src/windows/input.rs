@@ -347,6 +347,9 @@ impl Desktop for Native {
     fn secure_desktop_active(&self) -> bool {
         self.safety.locked.load(Ordering::Acquire) || !desktop_active()
     }
+    fn sharing_ready(&self) -> bool {
+        self.input_ready() && !self.blocked.load(Ordering::Acquire)
+    }
     fn input_ready(&self) -> bool {
         !self.latched.load(Ordering::Acquire)
             && !self.safety.locked.load(Ordering::Acquire)
@@ -412,7 +415,7 @@ impl Desktop for Native {
                     },
                 },
             };
-            if SendInput(&[input], std::mem::size_of::<INPUT>() as i32) != 1 {
+            if self.send_batch(&[input], false) != 1 {
                 self.blocked.store(true, Ordering::SeqCst);
                 bail!("absolute cursor placement SendInput failed");
             }
@@ -452,6 +455,7 @@ impl Desktop for Native {
             return self.invoke(NativeAction::Unified(frame.clone(), bounds));
         }
         if matches!(frame, tunakvm_protocol::input::InputFrame::InputPen { .. }) {
+            self.ensure_available()?;
             frame.validate()?;
             let mut pen = PEN.lock().unwrap();
             anyhow::ensure!(!self.latched.load(Ordering::SeqCst), "emergency latch");
@@ -468,7 +472,7 @@ impl Desktop for Native {
         use tunakvm_protocol::input::InputFrame;
         frame.validate()?;
         match frame {
-            InputFrame::InputText { commit_text, .. } => unsafe {
+            InputFrame::InputText { commit_text, .. } => {
                 let events: Vec<INPUT> = commit_text
                     .encode_utf16()
                     .flat_map(|unit| {
@@ -488,7 +492,7 @@ impl Desktop for Native {
                     })
                     .collect();
                 if !events.is_empty()
-                    && SendInput(&events, std::mem::size_of::<INPUT>() as i32)
+                    && self.send_batch(&events, false)
                         != events.len() as u32
                 {
                     anyhow::bail!("Unicode input blocked or incomplete");
@@ -626,7 +630,7 @@ impl Desktop for Native {
         } else { p };
         unsafe {
             let input = packet_input(p)?;
-            let n = SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
+            let n = self.send_batch(&[input], false);
             if n != 1 {
                 self.blocked.store(true, Ordering::SeqCst);
                 bail!("SendInput failed (possibly UIPI): {}", Error::from_thread());
@@ -681,7 +685,7 @@ impl Desktop for Native {
             };
             unsafe {
                 let input = packet_input(&p)?;
-                if SendInput(&[input], std::mem::size_of::<INPUT>() as i32) == 1 {
+                if self.send_batch(&[input], true) == 1 {
                     self.ledger.record(&p);
                     held.keys.update(k, false);
                 } else {
@@ -696,7 +700,7 @@ impl Desktop for Native {
                         button: b,
                         down: false,
                     })?;
-                    if SendInput(&[input], std::mem::size_of::<INPUT>() as i32) == 1 {
+                    if self.send_batch(&[input], true) == 1 {
                         self.ledger.record(&Packet::Button {
                             button: b,
                             down: false,

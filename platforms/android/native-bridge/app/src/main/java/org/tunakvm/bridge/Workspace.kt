@@ -1,7 +1,7 @@
 package org.tunakvm.bridge
 
 internal enum class Section(val title: String, val icon: Int) {
-    HOME("平板首页", R.drawable.ic_house),
+    HOME(if (BuildConfig.HD) "平板首页" else "手机首页", R.drawable.ic_house),
     ALL("全部功能", R.drawable.ic_layout_grid),
     SCREEN("屏幕与远控", R.drawable.ic_monitor),
     INPUT("键鼠与手写", R.drawable.ic_mouse_pointer_2),
@@ -22,16 +22,17 @@ internal enum class Tool(val section: Section, val title: String, val icon: Int,
     STYLUS(Section.INPUT, "数位屏", R.drawable.ic_pen_tool, "在电脑画面上直接书写，压感和倾斜需手写笔支持"),
     PAD(Section.INPUT, "数位板", R.drawable.ic_tablet, "只传笔输入，不传画面"),
     PEN(Section.INPUT, "手写笔设置", R.drawable.ic_sliders_horizontal, "调整笔压曲线、映射与快捷操作"),
-    CONTROL(Section.INPUT, "电脑控制平板", R.drawable.ic_keyboard, "开启无障碍并上线，在此应用前台接收电脑键鼠"),
+    CONTROL(Section.INPUT, "电脑控制本机", R.drawable.ic_keyboard, "开启无障碍并上线，在此应用前台接收电脑键鼠"),
     CAMERA(Section.MEDIA, "摄像头共享", R.drawable.ic_camera, "在预览页点「开始发送」，电脑端选「摄像头与声音 → 打开独立预览」"),
-    MIC(Section.MEDIA, "麦克风", R.drawable.ic_mic, "将平板拾音发送至电脑"),
-    SPEAKER(Section.MEDIA, "扬声器", R.drawable.ic_volume_2, "用平板播放电脑系统声音"),
+    MIC(Section.MEDIA, "麦克风", R.drawable.ic_mic, "将本机拾音发送至电脑"),
+    SPEAKER(Section.MEDIA, "扬声器", R.drawable.ic_volume_2, "用本机播放电脑系统声音"),
     FILE(Section.FILES, "发送文件", R.drawable.ic_files, "选择本地文件后，在电脑文件夹粘贴"),
     TEXT(Section.FILES, "发送剪贴板", R.drawable.ic_clipboard, "仅在此页面主动发送文本"),
-    USB(Section.USB, "USB 连接指引", R.drawable.ic_usb, "查看有线连接方式与设备要求");
+    USB(Section.USB, "USB 有线直连", R.drawable.ic_usb, "检测 USB 网卡并切换已配对电脑的连接地址"),
+    BLUETOOTH(Section.USB, "蓝牙触控板", R.drawable.ic_touchpad, "通过蓝牙 HID 控制已配对电脑，无需局域网");
 
     companion object {
-        val shortcuts = listOf(CAMERA, MIC, SPEAKER, TOUCH, STYLUS, ANNOTATE)
+        val shortcuts = if (BuildConfig.HD) listOf(MIRROR, EXTEND, STYLUS, PAD, ANNOTATE, USB) else listOf(TOUCH, BLUETOOTH, USB, CAMERA, MIC, FILE)
         fun search(query: String) = entries.filter {
             val key = query.trim()
             it.title.contains(key, true) || it.section.title.contains(key, true) || it.hint.contains(key, true)

@@ -28,6 +28,7 @@ pub(super) struct Safety {
     pub hook_alive: AtomicU64,
     inject_alive: AtomicU64,
     physical: AtomicU32,
+    release_mask: AtomicU32,
     point: AtomicU64,
     moved: AtomicBool,
     third_party: AtomicU64,
@@ -210,7 +211,7 @@ impl Native {
         })
     }
     pub(super) fn release_modifiers(&self) {
-        let mask = self.safety.physical.load(Acquire);
+        let mask = self.safety.release_mask.swap(0, AcqRel);
         for (i, vk) in MODIFIERS.into_iter().enumerate() {
             if mask & (1 << i) != 0 {
                 unsafe {
@@ -220,7 +221,7 @@ impl Native {
                         extended: matches!(vk, 0xa3 | 0xa5 | 0x5b | 0x5c),
                         down: false,
                     }) {
-                        let _ = SendInput(&[up], std::mem::size_of::<INPUT>() as i32);
+                        let _ = self.send_batch(&[up], true);
                     }
                 }
             }
@@ -243,7 +244,7 @@ impl Native {
     }
     pub(super) fn escape(&self) {
         self.revoke();
-        self.release_modifiers();
+        self.safety.release_mask.fetch_or(self.safety.physical.load(Acquire), AcqRel);
         super::super::video::emergency_stop();
         let _ = self.events.try_send(DesktopEvent::Emergency);
     }
@@ -268,6 +269,9 @@ impl Native {
                     while !n.safety.stop.load(Acquire) {
                         n.safety.inject_alive.store(n.safety.now(), Release);
                         let cmd = rx.recv_timeout(Duration::from_millis(8));
+                        if n.safety.release_mask.load(Acquire) != 0 {
+                            n.release_modifiers();
+                        }
                         let current = n.input_generation();
                         if generation != current || cleanup {
                             generation = current;
@@ -276,6 +280,10 @@ impl Native {
                             if failed && !cleanup {
                                 n.revoke();
                                 tracing::warn!(event = "input_cleanup_retry");
+                            }
+                            if cleanup && !failed && !n.secure_desktop_active() && check_integrity().is_ok() {
+                                n.blocked.store(false, Release);
+                                tracing::info!(event="input_cleanup_recovered");
                             }
                             cleanup = failed;
                             edges = EdgeDetector::default();
@@ -311,6 +319,7 @@ impl Native {
                             tracing::warn!(event="inject_failed",%error);
                         }
                     }
+                    n.release_modifiers();
                     let _ = n.release();
                 })?,
         );

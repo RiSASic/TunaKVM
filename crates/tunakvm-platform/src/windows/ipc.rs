@@ -8,41 +8,10 @@ use windows::{
     Win32::{
         Foundation::*,
         Security::{Authorization::*, *},
-        System::Threading::*,
     },
 };
 pub const PIPE: &str = r"\\.\pipe\tunakvm-daemon";
-struct Token(HANDLE);
-impl Drop for Token {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = CloseHandle(self.0);
-        }
-    }
-}
-pub fn current_sid() -> Result<String> {
-    unsafe {
-        let mut handle = HANDLE::default();
-        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut handle)?;
-        let _token = Token(handle);
-        let mut n = 0;
-        // TOKEN_USER plus a maximum-size SID fits comfortably in this aligned buffer.
-        let mut buf = [0usize; 128];
-        GetTokenInformation(
-            handle,
-            TokenUser,
-            Some(buf.as_mut_ptr().cast()),
-            std::mem::size_of_val(&buf) as u32,
-            &mut n,
-        )?;
-        let user = &*(buf.as_ptr() as *const TOKEN_USER);
-        let mut text = PWSTR::null();
-        ConvertSidToStringSidW(user.User.Sid, &mut text)?;
-        let s = text.to_string();
-        LocalFree(Some(HLOCAL(text.0.cast())));
-        Ok(s?)
-    }
-}
+pub use super::profile::current_sid;
 fn create(name: &str, first: bool) -> Result<NamedPipeServer> {
     unsafe {
         let sddl: Vec<u16> = format!("D:P(A;;GA;;;{})", current_sid()?)

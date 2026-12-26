@@ -18,7 +18,25 @@ final class NativeServer {
  let socketPath:String;let deadline:Date;let owner:pid_t
  let lock=NSRecursiveLock();let ioQueue=DispatchQueue(label:"TunaKVM.events")
  var eventFD:Int32 = -1;var videoFD:[UInt64:Int32]=[:];var captures:[UInt64:Capture]=[:];var sinks:[UInt64:VideoSink]=[:]
- var tap:CFMachPort?;var forwarding=false;var latched=false;var smart=true;var pressed=Set<CGKeyCode>();var buttons=Set<Int>();var penDown=false;var injected:UInt64=0;var edges=["right"];var edgeAt:Date?;var edgeSide="";var edgePoint:CGPoint = .zero;var edgeReturning=false;var edgePushAccum=0.0;var lastEdge=Date.distantPast
+ var tap:CFMachPort?;var forwarding=false;var latched=false;var smart=true;var pressed=Set<CGKeyCode>();var buttons=Set<Int>();var penDown=false;var injected:UInt64=0;var edges=["right"]
+ private var tracker = EdgeTracker()
+ private var remotePoint: CGPoint?
+ private var lastMotion = -Double.infinity
+
+ // Base consecutive deltas on the requested target. CGEvent.location can
+ // still reflect the previous frame when several packets arrive together.
+ private func moveRemote(_ dx: Double, _ dy: Double) {
+  let now = ProcessInfo.processInfo.systemUptime
+  let previous = now - lastMotion < 0.035 ? remotePoint : nil
+  guard let current = previous ?? CGEvent(source: nil)?.location else { return }
+  let point = tracker.constrained(CGPoint(x: current.x + dx, y: current.y + dy))
+  place(point.x, point.y)
+  remotePoint = point
+  lastMotion = now
+  guard !forwarding, !latched, buttons.isEmpty, !penDown else { tracker.cancel(); return }
+  if let event = tracker.sample(point, delta: CGPoint(x: dx, y: dy), returning: true,
+                                edges: edges, now: now) { emit(event) }
+ }
  init(path: String, seconds: Double?, owner: pid_t) {
   socketPath = path
   deadline = seconds.map { Date().addingTimeInterval($0) } ?? .distantFuture
@@ -49,14 +67,14 @@ final class NativeServer {
  }
  func flags()->CGEventFlags{var value:CGEventFlags=[];for code in pressed{switch code{case 55,54:value.insert(.maskCommand);case 59,62:value.insert(.maskControl);case 56,60:value.insert(.maskShift);case 58,61:value.insert(.maskAlternate);default:break}};return value}
  func key(_ code:CGKeyCode,_ down:Bool){if down{pressed.insert(code)}else{pressed.remove(code)};let e=CGEvent(keyboardEventSource:nil,virtualKey:code,keyDown:down);e?.flags=flags();e?.setIntegerValueField(.eventSourceUserData,value:injectedTag);e?.post(tap:.cghidEventTap);injected+=1}
- func release(){lock.lock();defer{lock.unlock()};forwarding=false;for code in Array(pressed){key(code,false)};for button in Array(buttons){mouseButton(button,false)};buttons.removeAll();if penDown{penDown=false;mouseButton(0,false)}}
+ func release(){lock.lock();defer{lock.unlock()};forwarding=false;tracker.cancel();remotePoint=nil;for code in Array(pressed){key(code,false)};for button in Array(buttons){mouseButton(button,false)};buttons.removeAll();if penDown{penDown=false;mouseButton(0,false)}}
  func emergency(){release();Task{await self.stopAll()};emit(["event":"emergency"])}
  func mouseButton(_ button:Int,_ down:Bool){guard (0...4).contains(button) else{return};let mapping:[CGMouseButton]=[.left,.right,.center];let b=button<3 ? mapping[button]:CGMouseButton(rawValue:UInt32(button))!;let type:CGEventType=button==0 ? (down ? .leftMouseDown:.leftMouseUp):button==1 ? (down ? .rightMouseDown:.rightMouseUp):(down ? .otherMouseDown:.otherMouseUp);let e=CGEvent(mouseEventSource:nil,mouseType:type,mouseCursorPosition:CGEvent(source:nil)?.location ?? .zero,mouseButton:b);e?.setIntegerValueField(.eventSourceUserData,value:injectedTag);e?.post(tap:.cghidEventTap);if down{buttons.insert(button)}else{buttons.remove(button)};injected+=1}
  func place(_ x:Double,_ y:Double){let e=CGEvent(mouseEventSource:nil,mouseType:buttons.contains(0) ? .leftMouseDragged:.mouseMoved,mouseCursorPosition:CGPoint(x:x,y:y),mouseButton:.left);e?.setIntegerValueField(.eventSourceUserData,value:injectedTag);e?.post(tap:.cghidEventTap);injected+=1}
  func injectPacket(_ p:[String:Any])throws{guard AXIsProcessTrusted(),!latched else{throw NSError(domain:"input permission missing or emergency latch",code:1)};lock.lock();defer{lock.unlock()};switch p["kind"] as? String{
  case "key":guard let vk=p["vk"] as? UInt16,let code=smartCode(vk,smart) else{throw NSError(domain:"unmapped key",code:2)};key(code,p["down"] as? Bool ?? false)
- case "button":mouseButton(p["button"] as? Int ?? 0,p["down"] as? Bool ?? false)
- case "motion":let current=CGEvent(source:nil)?.location ?? .zero;place(current.x+(p["dx"] as? Double ?? 0),current.y+(p["dy"] as? Double ?? 0))
+ case "button":tracker.cancel();mouseButton(p["button"] as? Int ?? 0,p["down"] as? Bool ?? false)
+ case "motion":moveRemote(p["dx"] as? Double ?? 0, p["dy"] as? Double ?? 0)
  case "wheel":let e=CGEvent(scrollWheelEvent2Source:nil,units:.pixel,wheelCount:2,wheel1:Int32(p["vertical"] as? Int ?? 0),wheel2:Int32(p["horizontal"] as? Int ?? 0),wheel3:0);e?.setIntegerValueField(.eventSourceUserData,value:injectedTag);e?.post(tap:.cghidEventTap);injected+=1
  default:throw NSError(domain:"unknown packet",code:3)}}
  func injectFrame(_ p:[String:Any])throws{guard AXIsProcessTrusted(),!latched else{throw NSError(domain:"input permission missing or emergency latch",code:1)};switch p["type"] as? String{
@@ -120,115 +138,42 @@ final class NativeServer {
  default:throw NSError(domain:"unsupported input frame type",code:5)}}
  func topology()->[[String:Any]]{var ids=[CGDirectDisplayID](repeating:0,count:64);var count:UInt32=0;CGGetActiveDisplayList(64,&ids,&count);return ids.prefix(Int(count)).map{id in let rect=CGDisplayBounds(id);let width=CGDisplayPixelsWide(id);let height=CGDisplayPixelsHigh(id);let mode=CGDisplayCopyDisplayMode(id);let rate=mode?.refreshRate ?? 60;return ["name":String(id),"rect":[Int(rect.minX),Int(rect.minY),Int(rect.maxX),Int(rect.maxY)],"physical":[width,height],"dpi":[Int(96*Double(width)/rect.width),Int(96*Double(height)/rect.height)],"primary":CGDisplayIsMain(id) != 0,"refresh_hz":Int(rate>0 ? rate.rounded():60)]}}
  // The tap and screen-change notification are both delivered on the main run loop.
- private var desktopBounds = CGRect.null
  private var screenObserver: NSObjectProtocol?
- private func edgeSideAt(_ point: CGPoint, in rect: CGRect) -> String {
-  if rect.isEmpty { return "" }
-  if point.x <= rect.minX + 1.5 { return "left" }
-  if point.x >= rect.maxX - 2.0 { return "right" }
-  if point.y <= rect.minY + 1.5 { return "top" }
-  if point.y >= rect.maxY - 2.0 { return "bottom" }
-  return ""
- }
- private func edgeFraction(_ side: String, _ point: CGPoint, in rect: CGRect) -> Double {
-  let raw = (side == "left" || side == "right")
-   ? (point.y - rect.minY) / max(rect.height, 1)
-   : (point.x - rect.minX) / max(rect.width, 1)
-  return min(max(raw, 0.0), 1.0)
- }
- private func clearEdgeLocked() {
-  edgeSide = ""
-  edgeAt = nil
-  edgeReturning = false
-  edgePushAccum = 0
- }
  private func checkEdgeDwell() {
-  lock.lock()
-  let side = edgeSide
-  let since = edgeAt
-  let returning = edgeReturning
-  let activeEdges = edges
-  let isFwd = forwarding
-  let isLatched = latched
-  let rect = desktopBounds
-  let last = lastEdge
-  lock.unlock()
-  guard !side.isEmpty, let since = since, !isLatched, !rect.isEmpty, activeEdges.contains(side) else { return }
-  if !returning && isFwd { lock.lock(); clearEdgeLocked(); lock.unlock(); return }
-  guard let loc = CGEvent(source: nil)?.location else { return }
-  if edgeSideAt(loc, in: rect) != side {
-   lock.lock(); clearEdgeLocked(); lock.unlock()
-   return
-  }
-  let now = Date()
-  let dwell = returning ? 0.12 : 0.15
-  let cooldown = returning ? 0.6 : 0.8
-  if now.timeIntervalSince(since) >= dwell && now.timeIntervalSince(last) >= cooldown {
-   lock.lock()
-   lastEdge = now
-   clearEdgeLocked()
-   lock.unlock()
-   var ev: [String: Any] = ["event": "edge", "side": side, "fraction": edgeFraction(side, loc, in: rect)]
-   if returning { ev["returning"] = true }
-   emit(ev)
-  }
+  lock.lock(); defer { lock.unlock() }
+  guard tracker.waiting, !forwarding, !latched, let loc = remotePoint ?? CGEvent(source: nil)?.location else { return }
+  if let event = tracker.sample(loc, delta: nil, returning: nil, edges: edges,
+                                now: ProcessInfo.processInfo.systemUptime) { emit(event) }
  }
  private func updateBounds() {
   var ids = [CGDirectDisplayID](repeating: 0, count: 64)
   var count: UInt32 = 0
   guard CGGetActiveDisplayList(64, &ids, &count) == .success else { return }
-  desktopBounds = ids.prefix(Int(count)).reduce(CGRect.null) { $0.union(CGDisplayBounds($1)) }
-  lock.lock(); clearEdgeLocked(); lock.unlock()
+  lock.lock(); defer { lock.unlock() }
+  remotePoint = nil
+  tracker.screens = ids.prefix(Int(count)).map { CGDisplayBounds($0) }
  }
  func installTap(){guard tap==nil,CGPreflightListenEventAccess(),AXIsProcessTrusted() else{return};let types:[CGEventType]=[.keyDown,.keyUp,.flagsChanged,.mouseMoved,.leftMouseDragged,.rightMouseDragged,.otherMouseDragged,.leftMouseDown,.leftMouseUp,.rightMouseDown,.rightMouseUp,.otherMouseDown,.otherMouseUp,.scrollWheel];let mask=types.reduce(CGEventMask(0)){$0|1<<$1.rawValue};tap=CGEvent.tapCreate(tap:.cgSessionEventTap,place:.headInsertEventTap,options:.defaultTap,eventsOfInterest:mask,callback:{_,type,event,ref in guard let ref=ref else{return Unmanaged.passUnretained(event)};return Unmanaged<NativeServer>.fromOpaque(ref).takeUnretainedValue().event(type,event)},userInfo:Unmanaged.passUnretained(self).toOpaque());if let tap=tap{let source=CFMachPortCreateRunLoopSource(kCFAllocatorDefault,tap,0);CFRunLoopAddSource(CFRunLoopGetMain(),source,.commonModes);CGEvent.tapEnable(tap:tap,enable:true)}}
  func event(_ type:CGEventType,_ e:CGEvent)->Unmanaged<CGEvent>?{
   if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput{release();emit(["event":"alive","ready":false]);if let tap=tap{CGEvent.tapEnable(tap:tap,enable:true)};return Unmanaged.passUnretained(e)}
   let own = e.getIntegerValueField(.eventSourceUserData) == injectedTag
-  if !own && e.getIntegerValueField(.eventSourceUnixProcessID) > 0 {
+  // Remote movement is evaluated synchronously in moveRemote. A delayed
+  // echo (including focus placement) must not cancel or re-arm its dwell.
+  if own || e.getIntegerValueField(.eventSourceUnixProcessID) > 0 {
    return Unmanaged.passUnretained(e)
   }
   let code=CGKeyCode(truncatingIfNeeded:e.getIntegerValueField(.keyboardEventKeycode));if !own && type == .keyDown&&code==111&&e.flags.contains(.maskControl)&&e.flags.contains(.maskAlternate){emergency();return nil}
-  if own{
+  lock.lock(); defer { lock.unlock() }
+  if latched { return Unmanaged.passUnretained(e) }
+  if !forwarding {
+   remotePoint = nil
    if type == .mouseMoved {
-    lock.lock();let isFwd=forwarding;let isLatched=latched;let activeEdges=edges;lock.unlock()
-    if !isFwd && !isLatched && !desktopBounds.isEmpty {
-     let rect=desktopBounds
-     let point=e.location
-     let side=edgeSideAt(point, in: rect)
-     if activeEdges.contains(side){
-      lock.lock()
-      if edgeSide != side || !edgeReturning { edgeSide=side; edgeAt=Date(); edgeReturning=true; edgePushAccum=0 }
-      edgePoint = point
-      if Date().timeIntervalSince(edgeAt ?? Date())>=0.12 && Date().timeIntervalSince(lastEdge)>=0.6 {
-       lastEdge=Date(); clearEdgeLocked()
-       let frac = edgeFraction(side, point, in: rect)
-       lock.unlock()
-       emit(["event":"edge","returning":true,"side":side,"fraction":frac])
-      } else { lock.unlock() }
-     } else { lock.lock(); clearEdgeLocked(); lock.unlock() }
-    }
-   }
-   return Unmanaged.passUnretained(e)
-  }
-  lock.lock();defer{lock.unlock()};if latched{return Unmanaged.passUnretained(e)}
-  if !forwarding{
-   if type == .mouseMoved && !desktopBounds.isEmpty {
-    let rect=desktopBounds
-    let point=e.location
-    let side=edgeSideAt(point, in: rect)
-    if edges.contains(side){
-     if edgeSide != side || edgeReturning { edgeSide=side; edgeAt=Date(); edgeReturning=false; edgePushAccum=0 }
-     edgePoint = point
-     let dx = Double(e.getIntegerValueField(.mouseEventDeltaX))
-     let dy = Double(e.getIntegerValueField(.mouseEventDeltaY))
-     let push = side=="left" ? max(-dx, 0) : side=="right" ? max(dx, 0) : side=="top" ? max(-dy, 0) : max(dy, 0)
-     edgePushAccum += push
-     let elapsed = Date().timeIntervalSince(edgeAt ?? Date())
-     if (elapsed >= 0.15 || (edgePushAccum >= 18 && elapsed >= 0.06)) && Date().timeIntervalSince(lastEdge) >= 0.8 {
-      lastEdge=Date(); clearEdgeLocked()
-      emit(["event":"edge","side":side,"fraction":edgeFraction(side, point, in: rect)])
-     }
-    } else { clearEdgeLocked() }
+    let delta = CGPoint(x: CGFloat(e.getIntegerValueField(.mouseEventDeltaX)),
+                        y: CGFloat(e.getIntegerValueField(.mouseEventDeltaY)))
+    if let event = tracker.sample(e.location, delta: delta, returning: false, edges: edges,
+                                  now: ProcessInfo.processInfo.systemUptime) { emit(event) }
+   } else {
+    tracker.cancel()
    }
    return Unmanaged.passUnretained(e)
   }
@@ -271,10 +216,13 @@ final class NativeServer {
    }
    RunLoop.main.add(dwellTimer, forMode: .common)
    var pollTick:UInt64=0
-   Timer.scheduledTimer(withTimeInterval:0.2,repeats:true){[weak self] _ in
+   let heartbeat = Timer(timeInterval:0.2,repeats:true){[weak self] _ in
     guard let self=self else{return}
     pollTick &+= 1
-    if self.tap == nil && pollTick % 5 != 1 { return }
+    if self.tap == nil && pollTick % 5 != 1 {
+     self.emit(["event":"alive","ready":false])
+     return
+    }
     guard CGPreflightListenEventAccess(), AXIsProcessTrusted() else {
      if let tap = self.tap {
       CGEvent.tapEnable(tap: tap, enable: false)
@@ -286,9 +234,16 @@ final class NativeServer {
      return
     }
     if self.tap == nil { self.installTap() }
+    if let tap = self.tap, !CGEvent.tapIsEnabled(tap:tap) {
+     self.release()
+     self.emit(["event":"alive","ready":false])
+     CGEvent.tapEnable(tap:tap, enable:true)
+     return
+    }
     let live = self.tap.map { CGEvent.tapIsEnabled(tap: $0) } ?? false
     self.emit(["event":"alive","ready":live && CGPreflightListenEventAccess() && AXIsProcessTrusted()])
    }
+   RunLoop.main.add(heartbeat, forMode: .common)
   }
   DispatchQueue.global().async{while Date()<self.deadline&&(self.owner<=0||kill(self.owner,0)==0){var event=pollfd(fd:fd,events:Int16(POLLIN),revents:0);guard poll(&event,1,100)>0 else{continue};let client=accept(fd,nil,nil);if client<0{continue};self.handle(client)};close(fd);unlink(self.socketPath);self.release();Task{await self.stopAll();exit(0)}}
  }
@@ -310,16 +265,26 @@ final class NativeServer {
   case "audio.devices":let device=try audio.defaultOutput();return [["id":String(device),"name":"CoreAudio default output","flow":"render","default":true],["id":"mic-default","name":"系统默认麦克风","flow":"capture","default":true]]
   case "permissions":return ["screen_recording":CGPreflightScreenCaptureAccess(),"accessibility":AXIsProcessTrusted(),"input_monitoring":CGPreflightListenEventAccess(),"microphone":AVCaptureDevice.authorizationStatus(for:.audio) == .authorized]
   case "topology":return topology()
-  case "edges":lock.lock();edges=p["edges"] as? [String] ?? [];clearEdgeLocked();lock.unlock();return true
-  case "forward":lock.lock();defer{lock.unlock()};guard !latched||p["active"] as? Bool != true else{throw NSError(domain:"emergency latch",code:1)};generation=(p["generation"] as? NSNumber)?.uint64Value ?? 0;scrollX=0;scrollY=0;forwarding=p["active"] as? Bool ?? false;return true
-  case "place":place(p["x"] as? Double ?? 0,p["y"] as? Double ?? 0);return true
+  case "edge.configure":
+   guard let ms = p["dwell_ms"] as? Int, ms >= 0 else { throw NSError(domain:"invalid edge dwell",code:1) }
+   lock.lock();tracker.dwell = Double(ms)/1000;tracker.cancel();lock.unlock();return true
+  case "edges":lock.lock();edges=p["edges"] as? [String] ?? [];tracker.cancel();lock.unlock();return true
+  case "forward":lock.lock();defer{lock.unlock()};guard !latched||p["active"] as? Bool != true else{throw NSError(domain:"emergency latch",code:1)};generation=(p["generation"] as? NSNumber)?.uint64Value ?? 0;tracker.cancel();scrollX=0;scrollY=0;forwarding=p["active"] as? Bool ?? false;return true
+  case "place":
+   lock.lock();defer{lock.unlock()}
+   let target = tracker.constrained(CGPoint(x:p["x"] as? Double ?? 0, y:p["y"] as? Double ?? 0))
+   tracker.cancel()
+   remotePoint = target
+   lastMotion = ProcessInfo.processInfo.systemUptime
+   place(target.x,target.y)
+   return true
   case "inject":try injectPacket(p);return true
   case "input":try injectFrame(p);return true
   case "release":release();return true
   case "emergency":emergency();return true
   case "mapping":guard let value=p["mode"] as? String,["raw","smart"].contains(value) else{throw NSError(domain:"invalid mapping",code:1)};smart=value=="smart";return value
   case "hotkey":for (key,down) in [(CGKeyCode(59),true),(58,true),(111,true),(111,false),(58,false),(59,false)]{self.key(key,down)};return true
-  case "status":lock.lock();defer{lock.unlock()};return ["captured_keys":forwarding ? Int(lastFlags.rawValue.nonzeroBitCount):0,"injected_keys":pressed.count,"injected_buttons":buttons.reduce(0){$0 | 1<<$1},"injected_events":injected,"uipi_blocked":!AXIsProcessTrusted(),"emergency_latched":latched,"edges":edges]
+  case "status":lock.lock();defer{lock.unlock()};return ["captured_keys":forwarding ? Int(lastFlags.rawValue.nonzeroBitCount):0,"injected_keys":pressed.count,"injected_buttons":buttons.reduce(0){$0 | 1<<$1},"injected_events":injected,"uipi_blocked":!AXIsProcessTrusted() || !CGPreflightListenEventAccess(),"emergency_latched":latched,"edges":edges]
   case "clipboard.promise":return try await MainActor.run{try clipboard.promises(p)}
   case "clipboard.read":return await MainActor.run{()->[String:Any] in let pb=NSPasteboard.general;return ["has_png":pb.availableType(from:[.png]) != nil,"change":pb.changeCount,"text":pb.string(forType:.string) ?? "","files":(pb.readObjects(forClasses:[NSURL.self],options:[.urlReadingFileURLsOnly:true]) as? [URL] ?? []).map{$0.path}]}
   case "clipboard.text":return await MainActor.run{let pb=NSPasteboard.general;pb.clearContents();return pb.setString(p["text"] as? String ?? "",forType:.string)}

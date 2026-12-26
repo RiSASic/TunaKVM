@@ -138,6 +138,7 @@ interface TunaKvmStore {
   setPairModalOpen: (open: boolean) => void;
   setSelectedPeerId: (id: string | null) => void;
 
+  setEntryMonitor: (peerId: string, monitor: string | null) => Promise<void>;
   setPeerEdge: (peerId: string | null, side: StitchSide) => Promise<void>;
   setAutoEdgeSwitch: (auto: boolean) => void;
   updatePermissions: (patch: Partial<LocalPermissions> | ((p: LocalPermissions) => Partial<LocalPermissions>)) => Promise<void>;
@@ -284,6 +285,16 @@ export const useTunaKvmStore = create<TunaKvmStore>((set, get) => ({
     set(edge ? { selectedPeerId: id, stitchSide: edge } : { selectedPeerId: id });
   },
 
+  setEntryMonitor: async (peerId, monitor) => {
+    try {
+      const topology = await client.rpc<TopologyResponse>('topology.set_entry_monitor', {peer_id:peerId, monitor});
+      set({topology});
+      get().pushToast('success', monitor ? '入口屏幕已保存' : '入口将跟随主屏');
+    } catch (error) {
+      get().pushToast('error', '无法保存入口屏幕', String(error));
+    }
+  },
+
   setPeerEdge: async (peerId, side) => {
     const curMode = get().modeStatus?.mode ?? get().status?.mode?.mode ?? 'coop';
     if (curMode === 'takeover') {
@@ -325,7 +336,7 @@ export const useTunaKvmStore = create<TunaKvmStore>((set, get) => ({
     if (cfgPath) {
       if (targetPeerId) {
         if (swapped?.peer_id && swapped?.edge) {
-          await client.updatePeerEdgeConfig(cfgPath, swapped.peer_id, swapped.edge).catch(() => {});
+          await client.updatePeerEdgeConfig(cfgPath, swapped.peer_id, swapped.edge).catch(e => get().pushToast('warn','交换设备的方位未保存',String(e)));
         }
         await client.updatePeerEdgeConfig(cfgPath, targetPeerId, side).catch(e => get().pushToast('warn','方位仅本次生效，保存失败',String(e)));
       } else {
@@ -347,8 +358,8 @@ export const useTunaKvmStore = create<TunaKvmStore>((set, get) => ({
       remoteConflict ? 'info' : 'success',
       `已将副机放置到本机${sideLabelMap[side]}`,
       remoteConflict
-        ? '对端反向边缘正被其他设备占用，已更新本机方位，跨入后仍可按原路返回'
-        : '鼠标滑过蓝色边界即可立即穿过去控制'
+        ? '对端反向边缘已被占用，请核对对端的返回方向'
+        : '键鼠共享就绪后，将鼠标移到对应边缘并稍作停留'
     );
   },
 
@@ -464,6 +475,13 @@ export const useTunaKvmStore = create<TunaKvmStore>((set, get) => ({
         client.rpc<DaemonStatus>('status'),
         client.rpc<ClipboardStatus>('clipboard.status').catch(() => get().clipboardStatus),
       ]);
+      const previouslyBlocked = get().status?.secure_desktop_peers ?? [];
+      for (const id of status.secure_desktop_peers ?? []) {
+        if (!previouslyBlocked.includes(id)) {
+          const name = status.peers.find(p => p.id === id)?.device_name || '对端';
+          get().pushToast('warn', name + ' 切到了 Windows 安全桌面', '键鼠已收回。请在对端完成登录或确认系统提示，再重新跨屏。');
+        }
+      }
       const aliases = get().deviceAliases;
       const localHost = get().localHost;
       const localIp = status.listen?.split(':')[0] ?? localHost?.local_ip;
@@ -522,6 +540,8 @@ export const useTunaKvmStore = create<TunaKvmStore>((set, get) => ({
         status: null,
         modeStatus: null,
         topology: null,
+        permissionsStatus: null,
+        groupServerStatus: null,
         daemonRuntime: runtime,
       });
     }
@@ -637,6 +657,8 @@ export const useTunaKvmStore = create<TunaKvmStore>((set, get) => ({
         status: null,
         modeStatus: null,
         topology: null,
+        permissionsStatus: null,
+        groupServerStatus: null,
       });
     }
   },
@@ -854,10 +876,13 @@ export const useTunaKvmStore = create<TunaKvmStore>((set, get) => ({
     try {
       const status = await client.rpc<DaemonStatus>('switch', { target });
       set({ status });
-      get().pushToast(
-        'success',
-        target === 'local' ? '已收回键鼠控制权' : '键鼠已切换到目标电脑'
-      );
+      if (status.focus === target) {
+        get().pushToast('success', target === 'local' ? '已收回键鼠控制权' : '对端已确认键鼠控制');
+      } else if (status.pending_focus === target) {
+        get().pushToast('info', '等待对端确认', '确认前键鼠仍在本机');
+      } else {
+        get().pushToast('warn', '对端未接收控制，键鼠留在本机');
+      }
     } catch (e) {
       get().pushToast('error', '切换控制失败', String(e));
     }

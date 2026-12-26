@@ -53,7 +53,7 @@ export interface CapabilitiesResponse {
 }
 
 export interface PermissionsStatus {
-  system?: { accessibility?: boolean; input_monitoring?: boolean; screen_recording?: boolean; uinput?: "writable" | "missing" | "denied" | "unavailable" } | null;
+  system?: { input_ready?: boolean; accessibility?: boolean; input_monitoring?: boolean; screen_recording?: boolean; microphone?: boolean; uinput?: "writable" | "missing" | "denied" | "unavailable" } | null;
   platform: string;
   input: DesktopStatus;
   video: VideoDriverInfo | null;
@@ -350,6 +350,8 @@ export interface DaemonStatus {
   mode?: ModeStatus;
   sent_keys: number;
   last_release: string;
+  pending_focus?: string | null;
+  secure_desktop_peers?: string[];
   last_disconnect_error: string;
   disconnect_release_us: number | null;
   last_reconnect_gap_ms: number | null;
@@ -372,6 +374,7 @@ export interface MonitorInfo {
 }
 
 export interface TopologyNode {
+  entry_monitor?: string | null;
   node_id: string;
   edge?: StitchSide;
   monitors: MonitorInfo[];

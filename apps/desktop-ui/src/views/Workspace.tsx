@@ -1,3 +1,4 @@
+import {EntryMonitor} from '@/components/EntryMonitor';
 import {isMacOsPlatform,platformShortcut} from '@/lib/platform';
 import {useState} from 'react';
 import {Camera,Mic,MonitorSmartphone,Maximize,Files,Usb,Plus,ArrowRight,RefreshCw} from 'lucide-react';
@@ -66,7 +67,11 @@ function Devices({list=false}:{list?:boolean}){
     <small><i className={online?'tk-up':''}/>{id===local?'本机':online?'在线':'离线'}{id===focus?' · 焦点':''}</small>
    </button>
  };
+ const target=s.topology?.peers.find(p=>p.node_id===selected);
+ const missing=target?.entry_monitor && !target.monitors.some(m=>m.name===target.entry_monitor);
  const denied=s.permissions.inputBlacklist.includes(selected);
+ const secure=status?.secure_desktop_peers?.includes(selected);
+ const blocked=isMacOsPlatform() && status?.input?.uipi_blocked;
  return <div className="tk-layout">
   {list?<div className="tk-box flex gap-2 flex-wrap content-start">{[local,...ids].map(node)}</div>:
   <div className="tk-map">
@@ -79,13 +84,16 @@ function Devices({list=false}:{list?:boolean}){
    <div className="tk-slot" style={{gridArea:'center'}}>{node(local)}</div>
   </div>}
   <aside className="tk-box tk-stack">
+   {secure && <p role="status" className="text-amber-600">对端刚进入安全桌面，请在对端解锁后重试。</p>}
+   {blocked && <button className="tk-btn" onClick={()=>s.setTab('readiness')}>跨屏未就绪 · 检查辅助功能和输入监控</button>}
    <h2 className="truncate" title={name(selected)}>{name(selected)}</h2>
    {selected===local?<p>{isMacOsPlatform()?'macOS 用户会话':s.localHost?.is_elevated?'管理员运行':'普通用户'} · {status?.controlled_by?'正在被控':'本地桌面'}</p>:
     <><p>{active?Math.round(active.rtt_ms)+' ms · '+(focus===selected?'正在控制':active.input_control_ack?'支持焦点确认':'等待能力确认'):'设备离线'}</p>
     <div className="tk-row">允许键鼠<Switch checked={!denied&&s.permissions.allowInput} disabled={!s.permissions.allowInput} onChange={()=>s.toggleBlacklist('inputBlacklist',selected)}/></div>
     <select className="tk-btn" value={edge(selected)} onChange={e=>place(selected,e.target.value as StitchSide)}>{sides.map((side,i)=><option key={side} value={side}>位于本机{labels[i]}</option>)}</select>
-    <button className="tk-btn tk-primary" disabled={!active||denied||!s.permissions.allowInput} onClick={()=>void s.switchFocus(selected)}>切换焦点</button></>}
-   {topo(selected)?.monitors.map((m,i)=><small key={i}>屏幕 {i+1}　{m.physical.join(' × ')}</small>)}
+    {active && target && <EntryMonitor key={selected} peer={target}/>}
+    <button className="tk-btn tk-primary" disabled={secure||!!missing||blocked||!active||denied||!s.permissions.allowInput} onClick={()=>void s.switchFocus(selected)}>切换焦点</button></>}
+   {(!target || target.monitors.length < 2) && topo(selected)?.monitors.map((m,i)=><small key={i}>屏幕 {i+1}　{m.physical.join(' × ')}</small>)}
    <button className="tk-btn mt-auto" onClick={()=>s.openDevice(selected)}>设备详情 <ArrowRight size={14}/></button>
   </aside>
  </div>

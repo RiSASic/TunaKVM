@@ -147,6 +147,10 @@ async fn start_daemon(
 
 #[tauri::command]
 async fn stop_daemon(manager: State<'_, Arc<DaemonManager>>) -> Result<(), String> {
+    #[cfg(windows)]
+    if daemon::service_managed().map_err(|e| e.to_string())? {
+        return Err("请在管理员终端使用 --stop-service 停止系统服务。退出托盘会保留后台连接。".into());
+    }
     manager.stop().await.map_err(|e| format!("{e:#}"))
 }
 
@@ -238,7 +242,7 @@ async fn remove_favorite_peer(
         .map_err(|e| format!("{e:#}"))?;
     manager.stop().await.map_err(|e| format!("{e:#}"))?;
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-    let _ = manager.start(None, None);
+    manager.start_and_verify(None, None).await.map_err(|e| format!("配置已更新，后台未能恢复连接。{e:#}"))?;
     Ok(())
 }
 
@@ -319,7 +323,7 @@ async fn pair_with_custom_key(
     // 写入 trusted_peers 后自动重启后台服务，立即发起加密 QUIC 直连
     manager.stop().await.map_err(|e| format!("{e:#}"))?;
     tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-    let _ = manager.start_and_verify(None, None).await;
+    manager.start_and_verify(None, None).await.map_err(|e| format!("配对已保存，后台未能恢复连接。{e:#}"))?;
     Ok(outcome)
 }
 
@@ -454,6 +458,7 @@ pub fn run() {
                 .start_wake_listener(app.handle().clone());
 
             let mgr = daemon_for_setup.clone();
+            let startup_handle = app.handle().clone();
             #[cfg(all(windows,debug_assertions))]
             let test_handle=app.handle().clone();
             tauri::async_runtime::spawn(async move {
@@ -480,6 +485,20 @@ pub fn run() {
                             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
                             let _ = mgr.start_and_verify(None, None).await;
                         }
+                    }
+                }
+                if minimized && cfg!(any(windows, target_os = "macos")) {
+                    // Give the native input worker time to send its first heartbeat.
+                    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+                    let ready = ipc::call_rpc("permissions.get", serde_json::json!({}))
+                        .await.ok().is_some_and(|p| p["sharing_ready"] == true &&
+                            p["input"]["uipi_blocked"] == false &&
+                            (!cfg!(target_os = "macos") || p["system"]["input_ready"] == true));
+                    if !ready {
+                        let ui = startup_handle.clone();
+                        let _ = startup_handle.run_on_main_thread(move || {
+                            let _ = tray::open_or_focus_main_window(&ui);
+                        });
                     }
                 }
             });

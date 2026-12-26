@@ -11,6 +11,7 @@ use std::{
     },
 };
 pub struct NativeVideo {
+    desktop: Arc<dyn crate::traits::Desktop>,
     child: Mutex<Option<Child>>,
     tx: Mutex<Option<std::sync::mpsc::SyncSender<Vec<u8>>>>,
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
@@ -20,8 +21,9 @@ pub struct NativeVideo {
     codec: Mutex<String>,
 }
 impl NativeVideo {
-    pub fn new() -> Arc<Self> {
+    pub fn new(desktop: Arc<dyn crate::traits::Desktop>) -> Arc<Self> {
         Arc::new(Self {
+            desktop,
             child: Default::default(),
             tx: Default::default(),
             thread: Default::default(),
@@ -34,7 +36,7 @@ impl NativeVideo {
 }
 impl VideoService for NativeVideo {
     fn fork(&self) -> Result<Arc<dyn VideoService>> {
-        Ok(Self::new())
+        Ok(Self::new(self.desktop.clone()))
     }
     fn readiness(&self) -> Result<Value> {
         let status = Command::new("ffplay")
@@ -49,14 +51,9 @@ impl VideoService for NativeVideo {
     fn displays(&self) -> Result<Vec<tunakvm_protocol::display::DisplayResource>> {
         #[cfg(target_os = "linux")]
         {
-            use crate::traits::Desktop;
             use tunakvm_protocol::display::*;
-            // The daemon supplies X11 topology separately; query via xrandr through a short-lived adapter.
-            let (tx, _) = tokio::sync::mpsc::channel(1);
-            let native = super::x11::Native::start(tx, "right".into(), 150)?;
-            let monitors = native.topology();
-            native.stop();
-            return Ok(monitors?
+            // Reuse the active desktop. A second input worker can steal grabs.
+            return Ok(self.desktop.topology()?
                 .into_iter()
                 .map(|m| DisplayResource {
                     display_id: m.name,
@@ -65,7 +62,8 @@ impl VideoService for NativeVideo {
                         width: m.physical[0],
                         height: m.physical[1],
                         dpi: m.dpi[0],
-                        refresh_millihz: m.refresh_hz * 1000,
+                        // Xvfb reports 0 Hz. The stream still needs a negotiated cadence.
+                        refresh_millihz: if m.refresh_hz == 0 {60_000} else {m.refresh_hz.clamp(24,240) * 1000},
                         rotation: if m.physical[0] > m.physical[1] {
                             Rotation::Landscape
                         } else {
@@ -108,6 +106,7 @@ impl VideoService for NativeVideo {
             .find(|s| s.starts_with(&format!("{}x{}", spec.width, spec.height)))
             .context("capture geometry changed")?;
         let coords = &geometry[format!("{}x{}", spec.width, spec.height).len()..];
+        ensure!(coords.starts_with(['+', '-']), "invalid capture geometry");
         let split = coords[1..].find(['+', '-']).context("invalid geometry")? + 1;
         let origin = format!(
             "{}+{},{}",

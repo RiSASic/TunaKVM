@@ -77,12 +77,12 @@ function SystemPermissions({
   const na = '暂不可用';
   const fmt = (v: boolean | null | undefined, t: string, f: string) => (v == null ? na : v ? t : f);
 
-  const openMacPane = async (pane: 'accessibility' | 'input_monitoring' | 'screen_recording') => {
+  const openMacPane = async (pane: 'accessibility' | 'input_monitoring' | 'screen_recording' | 'microphone') => {
     setBusy(true);
     setActionMsg(null);
     try {
       await client.openMacosPrivacySettings(pane);
-      setActionMsg('已打开 macOS 系统设置对应隐私页面，仅需为单一 TunaKVM.app 勾选授权后点击「重新检测」生效。');
+      setActionMsg('请完成系统授权后点击「重新检测」。若监听仍未就绪，请按系统提示退出并重新打开 TunaKVM。');
     } catch (e) {
       setActionMsg(`无法打开系统设置: ${String(e)}`);
     } finally {
@@ -155,8 +155,9 @@ function SystemPermissions({
       {plat === 'macos' && (
         <>
           <div className="mb-2 rounded-lg border border-[#E6E8EE] bg-[#F8F9FB] px-3 py-2 text-xs text-[#4B5563] dark:border-[#2C303A] dark:bg-[#17191E] dark:text-[#9CA3AF]">
-            统一单应用架构：只需在 macOS「系统设置 → 隐私与安全性」中为单一 <strong className="font-semibold text-[#111827] dark:text-[#F3F4F6]">TunaKVM.app</strong> 授予以下三项权限。
+            请在 macOS「系统设置 → 隐私与安全性」中为 <strong className="font-semibold text-[#111827] dark:text-[#F3F4F6]">TunaKVM.app</strong> 开启辅助功能和输入监控。共享屏幕时还需开启屏幕录制。
           </div>
+          <Row k="后台跨屏监听" v={fmt(sys?.input_ready, '已就绪', '未就绪，请检查权限并重启后台')} warn={sys?.input_ready !== true} />
           <Row
             k="辅助功能授权（远程键鼠注入）"
             v={fmt(sys?.accessibility, '已授权', '未授权')}
@@ -201,6 +202,23 @@ function SystemPermissions({
                   type="button"
                   disabled={busy}
                   onClick={() => void openMacPane('screen_recording')}
+                  className="inline-flex items-center gap-1 rounded-md bg-[#2563EB] px-2 py-0.5 text-[11px] font-medium text-white hover:bg-blue-700"
+                >
+                  去授权 <ExternalLink className="h-3 w-3" />
+                </button>
+              )
+            }
+          />
+          <Row
+            k="麦克风授权（语音采集）"
+            v={fmt(sys?.microphone, '已授权', '未授权')}
+            warn={sys?.microphone === false}
+            action={
+              sys?.microphone === false && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void openMacPane('microphone')}
                   className="inline-flex items-center gap-1 rounded-md bg-[#2563EB] px-2 py-0.5 text-[11px] font-medium text-white hover:bg-blue-700"
                 >
                   去授权 <ExternalLink className="h-3 w-3" />

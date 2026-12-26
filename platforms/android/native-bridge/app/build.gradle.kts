@@ -12,8 +12,23 @@ android {
         applicationId = "org.tunakvm.bridge"
         minSdk = 26
         targetSdk = 35
-        versionCode = 211
-        versionName = "0.0.4"
+        versionCode = 213
+        versionName = "0.0.7-rc1"
+    }
+
+    flavorDimensions += "form"
+    productFlavors {
+        create("phone") {
+            dimension = "form"
+            manifestPlaceholders["appTitle"] = "TunaKVM"
+            buildConfigField("boolean", "HD", "false")
+        }
+        create("hd") {
+            dimension = "form"
+            applicationIdSuffix = ".hd"
+            manifestPlaceholders["appTitle"] = "TunaKVM HD"
+            buildConfigField("boolean", "HD", "true")
+        }
     }
 
     signingConfigs {
@@ -42,8 +57,7 @@ android {
             val releaseSign = signingConfigs.getByName("release")
             if (releaseSign.storeFile != null && !releaseSign.storePassword.isNullOrBlank()) {
                 signingConfig = releaseSign
-            } else {
-                signingConfig = signingConfigs.getByName("debug")
+
             }
         }
     }

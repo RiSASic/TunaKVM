@@ -1,3 +1,4 @@
+import { SerialPanel } from '@/components/SerialPanel';
 import {isMacOsPlatform} from '@/lib/platform';
 import { PeerPreview } from '@/components/PeerPreview';
 import React, { useState } from 'react';
@@ -362,8 +363,8 @@ export const MediaView: React.FC = () => {
       </Card>}
 
       </>}
-      {usbOnly && isMacOsPlatform() && <div className="tk-box">当前版本的 USB/IP 外设借用需要两台 Windows 电脑。在两端打开「环境检查」确认导入和导出驱动。Mac 可通过「文件与剪贴板」共享文件。</div>}
-      {usbOnly && !isMacOsPlatform() && <>
+      {usbOnly && <SerialPanel />}
+      {usbOnly && /win/i.test(navigator.platform) && <>
       {/* 下半部分：纯净外设共享（仅展示 U盘、移动硬盘、手柄、串口等真实外接设备） */}
       <Card className="space-y-3.5 p-5">
         <div className="flex items-center justify-between">

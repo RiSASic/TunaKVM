@@ -23,3 +23,6 @@ hex.workspace = true
 
 [dev-dependencies]
 tunakvm-android-ffi = { path = "../tunakvm-android-ffi" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

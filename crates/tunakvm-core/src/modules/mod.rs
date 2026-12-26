@@ -1,3 +1,4 @@
+pub mod entry;
 pub mod audio;
 pub mod clipboard;
 pub mod files;
@@ -7,3 +8,4 @@ pub mod usb;
 pub mod video;
 pub mod camera;
 pub mod sharing;
+pub mod serial;

@@ -36,3 +36,35 @@ impl DesktopInjector for Native {
     }
     fn clear_owned(&self)->Result<()> {self.release()}
 }
+
+impl Native {
+    // Never replay a partial Unicode batch or carry an input across a revoked lease.
+    pub(super) fn send_batch(&self, inputs: &[INPUT], cleanup: bool) -> u32 {
+        if unsafe { GetCurrentThreadId() } != self.injector.load(Ordering::Acquire) {
+            tracing::error!(event="input_wrong_thread");
+            return 0;
+        }
+        let generation = self.input_generation();
+        let allowed = || !self.secure_desktop_active() && (cleanup ||
+            (!self.latched.load(Ordering::Acquire) && self.input_generation() == generation));
+        let count = crate::input_retry::deliver(allowed, || send_current(inputs), || {
+            if check_integrity().is_err() {
+                tracing::warn!(event="input_retry_denied",reason="foreground_integrity");
+                return false;
+            }
+            tracing::debug!(event="input_retry_current_desktop");
+            true
+        });
+        if !allowed() { return count; }
+        if !cleanup {
+            self.blocked.store(count as usize != inputs.len(), Ordering::Release);
+        }
+        count
+    }
+}
+
+// Called only by the ordered injector and the isolated recovery thread.
+pub(super) fn send_current(inputs: &[INPUT]) -> u32 {
+    if !desktop_active() { return 0 }
+    unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) }
+}

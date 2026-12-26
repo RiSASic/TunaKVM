@@ -157,3 +157,5 @@ pub mod watchdog;
 pub mod video_pattern;
 
 mod video_wgc;
+
+pub mod profile;

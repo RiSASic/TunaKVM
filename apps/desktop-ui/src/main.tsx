@@ -1,3 +1,4 @@
+import { PermissionGate } from './components/PermissionGate';
 import React from 'react';
 import ReactDOM from 'react-dom/client';
 import { getCurrentWindow } from '@tauri-apps/api/window';
@@ -67,7 +68,7 @@ const preview = /^preview-([a-f0-9]{64})$/i.exec(label);
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
     <RootErrorBoundary>
-      {preview?.[1] ? <PreviewWindow peer={preview[1]} /> : <App />}
+      <PermissionGate>{preview?.[1] ? <PreviewWindow peer={preview[1]} /> : <App />}</PermissionGate>
     </RootErrorBoundary>
   </React.StrictMode>
 );

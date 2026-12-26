@@ -83,6 +83,13 @@ impl Ledger {
         }
     }
     pub fn recover(&self) -> Result<()> {
+        thread::scope(|scope| {
+            thread::Builder::new().name("tunakvm-recovery".into())
+                .spawn_scoped(scope, || self.recover_on_thread())?
+                .join().map_err(|_| anyhow::anyhow!("recovery thread failed"))?
+        })
+    }
+    fn recover_on_thread(&self) -> Result<()> {
         let cursor = if self.clipped.load(Ordering::Acquire) {
             unsafe { ClipCursor(None) }.map(|_| self.clipped.store(false, Ordering::Release))
         } else {
@@ -114,7 +121,7 @@ impl Ledger {
         }
         if !inputs.is_empty() {
             anyhow::ensure!(
-                unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) }
+                injector::send_current(&inputs)
                     == inputs.len() as u32,
                 "incomplete key recovery"
             );

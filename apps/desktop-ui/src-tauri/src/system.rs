@@ -167,10 +167,11 @@ pub fn open_macos_privacy_settings(pane: &str) -> Result<()> {
             std::thread::spawn(move || { let _ = child.wait(); });
             std::thread::sleep(std::time::Duration::from_millis(250));
         }
-        Command::new("open")
+        let status = Command::new("open")
             .arg(url)
             .status()
             .context("无法打开 macOS 系统隐私设置")?;
+        anyhow::ensure!(status.success(), "macOS 未能打开隐私设置");
         Ok(())
     }
     #[cfg(not(target_os = "macos"))]

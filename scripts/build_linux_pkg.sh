@@ -1,81 +1,50 @@
 #!/usr/bin/env bash
-# 构建 TunaKVM Linux x86_64 发行包（daemon + CLI + 配置 + 可选 Tauri 桌面端）
+# X11 desktop distribution. Keep the daemon, CLI and UI in the same directory.
 set -euo pipefail
-
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-cd "$ROOT"
-
-if [[ -d "$ROOT/.toolchain/linux/cargo/bin" ]]; then
-  export CARGO_HOME="$ROOT/.toolchain/linux/cargo"
-  export RUSTUP_HOME="$ROOT/.toolchain/linux/rustup"
-  export PATH="$CARGO_HOME/bin:$PATH"
+cd "$(dirname "$0")/.."
+if [[ -d .toolchain/linux/cargo/bin ]]; then
+ export CARGO_HOME="$PWD/.toolchain/linux/cargo" RUSTUP_HOME="$PWD/.toolchain/linux/rustup"
+ export PATH="$CARGO_HOME/bin:$PATH"
 fi
-
-echo "==> 1/3 构建 Rust 核心守护进程与 CLI (x86_64 Linux)"
-cargo build --release --bin tunakvm-daemon --bin tunakvm-cli --offline
-
-echo "==> 2/3 构建桌面端前端静态资源"
-(
-  cd apps/desktop-ui
-  npm run build
-)
-
-echo "==> 3/3 打包 releases/v0.0.3-local/TunaKVM-Linux-x86_64.tar.gz 与 .deb"
-mkdir -p releases/v0.0.3-local
-STAGE="$(mktemp -d)"
-trap 'rm -rf "$STAGE"' EXIT
-
-PKG_DIR="$STAGE/tunakvm-linux-x86_64"
-mkdir -p "$PKG_DIR/bin" "$PKG_DIR/share/tunakvm"
-cp target/release/tunakvm-daemon "$PKG_DIR/bin/"
-cp target/release/tunakvm-cli "$PKG_DIR/bin/"
-cp apps/desktop-ui/src-tauri/resources/default_node.toml "$PKG_DIR/share/tunakvm/"
-cp -R apps/desktop-ui/dist "$PKG_DIR/share/tunakvm/frontend"
-chmod +x "$PKG_DIR/bin/tunakvm-daemon" "$PKG_DIR/bin/tunakvm-cli"
-
-cat > "$PKG_DIR/INSTALL_LINUX.txt" <<'EOF'
-TunaKVM Linux x86_64 (X11) 安装与使用说明
-========================================
-1. 二进制位置：
-   - bin/tunakvm-daemon  核心守护进程（X11 键鼠捕获/注入、QUIC、设备组、局域网发现）
-   - bin/tunakvm-cli     命令行工具（配对、状态查询、局域网发现）
-2. 快速运行：
-   mkdir -p ~/.config/tunakvm
-   cp share/tunakvm/default_node.toml ~/.config/tunakvm/node.toml
-   ./bin/tunakvm-daemon --config ~/.config/tunakvm/node.toml
-3. 防火墙放行建议（UFW / firewalld，无需关闭系统防火墙）：
-   sudo ufw allow in on <LAN_IFACE> proto udp to any port 24872:24874
-4. 说明：
-   - 当前 Linux 平台基于 X11（XTest / XRecord / XFixes），Wayland 尚未实现。
-   - 如需构建 Tauri 桌面 GUI，请先安装 libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev，
-     再执行：cd apps/desktop-ui && npx tauri build --config src-tauri/tauri.linux.conf.json
-EOF
-
-TGZ_OUT="$ROOT/releases/v0.0.3-local/TunaKVM-Linux-x86_64.tar.gz"
-rm -f "$TGZ_OUT"
-tar -C "$STAGE" -czf "$TGZ_OUT" tunakvm-linux-x86_64
-
-if command -v dpkg-deb >/dev/null 2>&1; then
-  DEB_ROOT="$STAGE/deb"
-  mkdir -p "$DEB_ROOT/DEBIAN" "$DEB_ROOT/usr/local/bin" "$DEB_ROOT/usr/local/share/tunakvm"
-  cp target/release/tunakvm-daemon "$DEB_ROOT/usr/local/bin/"
-  cp target/release/tunakvm-cli "$DEB_ROOT/usr/local/bin/"
-  cp apps/desktop-ui/src-tauri/resources/default_node.toml "$DEB_ROOT/usr/local/share/tunakvm/"
-  chmod 755 "$DEB_ROOT/usr/local/bin/tunakvm-daemon" "$DEB_ROOT/usr/local/bin/tunakvm-cli"
-  cat > "$DEB_ROOT/DEBIAN/control" <<'EOF'
+[[ $(uname -sm) == "Linux x86_64" ]]
+out="$PWD/artifacts/usb-rc/linux"
+mkdir -p "$out"
+cargo build --release --locked --bin tunakvm-daemon --bin tunakvm-cli
+(cd apps/desktop-ui; npm run build)
+cargo build --manifest-path apps/desktop-ui/src-tauri/Cargo.toml --locked --release
+stage=$(mktemp -d)
+trap 'rm -rf -- "$stage"' EXIT
+dir="$stage/deb/usr/lib/tunakvm"
+mkdir -p "$dir" "$stage/deb/usr/bin" "$stage/deb/DEBIAN" "$stage/deb/usr/share/applications"
+install -m755 target/release/tunakvm-{daemon,cli} apps/desktop-ui/src-tauri/target/release/tunakvm-desktop-ui "$dir/"
+install -m644 apps/desktop-ui/src-tauri/resources/default_node.toml LICENSE "$dir/"
+for f in "$dir"/tunakvm-*; do
+  deps=$(ldd "$f")
+  if grep -q 'not found' <<<"$deps"; then echo "$deps"; exit 1; fi
+done
+ln -s ../lib/tunakvm/tunakvm-desktop-ui "$stage/deb/usr/bin/tunakvm"
+for name in tunakvm-cli tunakvm-daemon; do ln -s "../lib/tunakvm/$name" "$stage/deb/usr/bin/$name"; done
+install -Dm644 apps/desktop-ui/src-tauri/icons/128x128.png "$stage/deb/usr/share/icons/hicolor/128x128/apps/tunakvm.png"
+cat > "$stage/deb/usr/share/applications/tunakvm.desktop" <<'DESKTOP'
+[Desktop Entry]
+Name=TunaKVM
+Exec=tunakvm
+Type=Application
+Icon=tunakvm
+Terminal=false
+Categories=Network;Utility;
+DESKTOP
+cat > "$stage/deb/DEBIAN/control" <<'CONTROL'
 Package: tunakvm
-Version: 0.0.3~dev
+Version: 0.0.7~rc1
 Section: net
 Priority: optional
 Architecture: amd64
 Maintainer: TunaKVM Maintainers <maintainers@tunakvm.io>
-Description: TunaKVM cross-platform LAN KVM daemon and CLI (X11)
- Authenticated mTLS QUIC LAN keyboard/mouse sharing, device groups,
- and multi-path LAN discovery for Linux x86_64 (X11).
-EOF
-  DEB_OUT="$ROOT/releases/v0.0.3-local/TunaKVM-Linux-x86_64.deb"
-  rm -f "$DEB_OUT"
-  dpkg-deb --build --root-owner-group "$DEB_ROOT" "$DEB_OUT"
-fi
-
-ls -lh "$ROOT/releases/v0.0.3-local"/TunaKVM-Linux-x86_64.*
+Depends: libc6 (>= 2.39), libgtk-3-0t64, libwebkit2gtk-4.1-0, libayatana-appindicator3-1, libx11-6, libxtst6, libopus0, python3-gi, gir1.2-gtk-3.0, x11-xserver-utils, pulseaudio-utils, ffmpeg
+Description: TunaKVM X11 desktop, daemon and CLI
+ Authenticated LAN KVM, media and USB serial terminal.
+CONTROL
+tar -C "$stage/deb/usr/lib" -czf "$out/TunaKVM-Linux-x86_64.tar.gz" tunakvm
+dpkg-deb --build --root-owner-group "$stage/deb" "$out/TunaKVM-Linux-amd64.deb"
+(cd "$out" && sha256sum *.deb *.tar.gz > SHA256SUMS)

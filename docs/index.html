@@ -3,8 +3,8 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>TunaKVM — 一套键鼠控多机，电脑平板秒变无线副屏</title>
-  <meta name="description" content="TunaKVM v0.0.3 — 开源跨平台软件 KVM、无线扩展屏与中央组网协同工具，支持 Windows / macOS / Linux / Android。" />
+  <title>TunaKVM v0.1.0 — 一套键鼠控多机，手机平板无线/蓝牙触控与跨机 USB 串口共享</title>
+  <meta name="description" content="TunaKVM v0.1.0 — 开源跨平台软件 KVM、无线扩展屏、USB 串口共享与中央组网协同工具，支持 Windows / macOS / Linux / Android 手机与 HD 平板。" />
   <style>
     :root {
       --bg: #070b14;
@@ -124,7 +124,7 @@
     }
     .stage-title { display: flex; align-items: center; gap: 8px; color: var(--text); font-weight: 700; }
     .stage-devices {
-      display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px;
+      display: grid; grid-template-columns: repeat(5, 1fr); gap: 12px;
     }
     .dev-node {
       border: 1px solid var(--border); border-radius: 16px; padding: 18px 14px;
@@ -184,6 +184,23 @@
     }
     .card h3 { font-size: 1.12rem; margin-bottom: 8px; font-weight: 750; }
     .card p { font-size: 0.94rem; color: var(--muted); }
+
+    /* Release matrix */
+    .matrix-table {
+      width: 100%; border-collapse: collapse; overflow: hidden;
+      background: var(--card); border: 1px solid var(--border); border-radius: 18px;
+      margin-bottom: 36px;
+    }
+    .matrix-table th, .matrix-table td {
+      padding: 15px 20px; text-align: left; border-bottom: 1px solid var(--border); font-size: 0.94rem;
+    }
+    .matrix-table th {
+      color: var(--primary); font-size: 0.82rem; text-transform: uppercase; letter-spacing: 0.06em;
+      background: rgba(56, 189, 248, 0.06);
+    }
+    .matrix-table tr:last-child td { border-bottom: none; }
+    .matrix-plat { font-weight: 750; white-space: nowrap; color: var(--text); }
+    .matrix-desc { color: var(--muted); }
 
     /* Downloads */
     .dl-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 16px; }
@@ -255,8 +272,9 @@
         <span>TunaKVM</span>
       </a>
       <nav class="nav-links">
+        <a href="#whatsnew"><span data-lang="zh">v0.1.0 更新</span><span data-lang="en">What's New</span></a>
         <a href="#features"><span data-lang="zh">核心能力</span><span data-lang="en">Features</span></a>
-        <a href="#downloads"><span data-lang="zh">下载 v0.0.3</span><span data-lang="en">Download</span></a>
+        <a href="#downloads"><span data-lang="zh">下载 v0.1.0</span><span data-lang="en">Download</span></a>
         <a href="#server"><span data-lang="zh">中央组网</span><span data-lang="en">Group Server</span></a>
         <a href="https://github.com/RiSASic" target="_blank" rel="noopener">RiSASic</a>
       </nav>
@@ -271,24 +289,24 @@
     <section class="hero">
       <div class="version-tag">
         <span class="dot-live"></span>
-        <span data-lang="zh">v0.0.3 正式版 · 四端同屏 · 中央组网 + 局域网直连</span>
-        <span data-lang="en">v0.0.3 Official · Windows / macOS / Linux / Android · MIT</span>
+        <span data-lang="zh">v0.1.0 · 五端协同 · USB 串口共享 · Android 手机/HD 双版 · Linux 桌面端</span>
+        <span data-lang="en">v0.1.0 · 5 Platforms · USB Serial · Android Phone &amp; HD · Linux Desktop</span>
       </div>
 
-      <h1 data-lang="zh">一套键鼠控多台电脑<br />平板与闲置机器秒变无线副屏</h1>
-      <h1 data-lang="en">One Keyboard &amp; Mouse for Every Device<br />Turn Any Laptop or Tablet into a Wireless Screen</h1>
+      <h1 data-lang="zh">一套键鼠控多台电脑<br />全平台互联与跨机串口共享</h1>
+      <h1 data-lang="en">One Keyboard &amp; Mouse for Every Device<br />Cross-Platform KVM, Mobile Trackpad &amp; USB Serial</h1>
 
       <p class="subtitle" data-lang="zh">
-        不用拔插线、不用注册云账号。把桌面上的 Windows、Mac、Linux 和安卓平板连进同一个设备组，鼠标滑过边缘直接切屏，顺手传文字、图片和文件，还能一键部署自己的中央组网服务器。
+        不用拔插线、不用注册云账号。把桌面上的 Windows、Mac、Linux、Android 手机与 HD 平板连进同一个设备组：鼠标滑过边缘直接切屏、跨机共享 USB 串口、手机蓝牙/USB 直连控电脑，还能一键部署自己的中央组网服务器。
       </p>
       <p class="subtitle" data-lang="en">
-        No cable swapping, no cloud accounts. Put your Windows PCs, Apple Silicon Mac, Linux box, and Android tablet into one private group—glide your mouse across screens, share clipboard &amp; audio, and self-host your group server in minutes.
+        No cable swapping, no cloud accounts. Unite your Windows PCs, Apple Silicon Mac, Linux workstation, Android Phone, and Android HD Tablet—glide across screens, share USB serial ports, connect via USB or Bluetooth HID, and self-host your group server in minutes.
       </p>
 
       <div class="cta-row">
         <a class="btn-primary" href="#downloads">
-          <span data-lang="zh">⬇️ 下载 TunaKVM v0.0.3</span>
-          <span data-lang="en">⬇️ Download v0.0.3</span>
+          <span data-lang="zh">⬇️ 下载 TunaKVM v0.1.0</span>
+          <span data-lang="en">⬇️ Download v0.1.0</span>
         </a>
         <a class="btn-secondary" href="https://github.com/RiSASic/TunaKVM" target="_blank" rel="noopener">
           <span data-lang="zh">📖 查看中文说明与源码</span>
@@ -308,29 +326,34 @@
           <span data-lang="en">Link: Group Discovery · Encrypted QUIC mTLS</span>
         </div>
         <div class="stage-devices" id="deskDevices">
-          <button class="dev-node active" type="button" data-dev="win1">
-            <div class="dev-head"><span class="dev-icon">💻</span><span class="dev-pill">ACTIVE</span></div>
-            <div class="dev-name">Windows 主机 A</div>
-            <div class="dev-meta">100% DPI · 主控键鼠</div>
-          </button>
-          <button class="dev-node" type="button" data-dev="win2">
-            <div class="dev-head"><span class="dev-icon">🖥️</span><span class="dev-pill">ONLINE</span></div>
-            <div class="dev-name">Windows 副机 B</div>
-            <div class="dev-meta">150% DPI · 无线扩展/远控</div>
+          <button class="dev-node active" type="button" data-dev="win">
+            <div class="dev-head"><span class="dev-icon">🪟</span><span class="dev-pill">ACTIVE</span></div>
+            <div class="dev-name">Windows x64</div>
+            <div class="dev-meta">Service+Worker · 会话管理</div>
           </button>
           <button class="dev-node" type="button" data-dev="mac">
             <div class="dev-head"><span class="dev-icon">🍎</span><span class="dev-pill">ONLINE</span></div>
-            <div class="dev-name">Apple Silicon Mac</div>
-            <div class="dev-meta">原生窗口 · Cmd 键位适配</div>
+            <div class="dev-name">macOS Silicon</div>
+            <div class="dev-meta">USB 串口共享 · 授权撤销</div>
           </button>
-          <button class="dev-node" type="button" data-dev="pad">
+          <button class="dev-node" type="button" data-dev="linux">
+            <div class="dev-head"><span class="dev-icon">🐧</span><span class="dev-pill">ONLINE</span></div>
+            <div class="dev-name">Linux x86_64</div>
+            <div class="dev-meta">桌面客户端 · 托盘 · 串口</div>
+          </button>
+          <button class="dev-node" type="button" data-dev="phone">
             <div class="dev-head"><span class="dev-icon">📱</span><span class="dev-pill">ONLINE</span></div>
-            <div class="dev-name">Android 平板</div>
-            <div class="dev-meta">触控板 · 多指手势 · 数位笔</div>
+            <div class="dev-name">Android 手机</div>
+            <div class="dev-meta">USB 直连 · 蓝牙触控板</div>
+          </button>
+          <button class="dev-node" type="button" data-dev="hd">
+            <div class="dev-head"><span class="dev-icon">📲</span><span class="dev-pill">ONLINE</span></div>
+            <div class="dev-name">Android HD</div>
+            <div class="dev-meta">侧边导航 · 多列布局</div>
           </button>
         </div>
         <div class="stage-status">
-          <span id="stageHint">当前焦点：Windows 主机 A — 鼠标可随时滑过边缘进入其他设备</span>
+          <span id="stageHint">当前焦点：Windows x64 — Service + Worker 会话分离与输入重试已就绪</span>
           <span>
             <span data-lang="zh">紧急收回键鼠：</span><span data-lang="en">Emergency Release: </span>
             <span class="kbd">Ctrl</span> + <span class="kbd">Alt</span> + <span class="kbd">F12</span>
@@ -339,50 +362,106 @@
       </div>
     </section>
 
+    <section id="whatsnew">
+      <div class="sec-head">
+        <div class="sec-kicker">WHAT'S NEW IN v0.1.0</div>
+        <h2 class="sec-title" data-lang="zh">v0.1.0 全平台更新一览</h2>
+        <h2 class="sec-title" data-lang="en">What's New Across All 5 Platforms</h2>
+        <p class="sec-desc" data-lang="zh">覆盖桌面端、移动端与硬件串口协同的一次重要里程碑</p>
+        <p class="sec-desc" data-lang="en">Major milestone spanning desktop, mobile, and cross-device USB serial sharing</p>
+      </div>
+
+      <table class="matrix-table">
+        <thead>
+          <tr>
+            <th><span data-lang="zh">平台</span><span data-lang="en">Platform</span></th>
+            <th><span data-lang="zh">v0.1.0 本次完成</span><span data-lang="en">Completed in v0.1.0</span></th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td class="matrix-plat">🍎 macOS</td>
+            <td class="matrix-desc">
+              <span data-lang="zh">USB 串口共享、远程读写、授权撤销</span>
+              <span data-lang="en">USB serial port sharing, remote UTF-8 read/write, instant authorization revoke</span>
+            </td>
+          </tr>
+          <tr>
+            <td class="matrix-plat">📱 Android 手机</td>
+            <td class="matrix-desc">
+              <span data-lang="zh">独立手机界面、USB 直连、蓝牙触控板</span>
+              <span data-lang="en">Dedicated phone UI, USB wired direct link, Bluetooth HID trackpad</span>
+            </td>
+          </tr>
+          <tr>
+            <td class="matrix-plat">📲 Android HD</td>
+            <td class="matrix-desc">
+              <span data-lang="zh">独立平板应用、侧边导航、多列布局</span>
+              <span data-lang="en">Dedicated tablet app (coexists with Phone), sidebar navigation, multi-column layout</span>
+            </td>
+          </tr>
+          <tr>
+            <td class="matrix-plat">🐧 Linux</td>
+            <td class="matrix-desc">
+              <span data-lang="zh">桌面客户端、后台服务、托盘、USB 串口共享</span>
+              <span data-lang="en">Desktop client, background service, system tray, USB serial port sharing (.deb &amp; .tar.gz)</span>
+            </td>
+          </tr>
+          <tr>
+            <td class="matrix-plat">🪟 Windows</td>
+            <td class="matrix-desc">
+              <span data-lang="zh">Service + Worker 分离、会话管理、输入重试</span>
+              <span data-lang="en">Service + Worker separation, Windows session management, resilient input retry</span>
+            </td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
     <section id="features">
       <div class="sec-head">
         <div class="sec-kicker">WHY TUNAKVM</div>
         <h2 class="sec-title" data-lang="zh">把多设备办公的繁琐，变成肌肉记忆</h2>
         <h2 class="sec-title" data-lang="en">Multi-Device Desk, Zero Friction</h2>
-        <p class="sec-desc" data-lang="zh">v0.0.3 对底层输入状态机、多 DPI 坐标映射与中央组网进行了彻底重构</p>
-        <p class="sec-desc" data-lang="en">Rebuilt input state machine, multi-DPI coordinate mapping, and central group networking in v0.0.3</p>
+        <p class="sec-desc" data-lang="zh">v0.1.0 进一步补齐跨机 USB 串口共享、手机/平板双端与 Linux/Windows 系统级能力</p>
+        <p class="sec-desc" data-lang="en">v0.1.0 expands TunaKVM with USB serial sharing, Phone &amp; HD Android apps, Linux desktop, and Windows service isolation</p>
       </div>
 
       <div class="grid-3">
         <div class="card">
           <div class="card-icon">🖱️</div>
-          <h3 data-lang="zh">边缘滑屏 + 防卡键状态机</h3>
-          <h3 data-lang="en">Edge Switching &amp; Stuck-Key Guard</h3>
-          <p data-lang="zh">鼠标移到屏幕边缘自动滑入另一台电脑；不同分辨率和 150% 高分屏都能精准落点。断连或按下 Ctrl+Alt+F12 瞬间释放全部按键与鼠标。</p>
-          <p data-lang="en">Glide across screen edges seamlessly across mixed DPI displays. Disconnecting or pressing Ctrl+Alt+F12 immediately releases all keys and cursor lock.</p>
+          <h3 data-lang="zh">边缘滑屏 + Service/Worker 输入重试</h3>
+          <h3 data-lang="en">Edge Switching &amp; Resilient Input</h3>
+          <p data-lang="zh">鼠标移到屏幕边缘自动滑入另一台电脑；Windows 端完成 Service + Worker 分离与会话管理，支持专用输入线程重试，按下 Ctrl+Alt+F12 瞬间释放全部按键。</p>
+          <p data-lang="en">Glide across screen edges seamlessly across mixed DPI displays. Windows adds Service + Worker separation, session management, and input retry with instant Ctrl+Alt+F12 recovery.</p>
+        </div>
+        <div class="card">
+          <div class="card-icon">🔌</div>
+          <h3 data-lang="zh">跨机 USB 串口共享（macOS / Linux）</h3>
+          <h3 data-lang="en">USB Serial Sharing (macOS / Linux)</h3>
+          <p data-lang="zh">通过已配对加密连接共享开发板或 USB 转串口设备，支持指定对端与波特率发起授权、应用内远程 UTF-8 读写，随时一键撤销授权。</p>
+          <p data-lang="en">Share local USB serial devices over encrypted QUIC links with per-peer authorization, remote UTF-8 read/write terminal, and one-click revocation.</p>
+        </div>
+        <div class="card">
+          <div class="card-icon">📱</div>
+          <h3 data-lang="zh">Android 手机 &amp; HD 平板双版本</h3>
+          <h3 data-lang="en">Android Phone &amp; HD Tablet</h3>
+          <p data-lang="zh">手机版独立界面支持 USB 有线直连与蓝牙 HID 触控板；Android HD 独立包名提供侧边导航与多列布局，两版可并存安装，同时支持压感手写笔与副屏。</p>
+          <p data-lang="en">Dedicated Phone app with USB direct link &amp; Bluetooth HID trackpad, plus standalone HD tablet app with sidebar navigation and multi-column workspace.</p>
+        </div>
+        <div class="card">
+          <div class="card-icon">🐧</div>
+          <h3 data-lang="zh">Linux 桌面客户端与系统托盘</h3>
+          <h3 data-lang="en">Linux Desktop &amp; System Tray</h3>
+          <p data-lang="zh">提供完整桌面界面、后台守护进程、系统托盘与 USB 串口共享，同步分发 Debian/Ubuntu .deb 安装包与通用 x86_64 压缩包。</p>
+          <p data-lang="en">Full Linux desktop app, background daemon, system tray integration, and USB serial sharing packaged as both .deb and .tar.gz.</p>
         </div>
         <div class="card">
           <div class="card-icon">🌐</div>
           <h3 data-lang="zh">中央组网 + 局域网直连</h3>
           <h3 data-lang="en">Central Group + Direct LAN</h3>
-          <p data-lang="zh">填好自建服务器地址和组密钥，所有设备自动上线互认。平时数据走局域网高速直连，跨网段时自动通过中继兜底，断网重连不用重新配对。</p>
+          <p data-lang="zh">填好自建服务器地址和组密钥，所有设备自动上线互认。平时数据走局域网高速直连，跨网段时自动通过中继兜底，跨机剪贴板与文件流式互传。</p>
           <p data-lang="en">Join once with your server address and group secret. Devices discover each other automatically, stream over fast LAN when possible, and fall back to relay when needed.</p>
-        </div>
-        <div class="card">
-          <div class="card-icon">📺</div>
-          <h3 data-lang="zh">无线扩展屏 &amp; 远程画面</h3>
-          <h3 data-lang="en">Wireless Display &amp; Remote View</h3>
-          <p data-lang="zh">把闲置笔记本或安卓平板变成第二块屏幕，或直接全屏接管另一台主机，支持硬件编码低延迟传输。</p>
-          <p data-lang="en">Use a spare laptop or Android tablet as an extra display, or take over another PC in fullscreen with low-latency hardware encoding.</p>
-        </div>
-        <div class="card">
-          <div class="card-icon">📋</div>
-          <h3 data-lang="zh">跨机剪贴板 &amp; 文件互传</h3>
-          <h3 data-lang="en">Clipboard &amp; File Transfer</h3>
-          <p data-lang="zh">在这台电脑复制文字或截图，切到另一台直接粘贴；传输大文件走局域网流式拉取，不用借助聊天软件倒腾。</p>
-          <p data-lang="en">Copy text or screenshots on one computer and paste on another. Large files stream directly over your network without third-party clouds.</p>
-        </div>
-        <div class="card">
-          <div class="card-icon">📱</div>
-          <h3 data-lang="zh">安卓平板原生触控板</h3>
-          <h3 data-lang="en">Native Android Trackpad</h3>
-          <p data-lang="zh">单指移动、双指滚动与右键、三指四指手势，贴近笔记本触控板手感；支持压感手写笔与屏幕批注。</p>
-          <p data-lang="en">Smooth single-finger cursor, two-finger scroll &amp; right-click, multi-finger gestures, plus stylus pressure and screen annotation.</p>
         </div>
         <div class="card">
           <div class="card-icon">🔐</div>
@@ -405,7 +484,7 @@
 
     <section id="downloads">
       <div class="sec-head">
-        <div class="sec-kicker">DOWNLOAD v0.0.3</div>
+        <div class="sec-kicker">DOWNLOAD v0.1.0</div>
         <h2 class="sec-title" data-lang="zh">全平台安装包直达</h2>
         <h2 class="sec-title" data-lang="en">Download for Your Platform</h2>
         <p class="sec-desc" data-lang="zh">所有构建产物均附带 SHA256SUMS.txt 校验文件</p>
@@ -413,45 +492,69 @@
       </div>
 
       <div class="dl-grid">
-        <a class="dl-card" href="https://github.com/RiSASic/TunaKVM/releases/download/v0.0.3/TunaKVM-Windows-x64-v0.0.3.zip">
+        <a class="dl-card" href="https://github.com/RiSASic/TunaKVM/releases/download/v0.1.0/TunaKVM-Windows-x64-v0.1.0.zip">
           <div>
             <div class="dl-os">🪟 Windows (x64)</div>
-            <div class="dl-file">TunaKVM-Windows-x64-v0.0.3.zip</div>
+            <div class="dl-file">TunaKVM-Windows-x64-v0.1.0.zip</div>
           </div>
-          <div class="dl-cta" data-lang="zh">下载便携包 →</div>
+          <div class="dl-cta" data-lang="zh">Service+Worker 便携包 →</div>
           <div class="dl-cta" data-lang="en">Download ZIP →</div>
         </a>
-        <a class="dl-card" href="https://github.com/RiSASic/TunaKVM/releases/download/v0.0.3/TunaKVM-macOS-AppleSilicon-v0.0.3.dmg">
+        <a class="dl-card" href="https://github.com/RiSASic/TunaKVM/releases/download/v0.1.0/TunaKVM-macOS-AppleSilicon-v0.1.0.dmg">
           <div>
             <div class="dl-os">🍎 macOS (Apple Silicon)</div>
-            <div class="dl-file">TunaKVM-macOS-AppleSilicon-v0.0.3.dmg</div>
+            <div class="dl-file">TunaKVM-macOS-AppleSilicon-v0.1.0.dmg</div>
           </div>
           <div class="dl-cta" data-lang="zh">下载 DMG →</div>
           <div class="dl-cta" data-lang="en">Download DMG →</div>
         </a>
-        <a class="dl-card" href="https://github.com/RiSASic/TunaKVM/releases/download/v0.0.3/TunaKVM-Linux-x86_64-v0.0.3.tar.gz">
+        <a class="dl-card" href="https://github.com/RiSASic/TunaKVM/releases/download/v0.1.0/TunaKVM-Android-Phone-v0.1.0.apk">
           <div>
-            <div class="dl-os">🐧 Linux (x86_64)</div>
-            <div class="dl-file">TunaKVM-Linux-x86_64-v0.0.3.tar.gz</div>
+            <div class="dl-os">📱 Android 手机</div>
+            <div class="dl-file">TunaKVM-Android-Phone-v0.1.0.apk</div>
           </div>
-          <div class="dl-cta" data-lang="zh">下载压缩包 →</div>
+          <div class="dl-cta" data-lang="zh">下载手机版 APK →</div>
+          <div class="dl-cta" data-lang="en">Download Phone APK →</div>
+        </a>
+        <a class="dl-card" href="https://github.com/RiSASic/TunaKVM/releases/download/v0.1.0/TunaKVM-Android-HD-v0.1.0.apk">
+          <div>
+            <div class="dl-os">📲 Android HD 平板</div>
+            <div class="dl-file">TunaKVM-Android-HD-v0.1.0.apk</div>
+          </div>
+          <div class="dl-cta" data-lang="zh">下载平板版 APK →</div>
+          <div class="dl-cta" data-lang="en">Download HD Tablet APK →</div>
+        </a>
+        <a class="dl-card" href="https://github.com/RiSASic/TunaKVM/releases/download/v0.1.0/TunaKVM-Linux-amd64-v0.1.0.deb">
+          <div>
+            <div class="dl-os">🐧 Linux (Debian/Ubuntu)</div>
+            <div class="dl-file">TunaKVM-Linux-amd64-v0.1.0.deb</div>
+          </div>
+          <div class="dl-cta" data-lang="zh">下载 .deb 安装包 →</div>
+          <div class="dl-cta" data-lang="en">Download .deb →</div>
+        </a>
+        <a class="dl-card" href="https://github.com/RiSASic/TunaKVM/releases/download/v0.1.0/TunaKVM-Linux-x86_64-v0.1.0.tar.gz">
+          <div>
+            <div class="dl-os">🐧 Linux (通用 x86_64)</div>
+            <div class="dl-file">TunaKVM-Linux-x86_64-v0.1.0.tar.gz</div>
+          </div>
+          <div class="dl-cta" data-lang="zh">下载 tar.gz 压缩包 →</div>
           <div class="dl-cta" data-lang="en">Download tar.gz →</div>
         </a>
-        <a class="dl-card" href="https://github.com/RiSASic/TunaKVM/releases/download/v0.0.3/TunaKVM-Android-v0.0.3.apk">
-          <div>
-            <div class="dl-os">🤖 Android</div>
-            <div class="dl-file">TunaKVM-Android-v0.0.3.apk</div>
-          </div>
-          <div class="dl-cta" data-lang="zh">下载 APK →</div>
-          <div class="dl-cta" data-lang="en">Download APK →</div>
-        </a>
-        <a class="dl-card" href="https://github.com/RiSASic/TunaKVM/releases/download/v0.0.3/TunaKVM-Server-Deploy-v0.0.3.tar.gz">
+        <a class="dl-card" href="https://github.com/RiSASic/TunaKVM/releases/download/v0.1.0/TunaKVM-Server-Deploy-v0.1.0.tar.gz">
           <div>
             <div class="dl-os">☁️ 中央组网服务器</div>
-            <div class="dl-file">TunaKVM-Server-Deploy-v0.0.3.tar.gz</div>
+            <div class="dl-file">TunaKVM-Server-Deploy-v0.1.0.tar.gz</div>
           </div>
           <div class="dl-cta" data-lang="zh">下载一键部署包 →</div>
           <div class="dl-cta" data-lang="en">Download Server Bundle →</div>
+        </a>
+        <a class="dl-card" href="https://github.com/RiSASic/TunaKVM/releases/download/v0.1.0/SHA256SUMS.txt">
+          <div>
+            <div class="dl-os">✅ 校验文件</div>
+            <div class="dl-file">SHA256SUMS.txt</div>
+          </div>
+          <div class="dl-cta" data-lang="zh">查看 SHA-256 校验 →</div>
+          <div class="dl-cta" data-lang="en">View Checksums →</div>
         </a>
       </div>
     </section>
@@ -481,10 +584,10 @@
         </div>
         <div class="code-block">
           <button class="copy-btn" type="button" id="copyDeploy">复制</button>
-          <pre id="deployCmd">tar -xzf TunaKVM-Server-Deploy-v0.0.3.tar.gz
-cd TunaKVM-Server-Deploy-v0.0.3
-sudo bash deploy_tunakvm_server.sh \
-  --group-secret "你的设备组密钥"</pre>
+          <pre id="deployCmd">tar -xzf TunaKVM-Server-Deploy-v0.1.0.tar.gz
+cd TunaKVM-Server-Deploy-v0.1.0
+bash deploy_tunakvm_server.sh \
+  --group-name MyGroup --systemd user</pre>
         </div>
       </div>
     </section>
@@ -492,10 +595,10 @@ sudo bash deploy_tunakvm_server.sh \
 
   <footer>
     <div class="container footer-inner">
-      <div>TunaKVM v0.0.3 · MIT License · Made by <a href="https://github.com/RiSASic" target="_blank" rel="noopener">RiSASic</a></div>
+      <div>TunaKVM v0.1.0 · MIT License · Made by <a href="https://github.com/RiSASic" target="_blank" rel="noopener">RiSASic</a></div>
       <div class="footer-links">
         <a href="https://github.com/RiSASic/TunaKVM" target="_blank" rel="noopener">GitHub</a>
-        <a href="https://github.com/RiSASic/TunaKVM/releases/tag/v0.0.3" target="_blank" rel="noopener">Releases</a>
+        <a href="https://github.com/RiSASic/TunaKVM/releases/tag/v0.1.0" target="_blank" rel="noopener">Releases</a>
         <a href="https://risasic.github.io/eva-time/">EVA-Time</a>
         <a href="https://risasic.github.io/dsh-webdemo-chatds/">WebChat</a>
         <a href="https://risasic.github.io/dsh-plugin-magi/">MAGI</a>
@@ -511,14 +614,15 @@ sudo bash deploy_tunakvm_server.sh \
     langBtn.addEventListener('click', () => document.body.classList.toggle('lang-en'));
 
     const hints = {
-      win1: { zh: '当前焦点：Windows 主机 A — 鼠标可随时滑过边缘进入其他设备', en: 'Focus: Windows Host A — glide cursor past edge to switch' },
-      win2: { zh: '当前焦点：Windows 副机 B — 150% DPI 坐标已自动校准，支持无线扩展屏', en: 'Focus: Windows Peer B — 150% DPI calibrated, wireless display ready' },
-      mac:  { zh: '当前焦点：Apple Silicon Mac — 原生窗口焦点与快捷键映射已接管', en: 'Focus: Apple Silicon Mac — native window focus & shortcuts active' },
-      pad:  { zh: '当前焦点：Android 平板 — 触控板手势、压感笔与副屏流实时同步', en: 'Focus: Android Tablet — trackpad gestures, stylus & display stream active' }
+      win:   { zh: '当前焦点：Windows x64 — Service + Worker 会话分离与输入重试已就绪', en: 'Focus: Windows x64 — Service + Worker session isolation & input retry ready' },
+      mac:   { zh: '当前焦点：macOS Apple Silicon — 支持 USB 串口共享、远程读写与一键撤销授权', en: 'Focus: macOS Apple Silicon — USB serial sharing, remote R/W & instant revoke' },
+      linux: { zh: '当前焦点：Linux x86_64 — 桌面客户端、后台服务、托盘与 USB 串口共享在线', en: 'Focus: Linux x86_64 — desktop client, background daemon, tray & USB serial online' },
+      phone: { zh: '当前焦点：Android 手机 — 独立手机界面，支持 USB 直连与蓝牙 HID 触控板', en: 'Focus: Android Phone — dedicated phone UI with USB direct link & Bluetooth trackpad' },
+      hd:    { zh: '当前焦点：Android HD — 独立平板应用，侧边导航与多列布局实时协同', en: 'Focus: Android HD — standalone tablet app with sidebar nav & multi-column workspace' }
     };
     const nodes = document.querySelectorAll('.dev-node');
     const hintEl = document.getElementById('stageHint');
-    let currentDev = 'win1';
+    let currentDev = 'win';
     function renderHint() {
       const en = document.body.classList.contains('lang-en');
       hintEl.textContent = hints[currentDev][en ? 'en' : 'zh'];

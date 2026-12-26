@@ -52,13 +52,13 @@ class TunaKvmAccessibilityService : AccessibilityService() {
             }
         }
         super.onServiceConnected()
-        instance = this
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
         val dm = resources.displayMetrics
         screenW = dm.widthPixels.toFloat().coerceAtLeast(320f)
         screenH = dm.heightPixels.toFloat().coerceAtLeast(320f)
         cursorX = screenW / 2f
         cursorY = screenH / 2f
+        instance = this
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
@@ -68,10 +68,26 @@ class TunaKvmAccessibilityService : AccessibilityService() {
     }
     override fun onInterrupt() { hideCursor() }
 
+    override fun onUnbind(intent: android.content.Intent?): Boolean {
+        disconnect()
+        return super.onUnbind(intent)
+    }
+
     override fun onDestroy() {
-        hideCursor()
-        if (instance === this) instance = null
+        disconnect()
         super.onDestroy()
+    }
+
+    private fun disconnect() {
+        hideCursor()
+        mainHandler.removeCallbacksAndMessages(null)
+        pending.clear()
+        busy = false
+        if (instance === this) {
+            instance = null
+            if (EntityControlManager.enabled) EntityControlManager.stop(this, false)
+            if (MediaBridgeManager.isAnyActive()) MediaBridgeManager.stopAll(this)
+        }
     }
 
     val cursorReady get() = cursorVisible && cursorView?.parent != null
@@ -317,6 +333,7 @@ class TunaKvmAccessibilityService : AccessibilityService() {
     }
 
     private fun finishGesture(success: Boolean) {
+        if (instance !== this) return
         busy = false
         if (!success) {
             pending.clear()

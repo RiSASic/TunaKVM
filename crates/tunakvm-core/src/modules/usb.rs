@@ -21,6 +21,7 @@ struct Imported {
     tunnel: tokio::task::JoinHandle<()>,
 }
 pub struct UsbState {
+    pub(crate) serial: Arc<Mutex<super::serial::Serial>>,
     pub tunnels: Arc<tokio::sync::Semaphore>,
     pub service: OnceLock<Arc<dyn UsbService>>,
     pub permissions: Mutex<BTreeMap<String, bool>>,
@@ -32,6 +33,7 @@ pub struct UsbState {
 impl Default for UsbState {
     fn default() -> Self {
         Self {
+            serial: Default::default(),
             tunnels: Arc::new(tokio::sync::Semaphore::new(4)),
             service: OnceLock::new(),
             permissions: Mutex::new(BTreeMap::new()),
@@ -63,6 +65,7 @@ impl UsbState {
 }
 impl App {
     pub async fn usb_rpc(self: &Arc<Self>, method: &str, p: Value) -> Result<Value> {
+        if method.starts_with("usb.serial.") {return self.serial_rpc(method,p);}
         match method {
             "usb.status" => Ok(self.usb.status()),
             "usb.list" => {
@@ -72,6 +75,12 @@ impl App {
                     include_system: bool,
                 }
                 let options: List = serde_json::from_value(p)?;
+                #[cfg(unix)]
+                if self.usb.service.get().is_none() {
+                    let ports = self.serial_rpc("usb.serial.ports", json!({}))?;
+                    return Ok(json!({"devices":[],"state":self.usb.status(),
+                        "environment":{"usb_ip":false,"serial_ports":ports,"serial_bridge":true}}));
+                }
                 let devices: Vec<_> = self
                     .usb
                     .devices()

@@ -180,8 +180,16 @@ struct State {
     last_release_us: Option<u128>,
     last_heartbeat_release_ms: Option<u128>,
     last_disconnect_error: String,
+    secure_rejections: HashMap<String, Instant>,
 }
 impl State {
+    fn secure_rejected(&self, peer: &str) -> bool {
+        self.secure_rejections.get(peer).is_some_and(|at| at.elapsed() < Duration::from_secs(4))
+    }
+    fn note_secure_rejection(&mut self, peer: &str) {
+        self.secure_rejections.retain(|_, at| at.elapsed() < Duration::from_secs(4));
+        self.secure_rejections.insert(peer.to_owned(), Instant::now());
+    }
     fn receiving_valid(&self, peer:&str, epoch:u64, generation:u64)->bool {
         self.generation==generation &&
             self.peers.get(peer).is_some_and(|p|p.receive_epoch==Some(epoch)) &&
@@ -208,6 +216,7 @@ pub struct App {
     pub(crate) server: crate::server_client::Server,
     pub video: crate::modules::video::VideoState,
     pub scene: crate::modules::scene::SceneState,
+    entries: crate::modules::entry::Entries,
     pub peer_edges: Mutex<std::collections::BTreeMap<String, String>>,
     pub topology_transaction: tokio::sync::Mutex<()>,
     pub usb: crate::modules::usb::UsbState,
@@ -266,6 +275,7 @@ impl App {
             active_dialers: Mutex::new(std::collections::HashSet::new()),
             node_id: id,
             platform: p,
+            entries: crate::modules::entry::Entries::load(&c.identity_dir),
             peer_edges: Mutex::new(c.peer_edges.clone()),
             topology_transaction: tokio::sync::Mutex::new(()),
             config: c,
@@ -282,6 +292,7 @@ impl App {
                 last_release_us: None,
                 last_heartbeat_release_ms: None,
                 last_disconnect_error: String::new(),
+                secure_rejections: HashMap::new(),
             }),
             auto_edge_switch: AtomicBool::new(true),
             stopping: AtomicBool::new(false),
@@ -916,7 +927,14 @@ impl App {
     }
 
     pub fn switch(&self, target: &str) -> Result<()> {
+        self.switch_at(target, None)
+    }
+    fn switch_at(&self, target: &str, crossing: Option<(&str, f64)>) -> Result<()> {
         let mut s = self.state.lock().unwrap();
+        if target != "local" {
+            anyhow::ensure!(!s.secure_rejected(target), "对端正在使用 Windows 安全桌面，请在对端解锁后重试");
+            anyhow::ensure!(self.platform.sharing_ready(), "local input unavailable");
+        }
         self.release_locked(&mut s, "focus_switch", true)?;
         if target == "local" {
             return Ok(());
@@ -935,6 +953,14 @@ impl App {
             tracing::warn!(event="input_refused",target,reason="missing input_control_ack or input sink role");
             bail!("target lacks input_control_ack or input sink role; exclusive control refused");
         }
+        let selected = self.entries.selected(target);
+        let placement = if crossing.is_some() || selected.is_some() {
+            crate::modules::entry::resolve(&p.topology, selected.as_deref())?.map(|rect| {
+                let side = self.peer_edge(target);
+                let (edge, fraction) = crossing.unwrap_or((&side, 0.5));
+                crate::modules::mode::edge_point(rect, edge, fraction, true)
+            })
+        } else { None };
         let mut lease = Lease::new(Instant::now());
         let seq = lease.probe(Instant::now()).context("input lease expired")?;
         p.sender
@@ -944,7 +970,12 @@ impl App {
                 return_edge: Some(crate::modules::mode::opposite(&self.peer_edge(target)).into()),
             })
             .context("focus queue full")?;
-        let queued = p.sender.try_send(Control::InputProbe { epoch, seq });
+        let queued = p.sender.try_send(Control::InputProbe { epoch, seq }).and_then(|_| {
+            match placement {
+                Some((x,y)) => p.sender.try_send(Control::Place { epoch, x, y }),
+                None => Ok(()),
+            }
+        });
         self.platform.prepare_capture();
         s.pending_focus = Some((target.into(), epoch));
         s.generation = self.platform.input_generation();
@@ -1122,10 +1153,12 @@ impl App {
         let peers = live_ids.into_iter().map(|(id,p)| json!({
             "id":id, "device_name":self.server_device_name(id), "connected":true, "quic_connected":true,
             "input_focused":s.owns_input(id) && s.pending_focus.is_none(),
-            "input_control_ack":p.capabilities.features.input_control_ack,"input_sink":p.accepts_input(),
+            "input_control_ack":p.capabilities.features.input_control_ack,"input_sink":p.accepts_input() && !s.secure_rejected(id),
             "video_active":self.video.active.lock().unwrap().values().any(|a| &a.peer == id),
             "address":p.connection.remote_address(),"rtt_ms":p.connection.rtt().as_secs_f64()*1000.,"connected_ms":p.connected_at.elapsed().as_millis()})).collect::<Vec<_>>();
         let mut value = json!({"node_id":self.node_id,"listen":self.config.listen,"listening":!self.stopping.load(Ordering::SeqCst),"controlled_by":s.peers.iter().find(|(_,p)|p.live() && p.receive_epoch.is_some()).map(|(id,_)|id),"online":!peers.is_empty(),"peers":peers,"focus":s.focus.as_ref().map(|x|x.0.as_str()).unwrap_or("local"),"sent_keys":s.sent.count(),"last_release":s.last_release,"last_disconnect_error":s.last_disconnect_error,"disconnect_release_us":s.last_release_us,"last_heartbeat_release_ms":s.last_heartbeat_release_ms,"last_reconnect_gap_ms":s.last_gap_ms,"input":self.platform.status(),"working_set_bytes":self.platform.memory_bytes()?,"test_rpc":self.test_rpc});
+        value["secure_desktop_peers"] = json!(s.secure_rejections.keys()
+            .filter(|id| s.secure_rejected(id)).collect::<Vec<_>>());
         value["pending_focus"] = json!(s.pending_focus.as_ref().map(|(id,_)|id));
         drop(s);
         value["auto_edge_switch"] = json!(self.auto_edge_switch.load(Ordering::Relaxed));
@@ -1144,7 +1177,7 @@ impl App {
     pub fn topology(&self) -> Result<Value> {
         let s = self.state.lock().unwrap();
         Ok(
-            json!({"local":{"node_id":self.node_id,"monitors":self.platform.topology()?},"peers":s.peers.iter().map(|(id,p)|json!({"node_id":id,"monitors":p.topology,"edge":self.peer_edge(id)})).collect::<Vec<_>>()}),
+            json!({"local":{"node_id":self.node_id,"monitors":self.platform.topology()?},"peers":s.peers.iter().map(|(id,p)|json!({"node_id":id,"monitors":p.topology,"edge":self.peer_edge(id),"entry_monitor":self.entries.selected(id)})).collect::<Vec<_>>()}),
         )
     }
     pub async fn events(self: Arc<Self>, mut rx: mpsc::Receiver<DesktopEvent>) {
@@ -1212,35 +1245,11 @@ impl App {
                                 let s = self.state.lock().unwrap();
                                 s.peers
                                     .iter()
-                                    .find(|(id, p)| p.accepts_input() && self.peer_edge(id) == side)
+                                    .find(|(id, p)| p.accepts_input() && !s.secure_rejected(id) && self.peer_edge(id) == side)
                                     .map(|(id, _)| id.clone())
                             };
                             if let Some(t) = target {
-                                self.switch(&t)?;
-                                let s = self.state.lock().unwrap();
-                                let Some((_, epoch)) = s.focus.as_ref().or(s.pending_focus.as_ref()).filter(|(id, _)| id == &t)
-                                else {
-                                    return Ok(());
-                                };
-                                if let Some(peer) = s.peers.get(&t) {
-                                    // 优先定位主屏，其次回退首屏；即使拓扑尚未同步完成，也不撤销已建立的焦点租约。
-                                    if let Some(m) = peer
-                                        .topology
-                                        .iter()
-                                        .find(|m| m.primary)
-                                        .or_else(|| peer.topology.first())
-                                    {
-                                        let (x, y) = crate::modules::mode::edge_point(
-                                            m.rect, &side, fraction, true,
-                                        );
-                                        let _ = peer.sender.try_send(Control::Place {
-                                            epoch: *epoch,
-                                            x,
-                                            y,
-                                        });
-                                    }
-                                }
-                                Ok(())
+                                self.switch_at(&t, Some((&side, fraction)))
                             } else {
                                 Ok(())
                             }
@@ -1254,6 +1263,10 @@ impl App {
         }
     }
     pub async fn network(self: Arc<Self>, endpoint: quinn::Endpoint) {
+        while !self.platform.sharing_ready() {
+            if self.stopping.load(Ordering::Acquire) { return; }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
         tokio::spawn(self.clone().server_loop());
         for peer in self
             .config
@@ -1286,6 +1299,10 @@ impl App {
         connection: quinn::Connection,
         outbound: bool,
     ) -> Result<()> {
+        if !self.platform.sharing_ready() {
+            connection.close(3u32.into(), b"desktop permission required");
+            bail!("desktop permission required");
+        }
         let peer = peer_fingerprint(&connection)?;
         if !self.is_trusted_peer(&peer) {
             connection.close(2u32.into(), b"untrusted certificate");
@@ -1380,6 +1397,7 @@ impl App {
             if let Some(at) = s.last_disconnect {
                 s.last_gap_ms = Some(at.elapsed().as_millis());
             }
+            s.secure_rejections.remove(&peer);
             s.peers.insert(
                 peer.clone(),
                 PeerState {
@@ -1472,6 +1490,8 @@ impl App {
                 read_app.received(&read_peer, token, frame)?;
             }
         };
+        let desktop = self.platform.clone();
+        let transport = connection.clone();
         let write_loop = async move {
             let mut beat = tokio::time::interval(Duration::from_millis(500));
             let mut seq = 0;
@@ -1480,6 +1500,12 @@ impl App {
                     biased;
                     Some(frame) = revokes.recv() => write_frame(&mut writer,&frame).await?,
                     _ = beat.tick() => {
+                        if !desktop.sharing_ready() {
+                            if desktop.secure_desktop_active() {
+                                transport.close(3u32.into(), b"secure desktop");
+                            }
+                            bail!("desktop permission lost");
+                        }
                         seq += 1;
                         write_frame(&mut writer, &Control::Heartbeat { seq }).await?;
                     },
@@ -1562,8 +1588,13 @@ impl App {
                 .get(&peer)
                 .is_some_and(|p| p.session_token == token);
             if is_current {
+                let secure = matches!(connection.close_reason(),
+                    Some(quinn::ConnectionError::ApplicationClosed(ref reason))
+                    if reason.reason.as_ref() == b"secure desktop");
+                if secure { s.note_secure_rejection(&peer); }
                 if s.owns_input(&peer) {
-                    let _ = self.release_locked(&mut s, "disconnected", false);
+                    let reason = if secure { "secure_desktop_active" } else { "disconnected" };
+                    let _ = self.release_locked(&mut s, reason, false);
                 }
                 self.audio.reset(&peer);
                 s.peers.remove(&peer);
@@ -1873,6 +1904,7 @@ impl App {
                     .is_some_and(|(id, current)| id == peer && epoch == Some(*current))
                     || (epoch.is_none() && p.receive_epoch.is_some())
                 {
+                    if secure_desktop_active { s.note_secure_rejection(peer); }
                     self.release_locked(s, if secure_desktop_active {"secure_desktop_active"} else {"remote_release"}, false)?;
                 }
             }
@@ -2074,6 +2106,13 @@ impl App {
         params: Value,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value>> + Send + 'a>> {
         Box::pin(async move {
+            if !matches!(method, "permissions.get" | "status" | "node.status" | "release"
+                | "stop" | "emergency" | "usb.serial.stop" | "clipboard.cancel" | "display.stream.stop"
+                | "display.destroy" | "group.server.disconnect")
+                && !self.platform.sharing_ready()
+            {
+                bail!("desktop permission required");
+            }
             if matches!(
                 method,
                 "display.enumerate"
@@ -2116,9 +2155,17 @@ impl App {
                 return tokio::task::spawn_blocking(move || app.audio_rpc(&method, params)).await?;
             }
             match method {
-                "permissions.get" => Ok(
-                    json!({"platform":std::env::consts::OS,"system":self.platform.system_permissions(),"input":self.platform.status(),"video":self.video.service.get().and_then(|v|v.readiness().ok())}),
-                ),
+                "permissions.get" => {
+                    let system = self.platform.system_permissions();
+                    let input = self.platform.status();
+                    let secure = self.platform.secure_desktop_active();
+                    let ready = self.platform.sharing_ready() && !secure && !input.uipi_blocked
+                        && !input.emergency_latched && (!cfg!(target_os="macos")
+                            || system.as_ref().is_some_and(|v| v["input_ready"] == true));
+                    Ok(json!({"platform":std::env::consts::OS,"secure_desktop_active":secure,
+                        "sharing_ready":ready,"system":system,"input":input,
+                        "video":self.video.service.get().and_then(|v|v.readiness().ok())}))
+                }
                 "keyboard.mapping.get" => Ok(json!({"mode":*self.key_mapping.lock().unwrap()})),
                 "keyboard.mapping.set" => {
                     let mapping: tunakvm_protocol::input::KeyMapping =
@@ -2469,6 +2516,21 @@ impl App {
                     json!({"mode":self.mode_status(),"driver":self.video.service.get().context("video disabled")?.readiness()?}),
                 ),
                 "topology" => self.topology(),
+                "topology.set_entry_monitor" => {
+                    let peer = params["peer_id"].as_str().context("missing peer")?.to_owned();
+                    let name: Option<String> = serde_json::from_value(
+                        params.get("monitor").context("missing monitor")?.clone())?;
+                    {
+                        let state = self.state.lock().unwrap();
+                        let p = state.peers.get(&peer).filter(|p| p.live()).context("peer offline")?;
+                        crate::modules::entry::resolve(&p.topology, name.as_deref())?;
+                    }
+                    let app = self.clone();
+                    tokio::task::spawn_blocking(move || {
+                        app.entries.save(&app.config.identity_dir, &peer, name)
+                    }).await??;
+                    self.topology()
+                }
                 "topology.set_peer_edge" => self.set_peer_edge(params).await,
                 "topology.peer_edge" => self.apply_peer_edge(params),
                 "switch" => {
@@ -2545,6 +2607,8 @@ impl App {
 #[cfg(test)]
 mod reconnect_stability_tests {
     mod input_smoke { include!("input_smoke.rs"); }
+    #[cfg(target_os="linux")]
+    mod serial_smoke { include!("serial_smoke.rs"); }
     mod server_smoke {
         include!("server_smoke.rs");
     }
@@ -2554,6 +2618,8 @@ mod reconnect_stability_tests {
 
     #[derive(Default)]
     struct DummyDesktop {
+        second_screen: AtomicBool,
+        denied: AtomicBool,
         forwarding: AtomicBool,
         fail_inject: AtomicBool,
         packets: Mutex<Vec<Packet>>,
@@ -2561,6 +2627,7 @@ mod reconnect_stability_tests {
         cursor: Mutex<(i32, i32)>,
     }
     impl Desktop for DummyDesktop {
+        fn sharing_ready(&self) -> bool { !self.denied.load(Ordering::Acquire) }
         fn set_edges(&self, edges: Vec<String>) -> Result<()> {
             *self.edges.lock().unwrap() = edges;
             Ok(())
@@ -2584,14 +2651,19 @@ mod reconnect_stability_tests {
             Ok(())
         }
         fn topology(&self) -> Result<Vec<Monitor>> {
-            Ok(vec![Monitor {
+            let mut monitors = vec![Monitor {
                 name: "DISPLAY1".into(),
                 rect: [0, 0, 1920, 1080],
                 physical: [1920, 1080],
                 dpi: [96, 96],
                 primary: true,
                 refresh_hz: 60,
-            }])
+            }];
+            if self.second_screen.load(Ordering::Acquire) {
+                monitors.push(Monitor { name:"DISPLAY5".into(), rect:[1920,0,3360,2560],
+                    primary:false, physical:[1440,2560], dpi:[120,120], refresh_hz:120 });
+            }
+            Ok(monitors)
         }
         fn status(&self) -> DesktopStatus {
             DesktopStatus {
@@ -2678,6 +2750,12 @@ mod reconnect_stability_tests {
         };
         let (x, dx, tx) = make(&a, &b, true)?;
         let (y, dy, ty) = make(&b, &a, false)?;
+        dy.second_screen.store(true, Ordering::Release);
+        dx.denied.store(true, Ordering::Release);
+        assert_eq!(x.rpc("permissions.get", json!({})).await?["sharing_ready"], false);
+        assert!(x.rpc("input.set_auto_edge", json!({"enabled":false})).await.is_err());
+        x.rpc("release", json!({})).await?;
+        dx.denied.store(false, Ordering::Release);
         assert_eq!(x.status()?["auto_edge_switch"], true);
         assert!(x.rpc("input.set_auto_edge", json!({"enabled":1})).await.is_err());
         x.attach_endpoint_identity(ea.clone(), a, ak);
@@ -2699,14 +2777,51 @@ mod reconnect_stability_tests {
         for (side, back, explicit) in [("right","left",false),("left","right",false),("top","bottom",false),("bottom","top",false),("right","top",true)] {
             x.peer_edges.lock().unwrap().insert(y.node_id.clone(),side.into());
             if explicit { y.peer_edges.lock().unwrap().insert(x.node_id.clone(),back.into()); }
-            tx.send(DesktopEvent::Edge { side:side.into(), fraction:0.5 }).await?;
+            tx.send(DesktopEvent::NativeEdge { generation:dx.input_generation(), returning:false, side:side.into(), fraction:0.5 }).await?;
             let entry = crate::modules::mode::edge_point([0,0,1920,1080],side,0.5,true);
             wait_until(|| dx.forwarding.load(Ordering::SeqCst) && *dy.cursor.lock().unwrap()==entry && dy.edges.lock().unwrap().as_slice()==[back]).await?;
             assert!(dx.forwarding.load(Ordering::SeqCst));
-            ty.send(DesktopEvent::Edge { side:back.into(), fraction:0.5 }).await?;
+            ty.send(DesktopEvent::NativeEdge { generation:dy.input_generation(), returning:true, side:back.into(), fraction:0.5 }).await?;
             wait_until(|| x.focus_target()=="local").await?;
             assert_eq!(*dx.cursor.lock().unwrap(),crate::modules::mode::edge_point([0,0,1920,1080],side,0.5,false));
         }
+        x.peer_edges.lock().unwrap().insert(y.node_id.clone(),"top".into());
+        y.peer_edges.lock().unwrap().insert(x.node_id.clone(),"bottom".into());
+        let set = |monitor: Value| x.rpc("topology.set_entry_monitor",
+            json!({"peer_id":y.node_id, "monitor":monitor}));
+        let saved = set(json!("DISPLAY5")).await?;
+        assert_eq!(saved["peers"][0]["entry_monitor"], "DISPLAY5");
+        assert!(set(json!("disconnected")).await.is_err());
+        tx.send(DesktopEvent::NativeEdge { generation:dx.input_generation(), returning:false,
+            side:"top".into(), fraction:0.5 }).await?;
+        wait_until(|| dx.forwarding.load(Ordering::SeqCst) && *dy.cursor.lock().unwrap()==(2639,2551)).await?;
+        ty.send(DesktopEvent::NativeEdge { generation:dy.input_generation(), returning:true,
+            side:"bottom".into(), fraction:0.5 }).await?;
+        wait_until(|| x.focus_target()=="local").await?;
+        assert!(set(Value::Null).await?["peers"][0]["entry_monitor"].is_null());
+        // A lock may race either the ACK or active control. Ignore stale denials.
+        for granted in [false, true] {
+            x.switch(&y.node_id)?;
+            if granted { wait_until(|| x.focus_target()==y.node_id).await?; }
+            let (token, epoch) = {
+                let s=x.state.lock().unwrap();
+                (s.peers[&y.node_id].session_token, s.lease_epoch)
+            };
+            let deny = |epoch| x.received(&y.node_id,token,Control::ForceReleaseAllKeys {
+                epoch:Some(epoch), secure_desktop_active:true,
+            });
+            deny(epoch-1)?;
+            assert!(!x.state.lock().unwrap().secure_rejected(&y.node_id));
+            deny(epoch)?;
+            assert_eq!(x.focus_target(),"local");
+            assert!(!dx.forwarding.load(Ordering::SeqCst));
+            assert_eq!(x.status()?["peers"][0]["input_sink"],false);
+            assert!(x.switch(&y.node_id).is_err());
+            x.state.lock().unwrap().secure_rejections.insert(y.node_id.clone(),
+                Instant::now()-Duration::from_secs(5));
+        }
+        dx.denied.store(true, Ordering::Release);
+        wait_until(|| !x.is_peer_connected(&y.node_id) && !y.is_peer_connected(&x.node_id)).await?;
         ea.close(0u32.into(), b"done");
         eb.close(0u32.into(), b"done");
         std::fs::remove_dir_all(dir)?;
