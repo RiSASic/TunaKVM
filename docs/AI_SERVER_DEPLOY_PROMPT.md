@@ -7,11 +7,11 @@
 ## 直接复制以下提示词给 AI
 
 ```markdown
-请在这台 Linux 主机上帮我部署 **TunaKVM v0.0.3 中央组网服务器 (`tunakvm-server`)**，并完成服务托管与健康验收。
+请在这台 Linux 主机上帮我部署 **TunaKVM v0.1.1 中央组网服务器 (`tunakvm-server`)**，并完成服务托管与健康验收。
 
 ### 1. 部署目标与环境要求
-- 仓库与发行版：`https://github.com/RiSASic/TunaKVM`（Release Tag：`v0.0.3`）
-- 目标二进制：`TunaKVM-Server-Linux-x86_64-v0.0.3`（Linux x86_64；若目标机器为 ARM64/非 x86_64，请从源码 `git clone --branch v0.0.3 https://github.com/RiSASic/TunaKVM.git` 使用 `cargo build --release -p tunakvm-server` 编译）
+- 仓库与发行版：`https://github.com/RiSASic/TunaKVM`（Release Tag：`v0.1.1`）
+- 目标二进制：`TunaKVM-Server-Linux-x86_64-v0.1.1`（Linux x86_64；若目标机器为 ARM64/非 x86_64，请从源码 `git clone --branch v0.1.1 https://github.com/RiSASic/TunaKVM.git` 使用 `cargo build --release -p tunakvm-server` 编译）
 - 监听端口规划：
   - 控制平面（TLS）：TCP `24880`
   - Relay 兜底转发：TCP `24881`
@@ -29,11 +29,11 @@
 ### 3. 推荐执行步骤
 1. 检查架构（`uname -m`）、IP（`ip -4 addr`）、端口占用（`ss -tlnp | grep -E '24880|24881|24882'`）与是否已有 `tunakvm-server` 实例。
 2. 优先下载官方部署脚本并执行（或按相同步骤手工执行）：
-   - 下载：`curl -fsSL https://raw.githubusercontent.com/RiSASic/TunaKVM/v0.0.3/scripts/deploy_tunakvm_server.sh -o deploy_tunakvm_server.sh`
+   - 下载：`curl -fsSL https://raw.githubusercontent.com/RiSASic/TunaKVM/v0.1.1/scripts/deploy_tunakvm_server.sh -o deploy_tunakvm_server.sh`
    - 安装（普通用户 systemd 模式）：`bash deploy_tunakvm_server.sh --group-name MyGroup --systemd user`
    - 若为 root 账号的公网 VPS：`bash deploy_tunakvm_server.sh --bind-ip 0.0.0.0 --group-name MyGroup --systemd system`
 3. 若不使用脚本，则手动完成：
-   - 下载 `TunaKVM-Server-Linux-x86_64-v0.0.3` 并核对 `SHA256SUMS.txt`；
+   - 下载 `TunaKVM-Server-Linux-x86_64-v0.1.1` 并核对 `SHA256SUMS.txt`；
    - `tunakvm-server init --data-dir <DATA_DIR> --group-name MyGroup`（首次）；
    - 配置 systemd `Restart=always` 服务并启动 `tunakvm-server serve --data-dir <DATA_DIR> --bind <IP>:24880 --relay-bind <IP>:24881 --health-bind 127.0.0.1:24882`。
 

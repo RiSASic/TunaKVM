@@ -279,6 +279,8 @@ impl Native {
                                 if available.swap(live,Ordering::AcqRel) && !live {anyhow::bail!("tap disabled")}
                                 continue
                             }
+                            Some("local.motion") if available.load(Ordering::Acquire) =>
+                                DesktopEvent::LocalMouseMotion(v["generation"].as_u64().context("missing motion generation")?),
                             Some("emergency")=>DesktopEvent::Emergency,
                             Some("input")=>DesktopEvent::Captured {
                                 generation:v["generation"].as_u64().context("missing generation")?,

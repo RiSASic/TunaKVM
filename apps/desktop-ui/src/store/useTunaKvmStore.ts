@@ -296,6 +296,11 @@ export const useTunaKvmStore = create<TunaKvmStore>((set, get) => ({
   },
 
   setPeerEdge: async (peerId, side) => {
+    const status = get().status;
+    if (status?.controller?.owner && status.controller.owner !== status.node_id) {
+      get().pushToast('info', '请在操作主机上调整布局');
+      return;
+    }
     const curMode = get().modeStatus?.mode ?? get().status?.mode?.mode ?? 'coop';
     if (curMode === 'takeover') {
       get().pushToast('warn', '接管期间无法调整屏幕方位', '请先切回「双机协同模式」后再调整位置');
@@ -313,14 +318,16 @@ export const useTunaKvmStore = create<TunaKvmStore>((set, get) => ({
 
     const targetPeerId = peerId ?? get().selectedPeerId ?? get().status?.peers[0]?.id ?? null;
     let remoteConflict = false;
+    let pendingSync = false;
     let swapped: { peer_id: string; edge: StitchSide } | null = null;
     if (targetPeerId) {
       try {
         const res = (await client.rpc('topology.set_peer_edge', {
           peer_id: targetPeerId,
           edge: side,
-        })) as { remote_conflict?: boolean; swapped?: { peer_id: string; edge: StitchSide } | null } | null;
+        })) as { remote_synced?: boolean; remote_conflict?: boolean; swapped?: { peer_id: string; edge: StitchSide } | null } | null;
         remoteConflict = Boolean(res?.remote_conflict);
+        pendingSync = status?.controller?.owner === status?.node_id && res?.remote_synced === false;
         swapped = res?.swapped ?? null;
       } catch (e) {
         get().pushToast('error', '实时更新屏幕方位失败', String(e));
@@ -355,9 +362,9 @@ export const useTunaKvmStore = create<TunaKvmStore>((set, get) => ({
     const topology = await client.rpc<TopologyResponse>('topology').catch(() => get().topology);
     set({ topology });
     get().pushToast(
-      remoteConflict ? 'info' : 'success',
+      remoteConflict || pendingSync ? 'info' : 'success',
       `已将副机放置到本机${sideLabelMap[side]}`,
-      remoteConflict
+      pendingSync ? '本机布局已更新。对端电脑需在线并选择跟随本机才能同步。' : remoteConflict
         ? '对端反向边缘已被占用，请核对对端的返回方向'
         : '键鼠共享就绪后，将鼠标移到对应边缘并稍作停留'
     );
@@ -491,7 +498,7 @@ export const useTunaKvmStore = create<TunaKvmStore>((set, get) => ({
         (status.focus !== 'local' ? status.peers.find((p) => p.id === status.focus) : undefined) ??
         status.peers[0];
       const prev = get().status?.peers ?? [];
-      if (prev.length !== status.peers.length || status.peers.some(p=>!prev.some(q=>q.id===p.id))) {
+      if (get().status?.controller?.edge !== status.controller?.edge || prev.length !== status.peers.length || status.peers.some(p=>!prev.some(q=>q.id===p.id))) {
         void Promise.all([client.rpc<TopologyResponse>('topology'), client.rpc<CapabilitiesResponse>('capabilities.get')])
           .then(([topology,capabilities])=>{ if(get().status?.peers.every(p=>status.peers.some(q=>q.id===p.id))) set({topology,capabilities}); })
           .catch(()=>{});

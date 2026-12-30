@@ -3,8 +3,8 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>TunaKVM v0.1.0 — 一套键鼠控多机，手机平板无线/蓝牙触控与跨机 USB 串口共享</title>
-  <meta name="description" content="TunaKVM v0.1.0 — 开源跨平台软件 KVM、无线扩展屏、USB 串口共享与中央组网协同工具，支持 Windows / macOS / Linux / Android 手机与 HD 平板。" />
+  <title>TunaKVM v0.1.1 — 一套键鼠控多机，手机平板无线/蓝牙触控与跨机 USB 串口共享</title>
+  <meta name="description" content="TunaKVM v0.1.1 — 开源跨平台软件 KVM、无线扩展屏、USB 串口共享与中央组网协同工具，支持 Windows / macOS / Linux / Android 手机与 HD 平板。" />
   <style>
     :root {
       --bg: #070b14;
@@ -272,9 +272,9 @@
         <span>TunaKVM</span>
       </a>
       <nav class="nav-links">
-        <a href="#whatsnew"><span data-lang="zh">v0.1.0 更新</span><span data-lang="en">What's New</span></a>
+        <a href="#whatsnew"><span data-lang="zh">v0.1.1 更新</span><span data-lang="en">What's New</span></a>
         <a href="#features"><span data-lang="zh">核心能力</span><span data-lang="en">Features</span></a>
-        <a href="#downloads"><span data-lang="zh">下载 v0.1.0</span><span data-lang="en">Download</span></a>
+        <a href="#downloads"><span data-lang="zh">下载 v0.1.1</span><span data-lang="en">Download</span></a>
         <a href="#server"><span data-lang="zh">中央组网</span><span data-lang="en">Group Server</span></a>
         <a href="https://github.com/RiSASic" target="_blank" rel="noopener">RiSASic</a>
       </nav>
@@ -289,8 +289,8 @@
     <section class="hero">
       <div class="version-tag">
         <span class="dot-live"></span>
-        <span data-lang="zh">v0.1.0 · 五端协同 · USB 串口共享 · Android 手机/HD 双版 · Linux 桌面端</span>
-        <span data-lang="en">v0.1.0 · 5 Platforms · USB Serial · Android Phone &amp; HD · Linux Desktop</span>
+        <span data-lang="zh">v0.1.1 · 操作主机 · 跨屏恢复 · 数位板重连</span>
+        <span data-lang="en">v0.1.1 · Controller settings · Edge switching · Tablet reconnection</span>
       </div>
 
       <h1 data-lang="zh">一套键鼠控多台电脑<br />全平台互联与跨机串口共享</h1>
@@ -305,8 +305,8 @@
 
       <div class="cta-row">
         <a class="btn-primary" href="#downloads">
-          <span data-lang="zh">⬇️ 下载 TunaKVM v0.1.0</span>
-          <span data-lang="en">⬇️ Download v0.1.0</span>
+          <span data-lang="zh">⬇️ 下载 TunaKVM v0.1.1</span>
+          <span data-lang="en">⬇️ Download v0.1.1</span>
         </a>
         <a class="btn-secondary" href="https://github.com/RiSASic/TunaKVM" target="_blank" rel="noopener">
           <span data-lang="zh">📖 查看中文说明与源码</span>
@@ -364,56 +364,26 @@
 
     <section id="whatsnew">
       <div class="sec-head">
-        <div class="sec-kicker">WHAT'S NEW IN v0.1.0</div>
-        <h2 class="sec-title" data-lang="zh">v0.1.0 全平台更新一览</h2>
+        <div class="sec-kicker">WHAT'S NEW IN v0.1.1</div>
+        <h2 class="sec-title" data-lang="zh">v0.1.1 全平台更新一览</h2>
         <h2 class="sec-title" data-lang="en">What's New Across All 5 Platforms</h2>
-        <p class="sec-desc" data-lang="zh">覆盖桌面端、移动端与硬件串口协同的一次重要里程碑</p>
-        <p class="sec-desc" data-lang="en">Major milestone spanning desktop, mobile, and cross-device USB serial sharing</p>
+        <p class="sec-desc" data-lang="zh">在操作主机上安排设备布局，其他电脑可随时撤销授权。</p>
+        <p class="sec-desc" data-lang="en">Arrange devices on one controller. Each computer can revoke access at any time.</p>
       </div>
 
       <table class="matrix-table">
         <thead>
           <tr>
             <th><span data-lang="zh">平台</span><span data-lang="en">Platform</span></th>
-            <th><span data-lang="zh">v0.1.0 本次完成</span><span data-lang="en">Completed in v0.1.0</span></th>
+            <th><span data-lang="zh">v0.1.1 本次完成</span><span data-lang="en">Completed in v0.1.1</span></th>
           </tr>
         </thead>
         <tbody>
-          <tr>
-            <td class="matrix-plat">🍎 macOS</td>
-            <td class="matrix-desc">
-              <span data-lang="zh">USB 串口共享、远程读写、授权撤销</span>
-              <span data-lang="en">USB serial port sharing, remote UTF-8 read/write, instant authorization revoke</span>
-            </td>
-          </tr>
-          <tr>
-            <td class="matrix-plat">📱 Android 手机</td>
-            <td class="matrix-desc">
-              <span data-lang="zh">独立手机界面、USB 直连、蓝牙触控板</span>
-              <span data-lang="en">Dedicated phone UI, USB wired direct link, Bluetooth HID trackpad</span>
-            </td>
-          </tr>
-          <tr>
-            <td class="matrix-plat">📲 Android HD</td>
-            <td class="matrix-desc">
-              <span data-lang="zh">独立平板应用、侧边导航、多列布局</span>
-              <span data-lang="en">Dedicated tablet app (coexists with Phone), sidebar navigation, multi-column layout</span>
-            </td>
-          </tr>
-          <tr>
-            <td class="matrix-plat">🐧 Linux</td>
-            <td class="matrix-desc">
-              <span data-lang="zh">桌面客户端、后台服务、托盘、USB 串口共享</span>
-              <span data-lang="en">Desktop client, background service, system tray, USB serial port sharing (.deb &amp; .tar.gz)</span>
-            </td>
-          </tr>
-          <tr>
-            <td class="matrix-plat">🪟 Windows</td>
-            <td class="matrix-desc">
-              <span data-lang="zh">Service + Worker 分离、会话管理、输入重试</span>
-              <span data-lang="en">Service + Worker separation, Windows session management, resilient input retry</span>
-            </td>
-          </tr>
+          <tr><td class="matrix-plat">Windows x64</td><td class="matrix-desc"><span data-lang="zh">平板释放控制后，可继续用本机键鼠切换到其他电脑。</span><span data-lang="en">Resume switching to other computers after the tablet releases control.</span></td></tr>
+          <tr><td class="matrix-plat">macOS Apple Silicon</td><td class="matrix-desc"><span data-lang="zh">恢复桌面边缘切换，支持跟随操作主机的布局。</span><span data-lang="en">Restore edge switching and follow the controller’s layout.</span></td></tr>
+          <tr><td class="matrix-plat">Linux x86_64</td><td class="matrix-desc"><span data-lang="zh">支持设置操作主机，管理已授权电脑的共享权限。</span><span data-lang="en">Choose a controller and manage sharing on computers that opt in.</span></td></tr>
+          <tr><td class="matrix-plat">Android Phone / HD</td><td class="matrix-desc"><span data-lang="zh">数位板切到后台时释放控制，返回时自动重连。</span><span data-lang="en">Drawing mode releases control in the background and reconnects on return.</span></td></tr>
+          <tr><td class="matrix-plat">Android HD LegacyID</td><td class="matrix-desc"><span data-lang="zh">仅供使用原手机版包名的旧平板覆盖升级，与手机版互相覆盖。</span><span data-lang="en">For tablets using the original phone package ID only. Installing it replaces the phone app.</span></td></tr>
         </tbody>
       </table>
     </section>
@@ -423,8 +393,8 @@
         <div class="sec-kicker">WHY TUNAKVM</div>
         <h2 class="sec-title" data-lang="zh">把多设备办公的繁琐，变成肌肉记忆</h2>
         <h2 class="sec-title" data-lang="en">Multi-Device Desk, Zero Friction</h2>
-        <p class="sec-desc" data-lang="zh">v0.1.0 进一步补齐跨机 USB 串口共享、手机/平板双端与 Linux/Windows 系统级能力</p>
-        <p class="sec-desc" data-lang="en">v0.1.0 expands TunaKVM with USB serial sharing, Phone &amp; HD Android apps, Linux desktop, and Windows service isolation</p>
+        <p class="sec-desc" data-lang="zh">从桌面键鼠共享到平板手写输入。</p>
+        <p class="sec-desc" data-lang="en">Share desktop input devices and use your tablet as a drawing pad.</p>
       </div>
 
       <div class="grid-3">
@@ -484,7 +454,7 @@
 
     <section id="downloads">
       <div class="sec-head">
-        <div class="sec-kicker">DOWNLOAD v0.1.0</div>
+        <div class="sec-kicker">DOWNLOAD v0.1.1</div>
         <h2 class="sec-title" data-lang="zh">全平台安装包直达</h2>
         <h2 class="sec-title" data-lang="en">Download for Your Platform</h2>
         <p class="sec-desc" data-lang="zh">所有构建产物均附带 SHA256SUMS.txt 校验文件</p>
@@ -492,63 +462,71 @@
       </div>
 
       <div class="dl-grid">
-        <a class="dl-card" href="https://github.com/RiSASic/TunaKVM/releases/download/v0.1.0/TunaKVM-Windows-x64-v0.1.0.zip">
+        <a class="dl-card" href="https://github.com/RiSASic/TunaKVM/releases/download/v0.1.1/TunaKVM-Windows-x64-v0.1.1.zip">
           <div>
             <div class="dl-os">🪟 Windows (x64)</div>
-            <div class="dl-file">TunaKVM-Windows-x64-v0.1.0.zip</div>
+            <div class="dl-file">TunaKVM-Windows-x64-v0.1.1.zip</div>
           </div>
           <div class="dl-cta" data-lang="zh">Service+Worker 便携包 →</div>
           <div class="dl-cta" data-lang="en">Download ZIP →</div>
         </a>
-        <a class="dl-card" href="https://github.com/RiSASic/TunaKVM/releases/download/v0.1.0/TunaKVM-macOS-AppleSilicon-v0.1.0.dmg">
+        <a class="dl-card" href="https://github.com/RiSASic/TunaKVM/releases/download/v0.1.1/TunaKVM-macOS-AppleSilicon-v0.1.1.dmg">
           <div>
             <div class="dl-os">🍎 macOS (Apple Silicon)</div>
-            <div class="dl-file">TunaKVM-macOS-AppleSilicon-v0.1.0.dmg</div>
+            <div class="dl-file">TunaKVM-macOS-AppleSilicon-v0.1.1.dmg</div>
           </div>
           <div class="dl-cta" data-lang="zh">下载 DMG →</div>
           <div class="dl-cta" data-lang="en">Download DMG →</div>
         </a>
-        <a class="dl-card" href="https://github.com/RiSASic/TunaKVM/releases/download/v0.1.0/TunaKVM-Android-Phone-v0.1.0.apk">
+        <a class="dl-card" href="https://github.com/RiSASic/TunaKVM/releases/download/v0.1.1/TunaKVM-Android-Phone-v0.1.1.apk">
           <div>
             <div class="dl-os">📱 Android 手机</div>
-            <div class="dl-file">TunaKVM-Android-Phone-v0.1.0.apk</div>
+            <div class="dl-file">TunaKVM-Android-Phone-v0.1.1.apk</div>
           </div>
           <div class="dl-cta" data-lang="zh">下载手机版 APK →</div>
           <div class="dl-cta" data-lang="en">Download Phone APK →</div>
         </a>
-        <a class="dl-card" href="https://github.com/RiSASic/TunaKVM/releases/download/v0.1.0/TunaKVM-Android-HD-v0.1.0.apk">
+        <a class="dl-card" href="https://github.com/RiSASic/TunaKVM/releases/download/v0.1.1/TunaKVM-Android-HD-v0.1.1.apk">
           <div>
             <div class="dl-os">📲 Android HD 平板</div>
-            <div class="dl-file">TunaKVM-Android-HD-v0.1.0.apk</div>
+            <div class="dl-file">TunaKVM-Android-HD-v0.1.1.apk</div>
           </div>
           <div class="dl-cta" data-lang="zh">下载平板版 APK →</div>
           <div class="dl-cta" data-lang="en">Download HD Tablet APK →</div>
         </a>
-        <a class="dl-card" href="https://github.com/RiSASic/TunaKVM/releases/download/v0.1.0/TunaKVM-Linux-amd64-v0.1.0.deb">
+        <a class="dl-card" href="https://github.com/RiSASic/TunaKVM/releases/download/v0.1.1/TunaKVM-Android-HD-LegacyID-v0.1.1.apk">
+          <div>
+            <div class="dl-os">📲 Android HD LegacyID</div>
+            <div class="dl-file">TunaKVM-Android-HD-LegacyID-v0.1.1.apk</div>
+          </div>
+          <div class="dl-cta" data-lang="zh">旧包名升级，会覆盖手机版 →</div>
+          <div class="dl-cta" data-lang="en">Legacy tablet upgrade, replaces Phone →</div>
+        </a>
+        <a class="dl-card" href="https://github.com/RiSASic/TunaKVM/releases/download/v0.1.1/TunaKVM-Linux-amd64-v0.1.1.deb">
           <div>
             <div class="dl-os">🐧 Linux (Debian/Ubuntu)</div>
-            <div class="dl-file">TunaKVM-Linux-amd64-v0.1.0.deb</div>
+            <div class="dl-file">TunaKVM-Linux-amd64-v0.1.1.deb</div>
           </div>
           <div class="dl-cta" data-lang="zh">下载 .deb 安装包 →</div>
           <div class="dl-cta" data-lang="en">Download .deb →</div>
         </a>
-        <a class="dl-card" href="https://github.com/RiSASic/TunaKVM/releases/download/v0.1.0/TunaKVM-Linux-x86_64-v0.1.0.tar.gz">
+        <a class="dl-card" href="https://github.com/RiSASic/TunaKVM/releases/download/v0.1.1/TunaKVM-Linux-x86_64-v0.1.1.tar.gz">
           <div>
             <div class="dl-os">🐧 Linux (通用 x86_64)</div>
-            <div class="dl-file">TunaKVM-Linux-x86_64-v0.1.0.tar.gz</div>
+            <div class="dl-file">TunaKVM-Linux-x86_64-v0.1.1.tar.gz</div>
           </div>
           <div class="dl-cta" data-lang="zh">下载 tar.gz 压缩包 →</div>
           <div class="dl-cta" data-lang="en">Download tar.gz →</div>
         </a>
-        <a class="dl-card" href="https://github.com/RiSASic/TunaKVM/releases/download/v0.1.0/TunaKVM-Server-Deploy-v0.1.0.tar.gz">
+        <a class="dl-card" href="https://github.com/RiSASic/TunaKVM/releases/download/v0.1.1/TunaKVM-Server-Deploy-v0.1.1.tar.gz">
           <div>
             <div class="dl-os">☁️ 中央组网服务器</div>
-            <div class="dl-file">TunaKVM-Server-Deploy-v0.1.0.tar.gz</div>
+            <div class="dl-file">TunaKVM-Server-Deploy-v0.1.1.tar.gz</div>
           </div>
           <div class="dl-cta" data-lang="zh">下载一键部署包 →</div>
           <div class="dl-cta" data-lang="en">Download Server Bundle →</div>
         </a>
-        <a class="dl-card" href="https://github.com/RiSASic/TunaKVM/releases/download/v0.1.0/SHA256SUMS.txt">
+        <a class="dl-card" href="https://github.com/RiSASic/TunaKVM/releases/download/v0.1.1/SHA256SUMS.txt">
           <div>
             <div class="dl-os">✅ 校验文件</div>
             <div class="dl-file">SHA256SUMS.txt</div>
@@ -584,8 +562,8 @@
         </div>
         <div class="code-block">
           <button class="copy-btn" type="button" id="copyDeploy">复制</button>
-          <pre id="deployCmd">tar -xzf TunaKVM-Server-Deploy-v0.1.0.tar.gz
-cd TunaKVM-Server-Deploy-v0.1.0
+          <pre id="deployCmd">tar -xzf TunaKVM-Server-Deploy-v0.1.1.tar.gz
+cd TunaKVM-Server-Deploy-v0.1.1
 bash deploy_tunakvm_server.sh \
   --group-name MyGroup --systemd user</pre>
         </div>
@@ -595,10 +573,10 @@ bash deploy_tunakvm_server.sh \
 
   <footer>
     <div class="container footer-inner">
-      <div>TunaKVM v0.1.0 · MIT License · Made by <a href="https://github.com/RiSASic" target="_blank" rel="noopener">RiSASic</a></div>
+      <div>TunaKVM v0.1.1 · MIT License · Made by <a href="https://github.com/RiSASic" target="_blank" rel="noopener">RiSASic</a></div>
       <div class="footer-links">
         <a href="https://github.com/RiSASic/TunaKVM" target="_blank" rel="noopener">GitHub</a>
-        <a href="https://github.com/RiSASic/TunaKVM/releases/tag/v0.1.0" target="_blank" rel="noopener">Releases</a>
+        <a href="https://github.com/RiSASic/TunaKVM/releases/tag/v0.1.1" target="_blank" rel="noopener">Releases</a>
         <a href="https://risasic.github.io/eva-time/">EVA-Time</a>
         <a href="https://risasic.github.io/dsh-webdemo-chatds/">WebChat</a>
         <a href="https://risasic.github.io/dsh-plugin-magi/">MAGI</a>

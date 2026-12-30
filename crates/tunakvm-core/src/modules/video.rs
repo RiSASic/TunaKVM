@@ -119,6 +119,8 @@ impl App {
         let result = a.service.stop();
         if a.spec.presentation == "takeover" {
             let _ = self.release("focus_switch");
+            // Disconnect can release input while takeover still masks all edges.
+            self.restore_after_takeover()?;
         }
         if a.source {
             if let Some(id) = &a.spec.display_id {
@@ -181,12 +183,7 @@ impl App {
                 }
             }
         }
-        let edges = self.peer_edges.lock().unwrap();
-        self.platform.set_edges(if edges.is_empty() {
-            vec![self.config.edge.clone()]
-        } else {
-            edges.values().cloned().collect()
-        })?;
+        self.restore_after_takeover()?;
         ensure!(errors.is_empty(), "video cleanup: {}", errors.join("; "));
         Ok(())
     }

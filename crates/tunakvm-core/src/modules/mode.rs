@@ -9,6 +9,8 @@ struct EdgeOptions {
 }
 impl App {
     pub fn peer_edge(&self, peer: &str) -> String {
+        let role = self.sharing.controller();
+        if role.owner == peer { return role.edge; }
         self.peer_edges
             .lock()
             .unwrap()
@@ -18,6 +20,9 @@ impl App {
     }
     pub async fn set_peer_edge(self: &std::sync::Arc<Self>, params: Value) -> Result<Value> {
         let _transaction = self.topology_transaction.lock().await;
+        let role = self.sharing.controller();
+        if role.follows(&self.node_id) { bail!("请在操作主机上调整布局") }
+        let primary = role.owner == self.node_id;
         let _: EdgeOptions = serde_json::from_value(params.clone())?;
         if self.takeover_active() {
             bail!("exit takeover before moving its display");
@@ -27,28 +32,33 @@ impl App {
         if !["left", "right", "top", "bottom"].contains(&edge) {
             bail!("invalid edge");
         }
-        self.peer_connection(peer)
-            .context("topology peer must be online")?;
+        if primary {
+            if !self.is_trusted_peer(peer) { bail!("请先配对目标电脑"); }
+        } else {
+            self.peer_connection(peer).context("topology peer must be online")?;
+        }
 
         // Best-effort sync of the opposite return edge on the target peer.
         // In 3+ device topologies, the peer's opposite edge may already belong to a 3rd peer;
         // do not block local placement because Control::Focus dynamically carries return_edge.
         let mut remote_synced = true;
         let mut remote_conflict = false;
-        if let Err(err) = self
-            .module_call(
-                peer,
-                "topology.peer_edge",
-                json!({"peer_id":self.node_id,"edge":opposite(edge)}),
-            )
-            .await
-        {
-            let msg = format!("{err:#}");
-            if msg.contains("edge already assigned") {
-                remote_synced = false;
-                remote_conflict = true;
-            } else {
-                return Err(err);
+        if !primary && self.peer_capabilities(peer)?.platform != "android" {
+            if let Err(err) = self
+                .module_call(
+                    peer,
+                    "topology.peer_edge",
+                    json!({"peer_id":self.node_id,"edge":opposite(edge)}),
+                )
+                .await
+            {
+                let msg = format!("{err:#}");
+                if msg.contains("edge already assigned") {
+                    remote_synced = false;
+                    remote_conflict = true;
+                } else {
+                    return Err(err);
+                }
             }
         }
 
@@ -83,9 +93,18 @@ impl App {
             swap_entry
         };
 
-        // Best-effort notify swapped peer if it is online.
-        if let Some((ref other_id, ref other_edge)) = swapped {
-            if self.is_peer_connected(other_id) {
+        // Followers always pull from an authenticated controller. The notification
+        // contains no topology and cannot overwrite an independent peer's settings.
+        if primary {
+            remote_synced = self.peer_capabilities(peer).is_ok_and(|caps| caps.platform != "android")
+                && self.module_call(peer, "controller.changed", json!({})).await.is_ok();
+            if let Some((id, _)) = &swapped {
+                if self.peer_capabilities(id).is_ok_and(|caps| caps.platform != "android") {
+                    let _ = self.module_call(id, "controller.changed", json!({})).await;
+                }
+            }
+        } else if let Some((ref other_id, ref other_edge)) = swapped {
+            if self.peer_capabilities(other_id).is_ok_and(|caps| caps.platform != "android") {
                 let _ = self
                     .module_call(
                         other_id,
@@ -107,6 +126,9 @@ impl App {
     pub fn apply_peer_edge(&self, params: Value) -> Result<Value> {
         if self.takeover_active() {
             bail!("exit takeover before updating topology");
+        }
+        if !self.sharing.controller().owner.is_empty() {
+            bail!("布局由操作主机管理");
         }
         let p: EdgeOptions = serde_json::from_value(params)?;
         if !["left", "right", "top", "bottom"].contains(&p.edge.as_str()) {

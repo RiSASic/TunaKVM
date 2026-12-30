@@ -12,8 +12,8 @@ android {
         applicationId = "org.tunakvm.bridge"
         minSdk = 26
         targetSdk = 35
-        versionCode = 213
-        versionName = "0.0.7-rc1"
+        versionCode = 216
+        versionName = "0.1.1"
     }
 
     flavorDimensions += "form"
@@ -25,7 +25,7 @@ android {
         }
         create("hd") {
             dimension = "form"
-            applicationIdSuffix = ".hd"
+            if (!providers.gradleProperty("legacyTabletId").isPresent) applicationIdSuffix = ".hd"
             manifestPlaceholders["appTitle"] = "TunaKVM HD"
             buildConfigField("boolean", "HD", "true")
         }

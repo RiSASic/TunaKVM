@@ -91,12 +91,7 @@ async fn run(config: tunakvm_core::config::Config, seconds: Option<u64>, test: b
         test,
         stop,
     );
-    let initial_edges: Vec<String> = if app.config.peer_edges.is_empty() {
-        vec![app.config.edge.clone()]
-    } else {
-        app.config.peer_edges.values().cloned().collect()
-    };
-    native.set_edges(initial_edges)?;
+    app.restore_desktop_edges()?;
     app.attach_endpoint_identity(endpoint.clone(), cert, key);
     #[cfg(target_os = "macos")]
     let _ = app.scene.display.set(native.clone());

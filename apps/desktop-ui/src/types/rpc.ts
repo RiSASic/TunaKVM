@@ -60,6 +60,7 @@ export interface PermissionsStatus {
 }
 
 export interface PeerConnectionInfo {
+  platform?: string;
   device_name?: string;
   input_control_ack?: boolean;
   input_sink?: boolean;
@@ -339,7 +340,9 @@ export interface ClipboardStatus {
   transfer: ClipboardProgress;
 }
 
+export type ControllerLimits = Record<'input'|'audio'|'clipboard'|'usb', boolean>;
 export interface DaemonStatus {
+  controller?: {owner: string; edge: StitchSide | ''; limits: ControllerLimits};
   node_id: string;
   listen: string;
   listening: boolean;

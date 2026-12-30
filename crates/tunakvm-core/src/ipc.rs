@@ -38,7 +38,7 @@ fn valid_request(v: &Value) -> bool {
             .get("params")
             .is_some_and(|x| !x.is_object() && !x.is_array())
 }
-async fn dispatch(v: Value, app: &Arc<App>) -> Option<Value> {
+pub(crate) async fn dispatch(v: Value, app: &Arc<App>) -> Option<Value> {
     if !valid_request(&v) {
         return Some(error(Value::Null, -32600, "Invalid Request"));
     }
@@ -76,6 +76,7 @@ async fn dispatch(v: Value, app: &Arc<App>) -> Option<Value> {
             | "switch"
             | "release"
             | "sharing.init" | "sharing.set"
+            | "controller.select" | "controller.manage"
             | "camera.take"
             | "clipboard.status"
             | "clipboard.resume"

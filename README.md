@@ -4,19 +4,21 @@
 
 支持 **Windows · macOS (Apple Silicon) · Linux · Android 手机 · Android HD 平板**，开源免费、局域网超低延迟、端到端加密。
 
-[中文](README.md) · [English](README.en.md) · [官网主页](https://risasic.github.io/TunaKVM/) · [下载最新版 (`v0.1.0`)](https://github.com/RiSASic/TunaKVM/releases/latest) · [服务器部署指南](docs/SERVER_DEPLOY_GUIDE.md) · [让 AI 帮你部署服务器](docs/AI_SERVER_DEPLOY_PROMPT.md)
+[中文](README.md) · [English](README.en.md) · [官网主页](https://risasic.github.io/TunaKVM/) · [下载最新版 (`v0.1.1`)](https://github.com/RiSASic/TunaKVM/releases/latest) · [服务器部署指南](docs/SERVER_DEPLOY_GUIDE.md) · [让 AI 帮你部署服务器](docs/AI_SERVER_DEPLOY_PROMPT.md)
 
 ---
 
-## `v0.1.0` 更新亮点
+## `v0.1.1` 更新亮点
 
 | 平台 | 本次完成 |
 |---|---|
-| **macOS (Apple Silicon)** | USB 串口共享、远程读写、授权撤销 |
-| **Android 手机** | 独立手机界面、USB 直连、蓝牙触控板 |
-| **Android HD** | 独立平板应用、侧边导航、多列布局 |
-| **Linux (x86_64)** | 桌面客户端、后台服务、托盘、USB 串口共享 |
-| **Windows (x64)** | Service + Worker 分离、会话管理、输入重试 |
+| **Windows x64** | 平板释放控制后，可继续用本机键鼠切换到其他电脑。 |
+| **macOS Apple Silicon** | 恢复桌面边缘切换，支持跟随操作主机的布局。 |
+| **Linux x86_64** | 支持设置操作主机，管理已授权电脑的共享权限。 |
+| **Android Phone / HD** | 数位板切到后台时释放控制，返回时自动重连。 |
+| **Android HD LegacyID** | 仅供使用原手机版包名的旧平板覆盖升级，与手机版互相覆盖。 |
+
+在「设置 → 操作主机」选择「本机作为操作主机」，再在其他已配对电脑上选择跟随它。在主机的「设备布局」中拖动设备即可调整方向。选择「独立管理」可撤销授权。
 
 ---
 
@@ -42,24 +44,25 @@
 
 ### 第一步：下载安装
 
-前往 [Releases 页面 (`v0.1.0`)](https://github.com/RiSASic/TunaKVM/releases/latest) 下载对应系统的安装包：
+前往 [Releases 页面 (`v0.1.1`)](https://github.com/RiSASic/TunaKVM/releases/latest) 下载对应系统的安装包：
 
 | 你的设备 | 下载文件 | 怎么装 |
 |---|---|---|
-| **Windows 电脑 (64位)** | `TunaKVM-Windows-x64-v0.1.0.zip` | 解压到目录后双击 `tunakvm-desktop-ui.exe`；需要系统服务模式见 [Windows 服务说明](docs/windows_service.md) |
-| **Mac (M1/M2/M3/M4)** | `TunaKVM-macOS-AppleSilicon-v0.1.0.dmg` | 打开 DMG 把 `TunaKVM.app` 拖进「应用程序」文件夹 |
-| **Android 手机** | `TunaKVM-Android-Phone-v0.1.0.apk` | 直接安装 APK（独立手机界面，支持 USB 直连与蓝牙触控板） |
-| **Android HD 平板** | `TunaKVM-Android-HD-v0.1.0.apk` | 直接安装 APK（独立平板应用，侧边导航与多列布局，可与手机版并存） |
-| **Linux (Debian/Ubuntu)** | `TunaKVM-Linux-amd64-v0.1.0.deb` | 执行 `sudo apt install ./TunaKVM-Linux-amd64-v0.1.0.deb` 安装桌面客户端与托盘 |
-| **Linux (通用 x86_64)** | `TunaKVM-Linux-x86_64-v0.1.0.tar.gz` | 解压运行桌面客户端、`tunakvm-daemon` 与 `tunakvm-cli` |
-| **自建组网服务器 (Linux)** | `TunaKVM-Server-Deploy-v0.1.0.tar.gz` | 内含服务端程序、一键安装脚本与 AI 自动部署提示词 |
+| **Windows 电脑 (64位)** | `TunaKVM-Windows-x64-v0.1.1.zip` | 解压到目录后双击 `tunakvm-desktop-ui.exe`；需要系统服务模式见 [Windows 服务说明](docs/windows_service.md) |
+| **Mac (M1/M2/M3/M4)** | `TunaKVM-macOS-AppleSilicon-v0.1.1.dmg` | 打开 DMG 把 `TunaKVM.app` 拖进「应用程序」文件夹 |
+| **Android 手机** | `TunaKVM-Android-Phone-v0.1.1.apk` | 直接安装 APK（独立手机界面，支持 USB 直连与蓝牙触控板） |
+| **Android HD 平板** | `TunaKVM-Android-HD-v0.1.1.apk` | 直接安装 APK（独立平板应用，侧边导航与多列布局，可与手机版并存） |
+| **旧包名平板** | `TunaKVM-Android-HD-LegacyID-v0.1.1.apk` | 与手机版使用同一包名，常规平板请选择 HD |
+| **Linux (Debian/Ubuntu)** | `TunaKVM-Linux-amd64-v0.1.1.deb` | 执行 `sudo apt install ./TunaKVM-Linux-amd64-v0.1.1.deb` 安装桌面客户端与托盘 |
+| **Linux (通用 x86_64)** | `TunaKVM-Linux-x86_64-v0.1.1.tar.gz` | 解压运行桌面客户端、`tunakvm-daemon` 与 `tunakvm-cli` |
+| **自建组网服务器 (Linux)** | `TunaKVM-Server-Deploy-v0.1.1.tar.gz` | 内含服务端程序、一键安装脚本与 AI 自动部署提示词 |
 
 ### 第二步：让设备互相连上
 
 推荐用**中央组网服务器**（最省心，适合 2 台以上设备长期使用）：
 1. 在任意一台 Linux 主机 / NAS / 云服务器上跑下面这一条命令，脚本会自动装好服务并打印出一串**加入密钥**：
    ```bash
-   curl -fsSL https://raw.githubusercontent.com/RiSASic/TunaKVM/v0.1.0/scripts/deploy_tunakvm_server.sh -o deploy_tunakvm_server.sh
+   curl -fsSL https://raw.githubusercontent.com/RiSASic/TunaKVM/v0.1.1/scripts/deploy_tunakvm_server.sh -o deploy_tunakvm_server.sh
    bash deploy_tunakvm_server.sh --group-name MyGroup --systemd user
    ```
    > **不想自己敲命令？** 直接复制 [AI 自动部署提示词](docs/AI_SERVER_DEPLOY_PROMPT.md) 发给 Codex / Claude Code / Cursor / Antigravity 等 AI 助手，它会帮你全自动装好并测通。

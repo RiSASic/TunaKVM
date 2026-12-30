@@ -1,3 +1,5 @@
+#[path = "controller.rs"]
+mod controller;
 use crate::config::Config;
 use tunakvm_protocol::lease::Lease;
 use anyhow::{bail, Context, Result};
@@ -812,6 +814,10 @@ impl App {
         }
     }
     fn return_edge(&self, peer: &str, inferred: Option<&str>) -> String {
+        let role = self.sharing.controller();
+        if role.owner == peer {
+            return inferred.unwrap_or(&role.edge).to_owned();
+        }
         self.peer_edges.lock().unwrap().get(peer).cloned()
             .unwrap_or_else(|| inferred.unwrap_or(&self.config.edge).to_owned())
     }
@@ -865,17 +871,31 @@ impl App {
         self.focus_notify.notify_one();
         let released = forwarding.and(self.platform.release());
         if restore_edges && !self.takeover_active() {
-            let edges: Vec<_> = {
-                let pe = self.peer_edges.lock().unwrap();
-                if pe.is_empty() {
-                    vec![self.config.edge.clone()]
-                } else {
-                    pe.values().cloned().collect()
-                }
-            };
-            self.platform.set_edges(edges)?;
+            self.restore_desktop_edges()?;
         }
         released
+    }
+
+    pub fn restore_desktop_edges(&self) -> Result<()> {
+        let role = self.sharing.controller();
+        if role.follows(&self.node_id) {
+            return self.platform.set_edges(vec![role.edge]);
+        }
+        let peers = self.peer_edges.lock().unwrap();
+        let mut edges: Vec<_> = peers.values().cloned().collect();
+        // Unassigned PCs still use the configured default even with a mapped tablet.
+        if !edges.contains(&self.config.edge) {
+            edges.push(self.config.edge.clone());
+        }
+        self.platform.set_edges(edges)
+    }
+
+    pub(crate) fn restore_after_takeover(&self) -> Result<()> {
+        let s = self.state.lock().unwrap();
+        if !self.takeover_active() && !s.peers.values().any(|p| p.receive_epoch.is_some()) {
+            self.restore_desktop_edges()?;
+        }
+        Ok(())
     }
 
     pub fn release(&self, reason: &str) -> Result<()> {
@@ -1151,7 +1171,7 @@ impl App {
             .collect();
         live_ids.sort_by(|a, b| a.0.cmp(b.0));
         let peers = live_ids.into_iter().map(|(id,p)| json!({
-            "id":id, "device_name":self.server_device_name(id), "connected":true, "quic_connected":true,
+            "id":id, "platform":p.capabilities.platform, "device_name":self.server_device_name(id), "connected":true, "quic_connected":true,
             "input_focused":s.owns_input(id) && s.pending_focus.is_none(),
             "input_control_ack":p.capabilities.features.input_control_ack,"input_sink":p.accepts_input() && !s.secure_rejected(id),
             "video_active":self.video.active.lock().unwrap().values().any(|a| &a.peer == id),
@@ -1159,6 +1179,7 @@ impl App {
         let mut value = json!({"node_id":self.node_id,"listen":self.config.listen,"listening":!self.stopping.load(Ordering::SeqCst),"controlled_by":s.peers.iter().find(|(_,p)|p.live() && p.receive_epoch.is_some()).map(|(id,_)|id),"online":!peers.is_empty(),"peers":peers,"focus":s.focus.as_ref().map(|x|x.0.as_str()).unwrap_or("local"),"sent_keys":s.sent.count(),"last_release":s.last_release,"last_disconnect_error":s.last_disconnect_error,"disconnect_release_us":s.last_release_us,"last_heartbeat_release_ms":s.last_heartbeat_release_ms,"last_reconnect_gap_ms":s.last_gap_ms,"input":self.platform.status(),"working_set_bytes":self.platform.memory_bytes()?,"test_rpc":self.test_rpc});
         value["secure_desktop_peers"] = json!(s.secure_rejections.keys()
             .filter(|id| s.secure_rejected(id)).collect::<Vec<_>>());
+        value["controller"] = json!(self.sharing.controller());
         value["pending_focus"] = json!(s.pending_focus.as_ref().map(|(id,_)|id));
         drop(s);
         value["auto_edge_switch"] = json!(self.auto_edge_switch.load(Ordering::Relaxed));
@@ -1180,6 +1201,26 @@ impl App {
             json!({"local":{"node_id":self.node_id,"monitors":self.platform.topology()?},"peers":s.peers.iter().map(|(id,p)|json!({"node_id":id,"monitors":p.topology,"edge":self.peer_edge(id),"entry_monitor":self.entries.selected(id)})).collect::<Vec<_>>()}),
         )
     }
+    // A tablet in receiver mode can share the default side with a mapped PC.
+    // Honor explicit layout first, then prefer a desktop for ambiguous defaults.
+    fn input_target(&self, s: &State, side: Option<&str>) -> Option<String> {
+        let role = self.sharing.controller();
+        if role.follows(&self.node_id) {
+            return s.peers.get(&role.owner)
+                .filter(|p| p.accepts_input() && !s.secure_rejected(&role.owner)
+                    && self.sharing.allows(&role.owner, "allow_input")
+                    && side.is_none_or(|edge| edge == role.edge))
+                .map(|_| role.owner);
+        }
+        let edges = self.peer_edges.lock().unwrap();
+        s.peers.iter()
+            .filter(|(id, p)| p.accepts_input() && !s.secure_rejected(id)
+                && self.sharing.allows(id, "allow_input")
+                && side.is_none_or(|edge| edges.get(*id).unwrap_or(&self.config.edge) == edge))
+            .min_by_key(|(id, p)| (!edges.contains_key(*id), p.capabilities.platform == "android", *id))
+            .map(|(id, _)| id.clone())
+    }
+
     pub async fn events(self: Arc<Self>, mut rx: mpsc::Receiver<DesktopEvent>) {
         while let Some(e) = rx.recv().await {
             if let DesktopEvent::Scene(name) = e {
@@ -1194,6 +1235,17 @@ impl App {
             let result = (|| -> Result<()> {
                 match e {
                     DesktopEvent::Scene(_) => bail!("unexpected scene event"),
+                    DesktopEvent::LocalMouseMotion(generation) => {
+                        let mut s = self.state.lock().unwrap();
+                        if generation == self.platform.input_generation() && generation == s.generation
+                            && !self.takeover_active()
+                            && s.peers.values().any(|p| p.receive_epoch.is_some()
+                                && p.capabilities.platform == "android")
+                        {
+                            self.release_locked(&mut s, "local_mouse", true)?;
+                        }
+                        Ok(())
+                    }
                     DesktopEvent::Emergency => self.release("emergency"),
                     DesktopEvent::SessionLocked => self.release("session_changed"),
                     DesktopEvent::NativeToggle(g) if g!=self.platform.input_generation() => Ok(()),
@@ -1205,7 +1257,7 @@ impl App {
                             if s.focus.is_some() || s.pending_focus.is_some() {
                                 "local".into()
                             } else {
-                                s.peers.iter().find(|(_,p)|p.accepts_input()).map(|(k,_)|k.clone()).unwrap_or("local".into())
+                                self.input_target(&s, None).unwrap_or_else(|| "local".into())
                             }
                         };
                         self.switch(&target)
@@ -1240,14 +1292,8 @@ impl App {
                                 Ok(())
                             }
                         } else {
+                            let target = self.input_target(&state, Some(&side));
                             drop(state);
-                            let target = {
-                                let s = self.state.lock().unwrap();
-                                s.peers
-                                    .iter()
-                                    .find(|(id, p)| p.accepts_input() && !s.secure_rejected(id) && self.peer_edge(id) == side)
-                                    .map(|(id, _)| id.clone())
-                            };
                             if let Some(t) = target {
                                 self.switch_at(&t, Some((&side, fraction)))
                             } else {
@@ -1430,6 +1476,7 @@ impl App {
             );
             old_conn.close(3u32.into(), b"preempted by newer authenticated session");
         }
+        self.refresh_controller(&peer);
         // A connection is not a clipboard change. Never replay stale local data.
         let usb_app = self.clone();
         tokio::spawn(async move {
@@ -1748,7 +1795,14 @@ impl App {
                         name if name.starts_with("audio.") => "allow_audio",
                         _ => "local_only",
                     };
-                    let result = if !permitted || !a.server_allows(&peer,grant) {
+                    let result = if method == "controller.layout" {
+                        a.controller_layout(&peer)
+                    } else if method == "controller.changed" && a.sharing.controller().owner == peer {
+                        a.refresh_controller(&peer);
+                        Ok(json!({"queued":true}))
+                    } else if method == "controller.policy" {
+                        a.delegated_policy(&peer, params).await
+                    } else if !permitted || !a.server_allows(&peer,grant) {
                         Err(anyhow::anyhow!("remote module method forbidden"))
                     } else if method == "topology.peer_edge" && params["peer_id"] != peer {
                         Err(anyhow::anyhow!("topology identity mismatch"))
@@ -2106,7 +2160,7 @@ impl App {
         params: Value,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value>> + Send + 'a>> {
         Box::pin(async move {
-            if !matches!(method, "permissions.get" | "status" | "node.status" | "release"
+            if !matches!(method, "permissions.get" | "status" | "node.status" | "release" | "controller.select"
                 | "stop" | "emergency" | "usb.serial.stop" | "clipboard.cancel" | "display.stream.stop"
                 | "display.destroy" | "group.server.disconnect")
                 && !self.platform.sharing_ready()
@@ -2442,6 +2496,9 @@ impl App {
                     self.refresh_group_peers()?;
                     Ok(json!({ "left": true }))
                 }
+                "controller.select" => self.select_controller(
+                    params["owner"].as_str().context("missing owner")?.to_owned(), false).await,
+                "controller.manage" => self.manage_peer(params).await,
                 "sharing.init" | "sharing.set" => {
                     let rules = serde_json::from_value(params)?;
                     let app=self.clone();
@@ -2738,7 +2795,9 @@ mod reconnect_stability_tests {
                 certificate = '{}'
                 fingerprint = "{pin}"
             "#, cert.display()))?;
-            let cfg = Config::load(&file)?;
+            let mut cfg = Config::load(&file)?;
+            cfg.identity_dir = dir.join("identities").join(fingerprint(local));
+            std::fs::create_dir_all(&cfg.identity_dir)?;
             assert!(!cfg.trusted_peers[0].connect);
             assert_eq!(cfg.trusted_peers[0].fingerprint, fingerprint(peer));
             let desktop = Arc::new(DummyDesktop::default());
@@ -2820,6 +2879,42 @@ mod reconnect_stability_tests {
             x.state.lock().unwrap().secure_rejections.insert(y.node_id.clone(),
                 Instant::now()-Duration::from_secs(5));
         }
+        // A paired peer cannot give itself management authority over another desktop.
+        let owner = json!({"owner":x.node_id});
+        let target = json!({"peer":y.node_id});
+        assert!(x.module_call(&y.node_id,"controller.select",owner.clone()).await.is_err());
+        let local = |method:&str, params:Value| crate::ipc::dispatch(
+            json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}), &x);
+        assert_eq!(local("controller.select",owner.clone()).await.unwrap()["result"]["owner"],x.node_id);
+        assert_eq!(local("controller.policy",json!({})).await.unwrap()["error"]["code"],-32601);
+        assert!(x.rpc("controller.manage",target.clone()).await.is_err());
+        y.rpc("controller.select",owner).await?;
+        assert_eq!(y.peer_edge(&x.node_id), "bottom");
+        assert!(y.rpc("topology.set_peer_edge",json!({"peer_id":x.node_id,"edge":"top"})).await.is_err());
+        assert!(y.module_call(&x.node_id,"topology.peer_edge",
+            json!({"peer_id":y.node_id,"edge":"top"})).await.is_err());
+        x.rpc("topology.set_peer_edge",json!({"peer_id":y.node_id,"edge":"left"})).await?;
+        wait_until(|| y.peer_edge(&x.node_id) == "right").await?;
+        x.switch(&y.node_id)?;
+        wait_until(|| x.focus_target() == y.node_id).await?;
+        let limits = json!({"input":false,"audio":false,"clipboard":false,"usb":false});
+        x.rpc("controller.manage",json!({"peer":y.node_id,"limits":limits})).await?;
+        wait_until(|| x.focus_target() == "local").await?;
+        assert_eq!(local("controller.manage",target.clone()).await.unwrap()["result"]["effective"],limits);
+        let saved = crate::modules::sharing::Sharing::load(&y.config.identity_dir);
+        assert!(!saved.allows(&x.node_id,"allow_pen"));
+        assert_eq!(saved.controller().edge,"right");
+        y.rpc("sharing.set",json!({"allowInput":true,"allowClipboard":true,
+            "allowAudio":false,"allowUsb":true,"inputBlacklist":[],"clipboardBlacklist":[],
+            "audioBlacklist":[],"usbBlacklist":[]})).await?;
+        let effective = x.rpc("controller.manage",json!({"peer":y.node_id,
+            "limits":{"input":true,"audio":true,"clipboard":true,"usb":true}})).await?;
+        assert_eq!(effective["effective"]["audio"],false);
+        assert_eq!(effective["effective"]["input"],true);
+        y.rpc("controller.select",json!({"owner":""})).await?;
+        assert!(x.rpc("controller.manage",target).await.is_err());
+        assert_eq!(y.peer_edge(&x.node_id),"bottom");
+
         dx.denied.store(true, Ordering::Release);
         wait_until(|| !x.is_peer_connected(&y.node_id) && !y.is_peer_connected(&x.node_id)).await?;
         ea.close(0u32.into(), b"done");
@@ -3088,6 +3183,49 @@ mod reconnect_stability_tests {
             endpoints.push(ep);
         }
         wait_until(|| app.is_peer_connected(&a) && app.is_peer_connected(&b)).await?;
+        // PC1 receives a tablet lease, then a local mouse crosses to PC2.
+        if !pause_heartbeat {
+            let token = app.state.lock().unwrap().peers[&b].session_token;
+            let motion = |generation| {
+                let app = app.clone();
+                async move {
+                    let (tx, rx) = mpsc::channel(1);
+                    tx.try_send(DesktopEvent::LocalMouseMotion(generation)).unwrap();
+                    drop(tx);
+                    app.events(rx).await;
+                }
+            };
+            app.received(&b, token, Control::Focus { epoch: 1, active: true, return_edge: None })?;
+            motion(0).await;
+            assert_eq!(app.status()?["controlled_by"], b, "preserve desktop controller");
+            let original = {
+                let mut state = app.state.lock().unwrap();
+                let caps = &mut state.peers.get_mut(&b).unwrap().capabilities;
+                std::mem::replace(&mut caps.platform, "android".into())
+            };
+            app.peer_edges.lock().unwrap().insert(b.clone(), "left".into());
+            motion(1).await;
+            assert_eq!(app.status()?["controlled_by"], b, "ignore stale motion");
+            motion(0).await;
+            assert!(app.status()?["controlled_by"].is_null());
+            assert!(desktop.edges.lock().unwrap().contains(&"right".to_string()));
+            {
+                let mut edges = app.peer_edges.lock().unwrap();
+                edges.clear();
+                edges.insert(a.clone(), "right".into());
+            }
+            assert_eq!(app.input_target(&app.state.lock().unwrap(), None), Some(a.clone()));
+            let (tx, rx) = mpsc::channel(1);
+            tx.try_send(DesktopEvent::NativeEdge {
+                generation: 0, returning: false, side: "right".into(), fraction: 0.5,
+            }).unwrap();
+            drop(tx);
+            app.clone().events(rx).await;
+            wait_until(|| app.focus_target() == a).await?;
+            app.switch("local")?;
+            app.state.lock().unwrap().peers.get_mut(&b).unwrap().capabilities.platform = original;
+            app.peer_edges.lock().unwrap().clear();
+        }
         let conn = app.peer_connection(&a)?.stable_id();
         app.video.active.lock().unwrap().insert(42, crate::modules::video::Active {
             peer: a.clone(), session: 42, source: true, connection: conn, ephemeral: false,

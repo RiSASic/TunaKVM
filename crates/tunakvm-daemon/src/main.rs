@@ -172,9 +172,7 @@ async fn run(
         stop,
     );
     app.attach_endpoint_identity(endpoint.clone(), cert, key);
-    if !app.config.peer_edges.is_empty() {
-        native.set_edges(app.config.peer_edges.values().cloned().collect())?;
-    }
+    app.restore_desktop_edges()?;
     let _ = app
         .video
         .service

@@ -29,8 +29,64 @@ impl Rules {
         enabled && !blocked.iter().any(|p| p.eq_ignore_ascii_case(id))
     }
 }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Limits {
+    pub input: bool,
+    pub clipboard: bool,
+    pub audio: bool,
+    pub usb: bool,
+}
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            input: true,
+            clipboard: true,
+            audio: true,
+            usb: true,
+        }
+    }
+}
+impl Limits {
+    pub fn rules(&self) -> Rules {
+        Rules {
+            allow_input: self.input,
+            allow_clipboard: self.clipboard,
+            allow_audio: self.audio,
+            allow_usb: self.usb,
+            input_blacklist: vec![],
+            audio_blacklist: vec![],
+            clipboard_blacklist: vec![],
+            usb_blacklist: vec![],
+        }
+    }
+    fn allows(&self, grant: &str) -> bool {
+        match grant {
+            "allow_input" | "allow_pen" => self.input,
+            "allow_file" => self.clipboard,
+            "allow_audio" => self.audio,
+            "usb" => self.usb,
+            _ => true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Delegation {
+    pub owner: String,
+    pub edge: String,
+    pub limits: Limits,
+}
+impl Delegation {
+    pub fn follows(&self, local: &str) -> bool {
+        !self.owner.is_empty() && self.owner != local
+    }
+}
+
 #[derive(Default)]
 pub struct Sharing {
+    controller: RwLock<Delegation>,
     current: RwLock<Option<Rules>>,
     writer: Mutex<()>,
 }
@@ -57,17 +113,49 @@ impl Sharing {
                     }),
             ),
         };
+        let controller = match std::fs::read(dir.join("controller.json")) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Delegation::default(),
+            bytes => bytes
+                .ok()
+                .and_then(|b| serde_json::from_slice(&b).ok())
+                .unwrap_or_else(|| {
+                    tracing::error!(event = "controller_policy_unreadable");
+                    Delegation {
+                        limits: Limits {
+                            input: false,
+                            clipboard: false,
+                            audio: false,
+                            usb: false,
+                        },
+                        ..Default::default()
+                    }
+                }),
+        };
         Self {
+            controller: RwLock::new(controller),
             current: RwLock::new(current),
             writer: Mutex::new(()),
         }
     }
     pub fn allows(&self, id: &str, grant: &str) -> bool {
-        self.current
-            .read()
-            .unwrap()
-            .as_ref()
-            .is_none_or(|r| r.allows(id, grant))
+        self.controller.read().unwrap().limits.allows(grant)
+            && self
+                .current
+                .read()
+                .unwrap()
+                .as_ref()
+                .is_none_or(|r| r.allows(id, grant))
+    }
+    pub fn controller(&self) -> Delegation {
+        self.controller.read().unwrap().clone()
+    }
+    pub fn save_controller(&self, dir: &Path, next: &Delegation) -> Result<()> {
+        let mut current = self.controller.write().unwrap();
+        let tmp = dir.join("controller.json.tmp");
+        std::fs::write(&tmp, serde_json::to_vec(next)?)?;
+        std::fs::rename(tmp, dir.join("controller.json"))?;
+        *current = next.clone();
+        Ok(())
     }
     pub fn save(&self, dir: &Path, rules: Rules, init: bool) -> Result<Rules> {
         let _guard = self.writer.lock().unwrap();

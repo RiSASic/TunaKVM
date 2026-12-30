@@ -1,0 +1,9 @@
+8bc54525734dbe2c3e15784a4d841163e6373e27a60f9f43425e29c3ae321a80  TunaKVM-Android-HD-LegacyID-v0.1.1.apk
+33fc245da1ee91af8cd2dba9c9bd84936324ef2f0bb535f3ff823c8ded4dfbff  TunaKVM-Android-HD-v0.1.1.apk
+1e620886413fab2dc11b73c355777a882699b7ff664d8c0eb561c4a07af645d7  TunaKVM-Android-Phone-v0.1.1.apk
+e2cc5d9a1fac32ccd7141d8cac3e180bf422090303550e869b59a93da48655cf  TunaKVM-Linux-amd64-v0.1.1.deb
+72529d0bb22e36aca9b3c9fb8fbbcad1e2ca1ea2b24303683219a1b96107c5a8  TunaKVM-Linux-x86_64-v0.1.1.tar.gz
+4983ad42b5e1441656d6f2c768369a55ba7bc5af9a9dbf0bc0aa3336ad5d08ab  TunaKVM-Server-Deploy-v0.1.1.tar.gz
+0dfbb42a7a0504b7b46f17bd2f8fe6e196d6cacb5467cbec6434c995d6a95537  TunaKVM-Server-Linux-x86_64-v0.1.1
+abf0721f34242fee35666b259199bdfdd2705e80db23e72dc3e9e7d003df1fac  TunaKVM-Windows-x64-v0.1.1.zip
+4db57a5d214cd09dc825ad4f346ee10096c9ed31951bceab66d67e0f9271367b  TunaKVM-macOS-AppleSilicon-v0.1.1.dmg

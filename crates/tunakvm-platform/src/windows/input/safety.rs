@@ -20,6 +20,7 @@ pub(super) struct Safety {
     pub requested: AtomicBool,
     direction: AtomicU64,
     pub receiving: AtomicBool,
+    pub motion_reported: AtomicBool,
     pub installed: AtomicBool,
     pub dirty: AtomicBool,
     pub locked: AtomicBool,
@@ -235,6 +236,7 @@ impl Native {
         }
         self.forwarding.store(false, Release);
         self.safety.receiving.store(false, Release);
+        self.safety.motion_reported.store(false, Release);
         self.safety.moved.store(false, Release);
         self.dx.store(0, Release);
         self.dy.store(0, Release);

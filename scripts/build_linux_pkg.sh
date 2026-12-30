@@ -36,7 +36,7 @@ Categories=Network;Utility;
 DESKTOP
 cat > "$stage/deb/DEBIAN/control" <<'CONTROL'
 Package: tunakvm
-Version: 0.0.7~rc1
+Version: 0.1.1
 Section: net
 Priority: optional
 Architecture: amd64

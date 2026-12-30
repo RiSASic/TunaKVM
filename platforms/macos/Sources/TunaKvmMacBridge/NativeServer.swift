@@ -21,6 +21,7 @@ final class NativeServer {
  var tap:CFMachPort?;var forwarding=false;var latched=false;var smart=true;var pressed=Set<CGKeyCode>();var buttons=Set<Int>();var penDown=false;var injected:UInt64=0;var edges=["right"]
  private var tracker = EdgeTracker()
  private var remotePoint: CGPoint?
+ private var reportedMotion: UInt64?
  private var lastMotion = -Double.infinity
 
  // Base consecutive deltas on the requested target. CGEvent.location can
@@ -170,6 +171,11 @@ final class NativeServer {
    if type == .mouseMoved {
     let delta = CGPoint(x: CGFloat(e.getIntegerValueField(.mouseEventDeltaX)),
                         y: CGFloat(e.getIntegerValueField(.mouseEventDeltaY)))
+    // Only the first hardware movement per lease needs to reach the daemon.
+    if delta != .zero && reportedMotion != generation {
+     reportedMotion = generation
+     emit(["event":"local.motion"])
+    }
     if let event = tracker.sample(e.location, delta: delta, returning: false, edges: edges,
                                   now: ProcessInfo.processInfo.systemUptime) { emit(event) }
    } else {

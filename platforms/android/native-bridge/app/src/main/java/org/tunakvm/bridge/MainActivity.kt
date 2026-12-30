@@ -78,6 +78,21 @@ class MainActivity : Activity() {
                     })
                     addView(secondaryBtn("重新检测") { updateAccess() })
                 })
+                // Sending pen events to a paired host never requires local input injection.
+                addView(secondaryBtn("仅使用数位板（无需无障碍）") {
+                    val hosts = HostStore.list(this@MainActivity)
+                    if (hosts.isEmpty()) {
+                        showPairDialog()
+                    } else {
+                        AlertDialog.Builder(this@MainActivity)
+                            .setTitle("选择接收笔输入的电脑")
+                            .setItems(hosts.map { it.alias + " · " + it.fingerprint.take(8) }.toTypedArray()) { _, index ->
+                                launchWorkspace(hosts[index], "pad")
+                            }
+                            .setNegativeButton("取消", null)
+                            .show()
+                    }
+                })
                 addView(secondaryBtn("仅使用蓝牙触控板（无需无障碍）") { openBluetooth() })
                 addView(secondaryBtn("退出") { finishAndRemoveTask() })
             }

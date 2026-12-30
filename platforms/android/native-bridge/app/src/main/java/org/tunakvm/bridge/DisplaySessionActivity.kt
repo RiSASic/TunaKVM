@@ -1216,6 +1216,12 @@ class DisplaySessionActivity : Activity(), SurfaceHolder.Callback, NativeBridge.
     }
 
     override fun surfaceCreated(holder: SurfaceHolder) {
+        connectIfReady()
+    }
+
+    private fun connectIfReady() {
+        if (!inputForeground || isFinishing || isDestroyed) return
+        if (!tabletOnlyBlackMode && !surface.holder.surface.isValid) return
         if (hostAddress.isEmpty() || hostCert.isEmpty()) return
         if (client != 0L) return
         val w = resources.displayMetrics.widthPixels.coerceIn(640, 3840)
@@ -1388,9 +1394,18 @@ class DisplaySessionActivity : Activity(), SurfaceHolder.Callback, NativeBridge.
     override fun onResume() {
         super.onResume()
         inputForeground = true
+        connectIfReady()
         if (client != 0L) runCatching { NativeBridge.setAudio(client, false, audioReceive) }
         if (client != 0L) runCatching { NativeBridge.requestInputFocus(client, true) }
     }
+
+    override fun onStop() {
+        // A hidden tablet must not renew input or keep mirror takeover alive.
+        // Preserve virtual outputs and the short rotation handoff.
+        if (!virtualSuperDisplay && !isChangingConfigurations) reclaim()
+        super.onStop()
+    }
+
     private fun send(frame: JSONObject) {
         if (client == 0L) return
         runCatching {
@@ -1402,6 +1417,7 @@ class DisplaySessionActivity : Activity(), SurfaceHolder.Callback, NativeBridge.
     }
 
     private fun reclaim() {
+        connected = false
         videoAllowed = false
         NetworkDiscoveryHelper.unregisterNetworkCallback(this, networkCallback)
         networkCallback = null
@@ -1437,7 +1453,9 @@ class DisplaySessionActivity : Activity(), SurfaceHolder.Callback, NativeBridge.
     override fun onState(json: String) {
         val state = runCatching { JSONObject(json) }.getOrNull() ?: return
         if (state.optString("event") == "audio.epoch" || state.optString("state") in listOf("disconnected","stopped")) output.silence()
+        val source = client
         Handler(Looper.getMainLooper()).post {
+            if (source == 0L || source != client || isDestroyed || isFinishing) return@post
             when (state.optString("state")) {
                 "connecting" -> {
                     connected = false
@@ -1462,11 +1480,13 @@ class DisplaySessionActivity : Activity(), SurfaceHolder.Callback, NativeBridge.
                     val err = state.optString("error")
                     statusLabel.text = if (err.isNotBlank()) "断开重连中 · $err" else "连接中断，正在自动重连 $hostAlias…"
                     waitingStatus.text = statusLabel.text
-                    if (!tabletOnlyBlackMode) waitingOverlay.visibility = View.VISIBLE
+                    waitingOverlay.visibility = View.VISIBLE
                 }
                 "stopped" -> {
                     connected = false
                     statusLabel.text = "连接已停止"
+                    reclaim()
+                    if (inputForeground) surface.postDelayed({ connectIfReady() }, 500)
                 }
             }
             if (state.optString("type") == "module_reply" && !state.isNull("error")) {

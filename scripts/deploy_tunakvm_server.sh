@@ -5,7 +5,7 @@
 #   bash scripts/deploy_tunakvm_server.sh --bind-ip 0.0.0.0 --group-name MyTeam --require-approval --systemd system
 set -euo pipefail
 
-VERSION="${TUNAKVM_VERSION:-v0.0.3}"
+VERSION="${TUNAKVM_VERSION:-v0.1.1}"
 REPO="${TUNAKVM_REPO:-RiSASic/TunaKVM}"
 BIND_IP=""
 CONTROL_PORT="24880"

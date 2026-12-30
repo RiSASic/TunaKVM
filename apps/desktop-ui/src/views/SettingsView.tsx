@@ -1,3 +1,4 @@
+import { ControllerPanel } from '@/components/ControllerPanel';
 import React, { useEffect, useState } from 'react';
 import {
   CheckCircle2,
@@ -112,6 +113,7 @@ export const SettingsView: React.FC = () => {
       <h1 className="text-lg font-semibold text-[#111827] dark:text-[#F3F4F6]">设置</h1>
 
 
+      <ControllerPanel/>
       {/* 基础设置 */}
       <Card className="space-y-4 p-5">
         <h2 className="text-sm font-semibold text-[#111827] dark:text-[#F3F4F6]">基础设置</h2>

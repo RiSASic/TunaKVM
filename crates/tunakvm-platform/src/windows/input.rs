@@ -950,14 +950,21 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                             n.dy.fetch_add(m.lLastY as i64, Ordering::Relaxed); }
                         } else if (m.lLastX != 0 || m.lLastY != 0)
                             && n.safety.routes.load(Ordering::Acquire)
-                            && !n.safety.receiving.load(Ordering::Acquire)
                             && !n.safety.requested.load(Ordering::Acquire)
                             && !n.latched.load(Ordering::Acquire)
                             && m.ulExtraInformation != MARKER as u32
                         {
-                            let mut pt = POINT::default();
-                            if GetCursorPos(&mut pt).is_ok() {
-                                n.safety.observe(pt, m.lLastX, m.lLastY);
+                            // Only physical relative motion can reclaim a tablet lease.
+                            let generation = n.input_generation();
+                            if n.safety.receiving.load(Ordering::Acquire) {
+                                if !n.safety.motion_reported.swap(true, Ordering::AcqRel) {
+                                    n.emit(DesktopEvent::LocalMouseMotion(generation));
+                                }
+                            } else {
+                                let mut pt = POINT::default();
+                                if GetCursorPos(&mut pt).is_ok() {
+                                    n.safety.observe(pt, m.lLastX, m.lLastY);
+                                }
                             }
                         }
                     }

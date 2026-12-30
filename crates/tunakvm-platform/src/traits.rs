@@ -87,6 +87,7 @@ pub enum DesktopEvent {
     Emergency,
     Toggle,
     NativeToggle(u64),
+    LocalMouseMotion(u64),
     Scene(String),
     SessionLocked,
     Edge { side: String, fraction: f64 },
